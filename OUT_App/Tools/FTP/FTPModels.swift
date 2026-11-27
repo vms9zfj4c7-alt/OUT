@@ -234,6 +234,14 @@ struct FTPTransferTask: Identifiable, Equatable {
         let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
         if !speedStr.isEmpty {
             parts.append(speedStr)
+            if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
+                let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
+                if etaSec >= 60 {
+                    parts.append("~\(etaSec / 60)m \(etaSec % 60)s")
+                } else if etaSec > 0 {
+                    parts.append("~\(etaSec)s")
+                }
+            }
         }
         return parts.joined(separator: " • ")
     }

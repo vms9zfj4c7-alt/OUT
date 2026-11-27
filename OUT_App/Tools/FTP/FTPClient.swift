@@ -109,6 +109,235 @@ struct FTPReply {
     var isPositiveIntermediate: Bool { (300...399).contains(code) }
 }
 
+/// Pipeline d'envoi TCP à fenêtre glissante (blocs de 256 Ko, jusqu'à 3 en vol) sans attente par bloc.
+private final class FTPUploadPipeline: @unchecked Sendable {
+    private let connection: NWConnection
+    private let fileHandle: FileHandle
+    private let ioQueue: DispatchQueue
+    private let totalBytes: Int64?
+    private let cancellationToken: FTPTransferCancellationToken
+    private let onProgress: @Sendable (Int64, Int64?) -> Void
+    private let continuation: OneShotContinuation<Void>
+
+    private let chunkSize = 262_144
+    private let maxInFlight = 3
+    private var inFlight = 0
+    private var reachedEOF = false
+    private var finished = false
+    private var sentBytes: Int64 = 0
+    private var lastProgressEmit = CFAbsoluteTimeGetCurrent()
+
+    init(
+        connection: NWConnection,
+        fileHandle: FileHandle,
+        ioQueue: DispatchQueue,
+        totalBytes: Int64?,
+        cancellationToken: FTPTransferCancellationToken,
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void,
+        continuation: OneShotContinuation<Void>
+    ) {
+        self.connection = connection
+        self.fileHandle = fileHandle
+        self.ioQueue = ioQueue
+        self.totalBytes = totalBytes
+        self.cancellationToken = cancellationToken
+        self.onProgress = onProgress
+        self.continuation = continuation
+    }
+
+    func start() {
+        ioQueue.async {
+            self.onProgress(0, self.totalBytes)
+            self.pump()
+        }
+    }
+
+    private func pump() {
+        while inFlight < maxInFlight && !reachedEOF && !finished {
+            if cancellationToken.isCancelled {
+                fail(FTPError.transferCancelled)
+                return
+            }
+
+            let chunk: Data?
+            do {
+                chunk = try fileHandle.read(upToCount: chunkSize)
+            } catch {
+                fail(FTPError.fileAccessFailed(error.localizedDescription))
+                return
+            }
+
+            guard let data = chunk, !data.isEmpty else {
+                reachedEOF = true
+                if inFlight == 0 {
+                    sendEOF()
+                }
+                return
+            }
+
+            inFlight += 1
+            let byteCount = Int64(data.count)
+            connection.send(content: data, completion: .contentProcessed { error in
+                self.ioQueue.async {
+                    guard !self.finished else { return }
+                    if let error {
+                        self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
+                        return
+                    }
+                    self.inFlight -= 1
+                    self.sentBytes += byteCount
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if (now - self.lastProgressEmit) >= 0.08 {
+                        self.lastProgressEmit = now
+                        self.onProgress(self.sentBytes, self.totalBytes)
+                    }
+                    if self.reachedEOF && self.inFlight == 0 {
+                        self.sendEOF()
+                    } else {
+                        self.pump()
+                    }
+                }
+            })
+        }
+    }
+
+    private func sendEOF() {
+        guard !finished else { return }
+        onProgress(sentBytes, totalBytes)
+        connection.send(content: nil, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { error in
+            self.ioQueue.async {
+                guard !self.finished else { return }
+                self.finished = true
+                if let error {
+                    self.continuation.resume(throwing: self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
+                } else {
+                    self.continuation.resume(returning: ())
+                }
+            }
+        })
+    }
+
+    private func fail(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        continuation.resume(throwing: error)
+    }
+}
+
+/// Pipeline de réception TCP à tampon disque de 256 Ko (lectures jusqu'à 512 Ko sans saut de Task par paquet).
+private final class FTPDownloadPipeline: @unchecked Sendable {
+    private let connection: NWConnection
+    private let fileHandle: FileHandle
+    private let ioQueue: DispatchQueue
+    private let totalSize: Int64?
+    private let cancellationToken: FTPTransferCancellationToken
+    private let onProgress: @Sendable (Int64, Int64?) -> Void
+    private let continuation: OneShotContinuation<Void>
+
+    private let readLength = 524_288
+    private let flushThreshold = 262_144
+    private var writeBuffer: Data
+    private var receivedBytes: Int64 = 0
+    private var lastEmit = CFAbsoluteTimeGetCurrent()
+    private var finished = false
+
+    init(
+        connection: NWConnection,
+        fileHandle: FileHandle,
+        ioQueue: DispatchQueue,
+        totalSize: Int64?,
+        cancellationToken: FTPTransferCancellationToken,
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void,
+        continuation: OneShotContinuation<Void>
+    ) {
+        self.connection = connection
+        self.fileHandle = fileHandle
+        self.ioQueue = ioQueue
+        self.totalSize = totalSize
+        self.cancellationToken = cancellationToken
+        self.onProgress = onProgress
+        self.continuation = continuation
+        var buf = Data()
+        buf.reserveCapacity(524_288)
+        self.writeBuffer = buf
+    }
+
+    func start() {
+        ioQueue.async {
+            self.onProgress(0, self.totalSize)
+            self.receiveNext()
+        }
+    }
+
+    private func receiveNext() {
+        guard !finished else { return }
+        if cancellationToken.isCancelled {
+            fail(FTPError.transferCancelled)
+            return
+        }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: readLength) { data, _, isComplete, error in
+            self.ioQueue.async {
+                guard !self.finished else { return }
+                if self.cancellationToken.isCancelled {
+                    self.fail(FTPError.transferCancelled)
+                    return
+                }
+
+                if let data, !data.isEmpty {
+                    self.writeBuffer.append(data)
+                    self.receivedBytes += Int64(data.count)
+                    if self.writeBuffer.count >= self.flushThreshold {
+                        do {
+                            try self.fileHandle.write(contentsOf: self.writeBuffer)
+                            self.writeBuffer.removeAll(keepingCapacity: true)
+                        } catch {
+                            self.fail(FTPError.fileAccessFailed(error.localizedDescription))
+                            return
+                        }
+                    }
+
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if (now - self.lastEmit) >= 0.08 {
+                        self.lastEmit = now
+                        self.onProgress(self.receivedBytes, self.totalSize)
+                    }
+                }
+
+                if let error {
+                    self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
+                    return
+                }
+
+                if isComplete {
+                    if !self.writeBuffer.isEmpty {
+                        do {
+                            try self.fileHandle.write(contentsOf: self.writeBuffer)
+                            self.writeBuffer.removeAll(keepingCapacity: true)
+                        } catch {
+                            self.fail(FTPError.fileAccessFailed(error.localizedDescription))
+                            return
+                        }
+                    }
+                    self.finished = true
+                    self.onProgress(self.receivedBytes, self.totalSize)
+                    self.continuation.resume(returning: ())
+                    return
+                }
+
+                self.receiveNext()
+            }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        writeBuffer.removeAll(keepingCapacity: false)
+        continuation.resume(throwing: error)
+    }
+}
+
 /// Client FTP RFC 959 natif en Swift pur basé sur Network.framework (sans dépendance tierce).
 actor FTPClient {
     private let networkQueue = DispatchQueue(label: "com.out.app.ftp.network", qos: .userInitiated)
@@ -206,14 +435,7 @@ actor FTPClient {
         guard cwdReply.isPositiveCompletion else {
             throw FTPError.serverError(cwdReply.code, cwdReply.message)
         }
-
-        if let pwdReply = try? await sendCommand("PWD"),
-           pwdReply.code == 257,
-           let extracted = parsePWDPath(from: pwdReply.message) {
-            currentRemotePath = FTPListingParser.normalizePath(extracted)
-        } else {
-            currentRemotePath = normalized
-        }
+        currentRemotePath = normalized
         return currentRemotePath
     }
 
@@ -372,6 +594,7 @@ actor FTPClient {
         } catch {
             dataConn.cancel()
             dataTask.cancel()
+            _ = try? await dataTask.value
             throw error
         }
     }
@@ -405,40 +628,13 @@ actor FTPClient {
             throw FTPError.serverError(initReply.code, initReply.message)
         }
 
-        var sentBytes: Int64 = 0
-        var lastProgressEmit = CFAbsoluteTimeGetCurrent()
-        onProgress(0, totalBytes)
-
-        while true {
-            if cancellationToken.isCancelled || Task.isCancelled {
-                dataConn.cancel()
-                throw FTPError.transferCancelled
-            }
-
-            let chunkData: Data?
-            do {
-                chunkData = try fileHandle.read(upToCount: 65_536)
-            } catch {
-                throw FTPError.fileAccessFailed(error.localizedDescription)
-            }
-
-            guard let chunk = chunkData, !chunk.isEmpty else {
-                break
-            }
-
-            try await sendDataChunk(connection: dataConn, data: chunk)
-            sentBytes += Int64(chunk.count)
-
-            let now = CFAbsoluteTimeGetCurrent()
-            if (now - lastProgressEmit) >= 0.08 {
-                lastProgressEmit = now
-                onProgress(sentBytes, totalBytes)
-            }
-        }
-
-        onProgress(sentBytes, totalBytes)
-        try await sendDataEOF(connection: dataConn)
-        dataConn.cancel()
+        try await streamUploadPipelined(
+            connection: dataConn,
+            fileHandle: fileHandle,
+            totalBytes: totalBytes,
+            cancellationToken: cancellationToken,
+            onProgress: onProgress
+        )
 
         if initReply.isPositivePreliminary {
             let doneReply = try await readReply()
@@ -523,7 +719,7 @@ actor FTPClient {
         }
 
         let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
+        tcpOptions.noDelay = !isDataChannel
         tcpOptions.connectionTimeout = max(6, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
@@ -740,7 +936,7 @@ actor FTPClient {
         var buffer = Data()
         while true {
             if Task.isCancelled { throw FTPError.transferCancelled }
-            let chunk = try await receiveChunk(from: connection, maxLength: 65_536)
+            let chunk = try await receiveChunk(from: connection, maxLength: 262_144)
             guard let data = chunk else { break }
             if !data.isEmpty {
                 buffer.append(data)
@@ -756,56 +952,42 @@ actor FTPClient {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        var receivedBytes: Int64 = 0
-        var lastEmit = CFAbsoluteTimeGetCurrent()
-        onProgress(0, totalSize)
-
-        while true {
-            if cancellationToken.isCancelled || Task.isCancelled {
-                throw FTPError.transferCancelled
-            }
-            let chunk = try await receiveChunk(from: connection, maxLength: 65_536)
-            guard let data = chunk else { break }
-            if !data.isEmpty {
-                do {
-                    try fileHandle.write(contentsOf: data)
-                } catch {
-                    throw FTPError.fileAccessFailed(error.localizedDescription)
-                }
-                receivedBytes += Int64(data.count)
-                let now = CFAbsoluteTimeGetCurrent()
-                if (now - lastEmit) >= 0.08 {
-                    lastEmit = now
-                    onProgress(receivedBytes, totalSize)
-                }
-            }
-        }
-        onProgress(receivedBytes, totalSize)
-    }
-
-    private func sendDataChunk(connection: NWConnection, data: Data) async throws {
+        let queue = self.networkQueue
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let oneShot = OneShotContinuation<Void>(continuation)
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    oneShot.resume(throwing: FTPError.connectionFailed(error.localizedDescription))
-                } else {
-                    oneShot.resume(returning: ())
-                }
-            })
+            let pipeline = FTPDownloadPipeline(
+                connection: connection,
+                fileHandle: fileHandle,
+                ioQueue: queue,
+                totalSize: totalSize,
+                cancellationToken: cancellationToken,
+                onProgress: onProgress,
+                continuation: oneShot
+            )
+            pipeline.start()
         }
     }
 
-    private func sendDataEOF(connection: NWConnection) async throws {
+    private func streamUploadPipelined(
+        connection: NWConnection,
+        fileHandle: FileHandle,
+        totalBytes: Int64?,
+        cancellationToken: FTPTransferCancellationToken,
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+    ) async throws {
+        let queue = self.networkQueue
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let oneShot = OneShotContinuation<Void>(continuation)
-            connection.send(content: nil, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { error in
-                if let error {
-                    oneShot.resume(throwing: FTPError.connectionFailed(error.localizedDescription))
-                } else {
-                    oneShot.resume(returning: ())
-                }
-            })
+            let pipeline = FTPUploadPipeline(
+                connection: connection,
+                fileHandle: fileHandle,
+                ioQueue: queue,
+                totalBytes: totalBytes,
+                cancellationToken: cancellationToken,
+                onProgress: onProgress,
+                continuation: oneShot
+            )
+            pipeline.start()
         }
     }
 
