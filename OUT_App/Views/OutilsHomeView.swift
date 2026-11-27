@@ -4,9 +4,8 @@ import SwiftUI
 struct OutilsHomeView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
+    @ObservedObject var localNetworkManager: LocalNetworkManager
     let onOpenTab: (OUTTab) -> Void
-
-    @State private var networkSnapshot = NetworkDiagnostics.snapshot()
 
     var body: some View {
         NavigationStack {
@@ -14,19 +13,21 @@ struct OutilsHomeView: View {
                 Section {
                     HStack(spacing: 12) {
                         LivePulseBeacon(
-                            color: ftpViewModel.isConnected ? .green : (networkSnapshot.wifiIPv4 != nil ? .teal : .orange),
-                            isPulsing: ftpViewModel.connectionState.isBusy,
+                            color: ftpViewModel.isConnected
+                                ? .green
+                                : (localNetworkManager.authState == .denied ? .red : (localNetworkManager.snapshot.wifiIPv4 != nil ? .teal : .orange)),
+                            isPulsing: ftpViewModel.connectionState.isBusy || localNetworkManager.authState == .checking,
                             dotSize: 9
                         )
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(ftpViewModel.isConnected ? "FTP : \(ftpViewModel.connectionState.statusText)" : networkSnapshot.statusSummary)
+                            Text(ftpViewModel.isConnected ? "FTP : \(ftpViewModel.connectionState.statusText)" : localNetworkManager.snapshot.statusSummary)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
-                            Text(ftpViewModel.isConnected ? ftpViewModel.currentPath : "Prêt pour transfert réseau local")
+                            Text(networkSubtitleText)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .foregroundStyle(localNetworkManager.authState == .denied ? .red : .secondary)
+                                .lineLimit(2)
                         }
 
                         Spacer(minLength: 4)
@@ -38,6 +39,23 @@ struct OutilsHomeView: View {
                             }
                             .font(.caption.weight(.bold))
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else if localNetworkManager.authState == .denied {
+                            Button("Réglages") {
+                                AppHaptics.selection()
+                                localNetworkManager.openAppSettings()
+                            }
+                            .font(.caption.weight(.bold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.small)
+                        } else if localNetworkManager.authState != .granted {
+                            Button("Autoriser Wi-Fi") {
+                                AppHaptics.selection()
+                                localNetworkManager.requestPermissionIfNeeded(force: true)
+                            }
+                            .font(.caption.weight(.bold))
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
@@ -81,7 +99,7 @@ struct OutilsHomeView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         AppHaptics.light()
-                        networkSnapshot = NetworkDiagnostics.snapshot()
+                        localNetworkManager.requestPermissionIfNeeded(force: true)
                         localFilesViewModel.refresh()
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -89,8 +107,24 @@ struct OutilsHomeView: View {
                 }
             }
             .onAppear {
-                networkSnapshot = NetworkDiagnostics.snapshot()
+                localNetworkManager.refreshSnapshot()
             }
+        }
+    }
+
+    private var networkSubtitleText: String {
+        if ftpViewModel.isConnected {
+            return ftpViewModel.currentPath
+        }
+        switch localNetworkManager.authState {
+        case .denied:
+            return "Accès Réseau local bloqué : activez-le dans Réglages > OUT."
+        case .granted:
+            return "Accès Réseau local autorisé"
+        case .checking:
+            return "Vérification de la permission Wi-Fi..."
+        case .unknown:
+            return "Touchez Autoriser Wi-Fi pour activer le réseau local."
         }
     }
 
@@ -101,7 +135,7 @@ struct OutilsHomeView: View {
         case .localFiles:
             return "\(localFilesViewModel.service.items.count) fichier(s)"
         case .networkProbe:
-            return networkSnapshot.wifiIPv4 ?? "Hors Wi-Fi"
+            return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         }
     }
 }

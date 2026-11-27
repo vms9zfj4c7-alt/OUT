@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// Explorateur et client FTP complet : connexion rapide, recherche, multi-envoi et récupération.
 struct FTPView: View {
     @ObservedObject var viewModel: FTPViewModel
+    @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var localFilesService: LocalFilesService
     let onOpenLocalFiles: () -> Void
 
@@ -212,6 +213,12 @@ struct FTPView: View {
                     set: { if !$0 { viewModel.errorMessage = nil } }
                 )
             ) {
+                if viewModel.lastErrorIsLocalNetworkDenied {
+                    Button("Ouvrir Réglages") {
+                        viewModel.errorMessage = nil
+                        viewModel.openIPhoneSettings()
+                    }
+                }
                 Button("Voir les logs") {
                     viewModel.errorMessage = nil
                     showLogsSheet = true
@@ -230,8 +237,10 @@ struct FTPView: View {
             Section {
                 HStack(spacing: 10) {
                     LivePulseBeacon(
-                        color: viewModel.networkSnapshot.wifiIPv4 == nil ? .orange : .green,
-                        isPulsing: false,
+                        color: localNetworkManager.authState == .denied
+                            ? .red
+                            : (viewModel.networkSnapshot.wifiIPv4 == nil ? .orange : .green),
+                        isPulsing: localNetworkManager.authState == .checking,
                         dotSize: 8
                     )
                     Text(viewModel.networkSnapshot.statusSummary)
@@ -244,6 +253,39 @@ struct FTPView: View {
                         )
                     }
                     .font(.caption.weight(.semibold))
+                }
+
+                if localNetworkManager.authState == .denied {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text("Permission Réseau local désactivée sur l'iPhone.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("Réglages") {
+                            AppHaptics.selection()
+                            viewModel.openIPhoneSettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.mini)
+                    }
+                } else if localNetworkManager.authState != .granted {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Autoriser l'accès au réseau local Wi-Fi")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button(localNetworkManager.authState == .checking ? "Demande..." : "Autoriser") {
+                            AppHaptics.medium()
+                            viewModel.requestWiFiPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(localNetworkManager.authState == .checking)
+                    }
                 }
             }
 

@@ -27,6 +27,7 @@ final class FTPViewModel: ObservableObject {
     @Published var sortOption: FTPSortOption = .name
 
     @Published private(set) var networkSnapshot: NetworkDiagnostics.LocalNetworkSnapshot
+    @Published private(set) var lastErrorIsLocalNetworkDenied: Bool = false
     @Published private(set) var connectionState: FTPConnectionState = .disconnected
     @Published private(set) var currentPath: String = "/"
     @Published private(set) var directoryItems: [FTPItem] = []
@@ -45,18 +46,24 @@ final class FTPViewModel: ObservableObject {
     private let savedProfilesKey = "out_ftp_saved_profiles_v1"
     private let lastUsedProfileKey = "out_ftp_last_profile_v1"
     private let localFilesService: LocalFilesService
+    private let localNetworkManager: LocalNetworkManager
     private var ftpClient: FTPClient!
     private var activeTransferToken: FTPTransferCancellationToken?
     private var recursiveSearchTask: Task<Void, Never>?
     private var activeProfileInSession: FTPServerProfile?
     private var cancellables: Set<AnyCancellable> = []
 
-    init(localFilesService: LocalFilesService) {
+    init(localFilesService: LocalFilesService, localNetworkManager: LocalNetworkManager) {
         self.localFilesService = localFilesService
-        self.networkSnapshot = NetworkDiagnostics.snapshot()
+        self.localNetworkManager = localNetworkManager
+        self.networkSnapshot = localNetworkManager.snapshot
         self.ftpClient = FTPClient { [weak self] direction, message in
             self?.appendLog(direction, message)
         }
+
+        localNetworkManager.$snapshot
+            .removeDuplicates()
+            .assign(to: &$networkSnapshot)
 
         loadSavedProfiles()
         loadLastUsedProfileFields()
@@ -84,7 +91,15 @@ final class FTPViewModel: ObservableObject {
     }
 
     func refreshNetworkStatus() {
-        networkSnapshot = NetworkDiagnostics.snapshot()
+        localNetworkManager.refreshSnapshot()
+    }
+
+    func requestWiFiPermission() {
+        localNetworkManager.requestPermissionIfNeeded(force: true)
+    }
+
+    func openIPhoneSettings() {
+        localNetworkManager.openAppSettings()
     }
 
     // MARK: - Connexion & Profils
@@ -126,11 +141,13 @@ final class FTPViewModel: ObservableObject {
 
     func connect(with profile: FTPServerProfile) {
         refreshNetworkStatus()
+        localNetworkManager.requestPermissionIfNeeded()
         applyProfileToForm(profile)
         persistLastUsedProfile(profile)
         upsertSavedProfile(profile)
         activeProfileInSession = profile
 
+        lastErrorIsLocalNetworkDenied = false
         errorMessage = nil
         statusNotice = nil
         directoryItems = []
@@ -141,6 +158,7 @@ final class FTPViewModel: ObservableObject {
         Task {
             do {
                 let resolvedPath = try await ftpClient.connect(profile: profile)
+                self.localNetworkManager.markGrantedFromTraffic()
                 self.currentPath = resolvedPath
                 self.connectionState = .connected(host: "\(profile.host):\(profile.port)", path: resolvedPath)
                 AppHaptics.success()
@@ -148,6 +166,10 @@ final class FTPViewModel: ObservableObject {
             } catch {
                 self.connectionState = .disconnected
                 self.activeProfileInSession = nil
+                if case FTPError.localNetworkDenied = error {
+                    self.lastErrorIsLocalNetworkDenied = true
+                    self.localNetworkManager.markDeniedFromTraffic()
+                }
                 self.errorMessage = error.localizedDescription
                 AppHaptics.warning()
             }

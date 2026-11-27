@@ -537,8 +537,11 @@ actor FTPClient {
 
             let timeoutItem = DispatchWorkItem { [weak conn] in
                 stateBox.cancelFastFail()
+                let deniedByPath = (conn?.currentPath?.unsatisfiedReason == .localNetworkDenied)
                 conn?.cancel()
-                if isDataChannel {
+                if deniedByPath {
+                    oneShot.resume(throwing: FTPError.localNetworkDenied)
+                } else if isDataChannel {
                     oneShot.resume(throwing: FTPError.passivePortTimeout(host, port))
                 } else if let waitErr = stateBox.consumeLastWaitError(),
                           let mapped = Self.mapWaitingError(waitErr, host: host, port: port) {
@@ -559,10 +562,17 @@ actor FTPClient {
                 case .waiting(let error):
                     let shouldScheduleFastFail = stateBox.recordWaiting(error)
                     let desc = error.localizedDescription
+                    let pathDenied = (conn.currentPath?.unsatisfiedReason == .localNetworkDenied)
                     Task { @MainActor in
-                        logCallback(.info, "Attente \(host):\(port) (\(desc))")
+                        logCallback(.info, pathDenied ? "Accès réseau local bloqué par iOS" : "Attente \(host):\(port) (\(desc))")
                     }
-                    if let immediate = Self.mapImmediatePolicyError(error) {
+                    if pathDenied {
+                        timeoutItem.cancel()
+                        stateBox.cancelFastFail()
+                        conn.stateUpdateHandler = nil
+                        conn.cancel()
+                        oneShot.resume(throwing: FTPError.localNetworkDenied)
+                    } else if let immediate = Self.mapImmediatePolicyError(error) {
                         timeoutItem.cancel()
                         stateBox.cancelFastFail()
                         conn.stateUpdateHandler = nil

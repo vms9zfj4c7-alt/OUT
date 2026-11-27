@@ -46,5 +46,7 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: "OUT utilise le réseau local pour se connecter à vos serveurs de fichiers (FTP) par adresse IP."
+        NSLocalNetworkUsageDescription: "OUT utilise le réseau local Wi-Fi pour détecter et se connecter à vos serveurs de fichiers (FTP) par adresse IP."
+        NSBonjourServices:
+          - _ftp._tcp
         NSPhotoLibraryUsageDescription: "OUT accède uniquement aux photos ou vidéos que vous choisissez pour les envoyer par FTP ou les enregistrer."

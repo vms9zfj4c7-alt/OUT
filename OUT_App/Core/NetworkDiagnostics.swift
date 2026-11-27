@@ -1,10 +1,186 @@
 import Foundation
 import Network
 import Darwin
+import UIKit
+import Combine
 
 enum TCPProbeStatus: Equatable {
     case reachable(latencyMs: Int)
     case unreachable(String)
+}
+
+enum LocalNetworkAuthState: Equatable {
+    case unknown
+    case checking
+    case granted
+    case denied
+}
+
+struct WiFiFTPServer: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let endpoint: NWEndpoint
+}
+
+/// Gestionnaire centralisé des permissions Réseau local / Wi-Fi et découverte Bonjour (_ftp._tcp).
+@MainActor
+final class LocalNetworkManager: ObservableObject {
+    @Published private(set) var authState: LocalNetworkAuthState = .unknown
+    @Published private(set) var snapshot: NetworkDiagnostics.LocalNetworkSnapshot
+    @Published private(set) var isLocalNetworkBlockedByPath: Bool = false
+    @Published private(set) var isUsingWiFi: Bool = false
+    @Published private(set) var discoveredServers: [WiFiFTPServer] = []
+
+    private var pathMonitor: NWPathMonitor?
+    private var browser: NWBrowser?
+    private var settleTimer: Timer?
+    private var didAutoPrompt = false
+    private let monitorQueue = DispatchQueue(label: "com.out.app.netmonitor", qos: .utility)
+
+    init() {
+        self.snapshot = NetworkDiagnostics.snapshot()
+        startPathMonitoring()
+    }
+
+    func startPathMonitoring() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let snap = NetworkDiagnostics.snapshot()
+            let wifi = path.usesInterfaceType(.wifi)
+            let denied: Bool
+            if #available(iOS 14.2, *) {
+                denied = (path.unsatisfiedReason == .localNetworkDenied)
+            } else {
+                denied = false
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.snapshot = snap
+                self.isUsingWiFi = wifi || (snap.wifiIPv4 != nil)
+                self.isLocalNetworkBlockedByPath = denied
+                if denied {
+                    self.authState = .denied
+                }
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: monitorQueue)
+    }
+
+    func refreshSnapshot() {
+        snapshot = NetworkDiagnostics.snapshot()
+        if snapshot.wifiIPv4 != nil {
+            isUsingWiFi = true
+        }
+    }
+
+    /// Déclenche officiellement la boîte de dialogue iOS « Réseau local » via NWBrowser (_ftp._tcp).
+    func requestPermissionIfNeeded(force: Bool = false) {
+        refreshSnapshot()
+        if !force && (didAutoPrompt || authState == .granted) {
+            return
+        }
+        didAutoPrompt = true
+        authState = .checking
+        startBonjourDiscovery(duration: 8.0)
+    }
+
+    func markGrantedFromTraffic() {
+        if authState != .granted {
+            authState = .granted
+        }
+        isLocalNetworkBlockedByPath = false
+    }
+
+    func markDeniedFromTraffic() {
+        authState = .denied
+        isLocalNetworkBlockedByPath = true
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    private func startBonjourDiscovery(duration: TimeInterval) {
+        browser?.cancel()
+        settleTimer?.invalidate()
+
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        let descriptor = NWBrowser.Descriptor.bonjour(type: "_ftp._tcp", domain: "local.")
+        let newBrowser = NWBrowser(for: descriptor, using: params)
+
+        newBrowser.stateUpdateHandler = { [weak self] state in
+            let isDenied: Bool
+            let isReady: Bool
+            switch state {
+            case .waiting(let err), .failed(let err):
+                isDenied = NetworkDiagnostics.isLocalNetworkDeniedError(err)
+                isReady = false
+            case .ready:
+                isDenied = false
+                isReady = true
+            default:
+                isDenied = false
+                isReady = false
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if isDenied {
+                    self.authState = .denied
+                    self.isLocalNetworkBlockedByPath = true
+                } else if isReady, !self.isLocalNetworkBlockedByPath, self.authState == .checking {
+                    self.scheduleGrantConfirmation()
+                }
+            }
+        }
+
+        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            let sortedServers = results.compactMap { result -> WiFiFTPServer? in
+                guard case let .service(name, type, domain, _) = result.endpoint else { return nil }
+                return WiFiFTPServer(
+                    id: "\(name)|\(type)|\(domain)",
+                    name: name,
+                    endpoint: result.endpoint
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.discoveredServers = sortedServers
+                if !sortedServers.isEmpty {
+                    self.authState = .granted
+                }
+            }
+        }
+
+        browser = newBrowser
+        newBrowser.start(queue: monitorQueue)
+
+        settleTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.browser?.cancel()
+                self.browser = nil
+                if self.authState == .checking && !self.isLocalNetworkBlockedByPath {
+                    self.authState = .granted
+                }
+            }
+        }
+    }
+
+    private func scheduleGrantConfirmation() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            if self.authState == .checking && !self.isLocalNetworkBlockedByPath {
+                self.authState = .granted
+            }
+        }
+    }
 }
 
 /// Outils réseau locaux : IP Wi-Fi de l'iPhone, détection VPN et test de joignabilité TCP IP:Port.
@@ -19,6 +195,17 @@ enum NetworkDiagnostics {
             }
             return hasActiveVPN ? "Hors Wi-Fi (VPN actif)" : "Wi-Fi déconnecté"
         }
+    }
+
+    static func isLocalNetworkDeniedError(_ error: NWError) -> Bool {
+        let ns = error as NSError
+        if ns.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
+            return true
+        }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == 1 {
+            return true
+        }
+        return false
     }
 
     static func snapshot() -> LocalNetworkSnapshot {
@@ -129,9 +316,12 @@ enum NetworkDiagnostics {
             let box = ProbeBox(continuation)
 
             let timeoutWork = DispatchWorkItem { [weak conn] in
+                let deniedByPath = conn?.currentPath?.unsatisfiedReason == .localNetworkDenied
                 conn?.stateUpdateHandler = nil
                 conn?.cancel()
-                if let waitErr = box.lastError() {
+                if deniedByPath {
+                    box.finish(.unreachable("Accès Réseau local bloqué par iOS (Réglages > OUT > Réseau local)."))
+                } else if let waitErr = box.lastError() {
                     box.finish(.unreachable(Self.describe(error: waitErr, host: cleanHost, port: port)))
                 } else {
                     box.finish(.unreachable("Délai dépassé : aucune réponse de \(cleanHost):\(port)."))
@@ -148,14 +338,16 @@ enum NetworkDiagnostics {
                     conn.cancel()
                     box.finish(.reachable(latencyMs: ms))
                 case .waiting(let err):
-                    let first = box.recordWait(err)
-                    let ns = err as NSError
-                    if ns.code == -65570 || (ns.domain == NSPOSIXErrorDomain && ns.code == 1) {
+                    if conn.currentPath?.unsatisfiedReason == .localNetworkDenied || isLocalNetworkDeniedError(err) {
                         timeoutWork.cancel()
                         conn.stateUpdateHandler = nil
                         conn.cancel()
                         box.finish(.unreachable("Accès Réseau local bloqué par iOS (Réglages > OUT > Réseau local)."))
-                    } else if first && ns.domain == NSPOSIXErrorDomain && (ns.code == 61 || ns.code == 51 || ns.code == 64 || ns.code == 65) {
+                        return
+                    }
+                    let first = box.recordWait(err)
+                    let ns = err as NSError
+                    if first && ns.domain == NSPOSIXErrorDomain && (ns.code == 61 || ns.code == 51 || ns.code == 64 || ns.code == 65) {
                         let work = DispatchWorkItem { [weak conn] in
                             timeoutWork.cancel()
                             conn?.stateUpdateHandler = nil
@@ -183,18 +375,16 @@ enum NetworkDiagnostics {
     }
 
     private static func describe(error: NWError, host: String, port: UInt16) -> String {
-        let ns = error as NSError
-        if ns.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
+        if isLocalNetworkDeniedError(error) {
             return "Accès Réseau local refusé par iOS (activez Réglages > OUT > Réseau local)."
         }
+        let ns = error as NSError
         if ns.domain == NSPOSIXErrorDomain {
             switch ns.code {
             case 61:
                 return "Port \(port) fermé ou refusé par \(host) (serveur arrêté ou pare-feu)."
             case 51, 64, 65:
                 return "Appareil \(host) introuvable sur le réseau Wi-Fi actuel."
-            case 1:
-                return "Permission réseau local refusée par iOS."
             default:
                 break
             }

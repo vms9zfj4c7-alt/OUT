@@ -4,6 +4,7 @@ import SwiftUI
 struct MainTabView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
+    @ObservedObject var localNetworkManager: LocalNetworkManager
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
 
     private var selectedTabBinding: Binding<OUTTab> {
@@ -18,6 +19,7 @@ struct MainTabView: View {
             OutilsHomeView(
                 ftpViewModel: ftpViewModel,
                 localFilesViewModel: localFilesViewModel,
+                localNetworkManager: localNetworkManager,
                 onOpenTab: { target in
                     withAnimation(AppleMotion.fluidSpring) {
                         selectedTabRaw = target.rawValue
@@ -31,6 +33,7 @@ struct MainTabView: View {
 
             FTPView(
                 viewModel: ftpViewModel,
+                localNetworkManager: localNetworkManager,
                 localFilesService: localFilesViewModel.service,
                 onOpenLocalFiles: {
                     withAnimation(AppleMotion.fluidSpring) {
@@ -51,6 +54,9 @@ struct MainTabView: View {
                 Label("Fichiers", systemImage: "folder.fill")
             }
             .tag(OUTTab.files)
+        }
+        .onAppear {
+            localNetworkManager.requestPermissionIfNeeded()
         }
     }
 }
