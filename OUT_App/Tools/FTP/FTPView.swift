@@ -147,6 +147,10 @@ struct FTPView: View {
                     set: { if !$0 { viewModel.errorMessage = nil } }
                 )
             ) {
+                Button("Voir les logs") {
+                    viewModel.errorMessage = nil
+                    showLogsSheet = true
+                }
                 Button("OK", role: .cancel) { viewModel.errorMessage = nil }
             } message: {
                 Text(viewModel.errorMessage ?? "")
@@ -166,7 +170,7 @@ struct FTPView: View {
 
                     HStack(spacing: 10) {
                         labeledField("Adresse IP / Hôte", placeholder: "192.168.1.50", text: $viewModel.host)
-                            .keyboardType(.URL)
+                            .keyboardType(.numbersAndPunctuation)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
 

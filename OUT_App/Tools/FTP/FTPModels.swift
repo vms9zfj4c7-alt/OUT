@@ -6,6 +6,10 @@ enum FTPError: LocalizedError, Equatable {
     case invalidPort
     case notConnected
     case connectionTimeout
+    case localNetworkDenied
+    case connectionRefused(String, UInt16)
+    case hostUnreachable(String)
+    case passivePortTimeout(String, UInt16)
     case connectionFailed(String)
     case authenticationFailed(String)
     case passiveModeFailed(String)
@@ -23,7 +27,15 @@ enum FTPError: LocalizedError, Equatable {
         case .notConnected:
             return "Aucune connexion FTP active."
         case .connectionTimeout:
-            return "Délai de connexion dépassé. Vérifiez l'IP, le port et le pare-feu du serveur."
+            return "Délai de connexion dépassé. Vérifiez l'IP, le port, le même Wi-Fi et que le serveur FTP est actif."
+        case .localNetworkDenied:
+            return "Accès au réseau local refusé par iOS. Ouvrez Réglages > Confidentialité et sécurité > Réseau local et activez OUT."
+        case .connectionRefused(let host, let port):
+            return "Connexion refusée par \(host):\(port). Vérifiez que le serveur FTP est lancé sur ce port et non bloqué par un pare-feu."
+        case .hostUnreachable(let host):
+            return "Appareil \(host) injoignable. Vérifiez que l'iPhone est sur le même Wi-Fi et désactivez tout VPN."
+        case .passivePortTimeout(let host, let port):
+            return "Serveur joint, mais le canal de données passif (\(host):\(port)) ne répond pas. Activez l'option NAT ou vérifiez le pare-feu."
         case .connectionFailed(let msg):
             return "Connexion FTP impossible : \(msg)"
         case .authenticationFailed(let msg):

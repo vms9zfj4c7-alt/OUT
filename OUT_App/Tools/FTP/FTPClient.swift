@@ -101,7 +101,7 @@ actor FTPClient {
 
         await log(.info, "Connexion vers \(cleanHost):\(profile.port)...")
 
-        let conn = try await openTCPConnection(host: cleanHost, port: profile.port, timeout: 10.0)
+        let conn = try await openTCPConnection(host: cleanHost, port: profile.port, timeout: 14.0, isDataChannel: false)
         self.controlConnection = conn
         self.activeProfile = profile
         self.controlRxBuffer.removeAll(keepingCapacity: true)
@@ -481,34 +481,68 @@ actor FTPClient {
 
         let pasvReply = try await sendCommand("PASV")
         if pasvReply.code == 227, let parsed = parsePASVResponse(pasvReply.message, controlHost: controlHost, forceControlHost: profile.forceControlHostForPassive) {
-            return try await openTCPConnection(host: parsed.host, port: parsed.port, timeout: 10.0)
+            if parsed.host != controlHost {
+                do {
+                    return try await openTCPConnection(host: parsed.host, port: parsed.port, timeout: 4.5, isDataChannel: true)
+                } catch {
+                    await log(.info, "Canal passif \(parsed.host):\(parsed.port) indisponible, repli sur \(controlHost):\(parsed.port)")
+                    return try await openTCPConnection(host: controlHost, port: parsed.port, timeout: 8.0, isDataChannel: true)
+                }
+            }
+            return try await openTCPConnection(host: parsed.host, port: parsed.port, timeout: 10.0, isDataChannel: true)
         }
 
         // Repli IPv6 / serveurs modernes : EPSV
         let epsvReply = try await sendCommand("EPSV")
         if epsvReply.code == 229, let port = parseEPSVPort(epsvReply.message) {
-            return try await openTCPConnection(host: controlHost, port: port, timeout: 10.0)
+            return try await openTCPConnection(host: controlHost, port: port, timeout: 10.0, isDataChannel: true)
         }
 
         throw FTPError.passiveModeFailed(pasvReply.message)
     }
 
-    private func openTCPConnection(host: String, port: UInt16, timeout: TimeInterval) async throws -> NWConnection {
+    private func openTCPConnection(
+        host: String,
+        port: UInt16,
+        timeout: TimeInterval,
+        isDataChannel: Bool
+    ) async throws -> NWConnection {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw FTPError.invalidPort
         }
 
+        let endpointHost: NWEndpoint.Host
+        if let ipv4 = IPv4Address(host) {
+            endpointHost = .ipv4(ipv4)
+        } else if let ipv6 = IPv6Address(host) {
+            endpointHost = .ipv6(ipv6)
+        } else {
+            endpointHost = .name(host, nil)
+        }
+
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
-        tcpOptions.connectionTimeout = max(3, Int(timeout))
+        tcpOptions.connectionTimeout = max(6, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        params.includePeerToPeer = true
+        let conn = NWConnection(host: endpointHost, port: nwPort, using: params)
+        let logCallback = self.onLog
 
         return try await withCheckedThrowingContinuation { continuation in
             let oneShot = OneShotContinuation<NWConnection>(continuation)
+            var fastFailItem: DispatchWorkItem? = nil
+            var lastWaitError: NWError? = nil
+
             let timeoutItem = DispatchWorkItem { [weak conn] in
+                fastFailItem?.cancel()
                 conn?.cancel()
-                oneShot.resume(throwing: FTPError.connectionTimeout)
+                if isDataChannel {
+                    oneShot.resume(throwing: FTPError.passivePortTimeout(host, port))
+                } else if let waitErr = lastWaitError, let mapped = Self.mapWaitingError(waitErr, host: host, port: port) {
+                    oneShot.resume(throwing: mapped)
+                } else {
+                    oneShot.resume(throwing: FTPError.connectionTimeout)
+                }
             }
             networkQueue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
 
@@ -516,22 +550,77 @@ actor FTPClient {
                 switch state {
                 case .ready:
                     timeoutItem.cancel()
+                    fastFailItem?.cancel()
                     conn.stateUpdateHandler = nil
                     oneShot.resume(returning: conn)
+                case .waiting(let error):
+                    lastWaitError = error
+                    let desc = error.localizedDescription
+                    Task { @MainActor in
+                        logCallback(.info, "Attente \(host):\(port) (\(desc))")
+                    }
+                    if let immediate = Self.mapImmediatePolicyError(error) {
+                        timeoutItem.cancel()
+                        fastFailItem?.cancel()
+                        conn.stateUpdateHandler = nil
+                        conn.cancel()
+                        oneShot.resume(throwing: immediate)
+                    } else if fastFailItem == nil, let mapped = Self.mapWaitingError(error, host: host, port: port) {
+                        let work = DispatchWorkItem { [weak conn] in
+                            timeoutItem.cancel()
+                            conn?.stateUpdateHandler = nil
+                            conn?.cancel()
+                            oneShot.resume(throwing: mapped)
+                        }
+                        fastFailItem = work
+                        networkQueue.asyncAfter(deadline: .now() + 2.2, execute: work)
+                    }
                 case .failed(let error):
                     timeoutItem.cancel()
+                    fastFailItem?.cancel()
                     conn.stateUpdateHandler = nil
                     conn.cancel()
-                    oneShot.resume(throwing: FTPError.connectionFailed(error.localizedDescription))
+                    oneShot.resume(throwing: Self.mapWaitingError(error, host: host, port: port) ?? FTPError.connectionFailed(error.localizedDescription))
                 case .cancelled:
                     timeoutItem.cancel()
+                    fastFailItem?.cancel()
                     conn.stateUpdateHandler = nil
-                    oneShot.resume(throwing: FTPError.connectionTimeout)
+                    oneShot.resume(throwing: isDataChannel ? FTPError.passivePortTimeout(host, port) : FTPError.connectionTimeout)
                 default:
                     break
                 }
             }
             conn.start(queue: networkQueue)
+        }
+    }
+
+    private static func mapImmediatePolicyError(_ error: NWError) -> FTPError? {
+        switch error {
+        case .dns(let dnsCode) where dnsCode == -65570:
+            return .localNetworkDenied
+        case .posix(let code) where code == .EPERM:
+            return .localNetworkDenied
+        default:
+            return nil
+        }
+    }
+
+    private static func mapWaitingError(_ error: NWError, host: String, port: UInt16) -> FTPError? {
+        if let policy = mapImmediatePolicyError(error) {
+            return policy
+        }
+        switch error {
+        case .posix(let code):
+            switch code {
+            case .ECONNREFUSED:
+                return .connectionRefused(host, port)
+            case .ENETUNREACH, .EHOSTUNREACH, .EHOSTDOWN:
+                return .hostUnreachable(host)
+            default:
+                return nil
+            }
+        default:
+            return nil
         }
     }
 
@@ -599,7 +688,7 @@ actor FTPClient {
                 return String(data: lineData, encoding: .isoLatin1) ?? String(decoding: lineData, as: UTF8.self)
             }
 
-            let chunk = try await receiveChunk(from: conn, maxLength: 8192)
+            let chunk = try await receiveChunk(from: conn, maxLength: 8192, timeout: 12.0)
             guard let data = chunk, !data.isEmpty else {
                 throw FTPError.unexpectedDisconnect
             }
@@ -607,10 +696,19 @@ actor FTPClient {
         }
     }
 
-    private func receiveChunk(from conn: NWConnection, maxLength: Int) async throws -> Data? {
+    private func receiveChunk(from conn: NWConnection, maxLength: Int, timeout: TimeInterval? = nil) async throws -> Data? {
         try await withCheckedThrowingContinuation { continuation in
             let oneShot = OneShotContinuation<Data?>(continuation)
+            var timeoutItem: DispatchWorkItem? = nil
+            if let timeout {
+                let work = DispatchWorkItem {
+                    oneShot.resume(throwing: FTPError.connectionTimeout)
+                }
+                timeoutItem = work
+                networkQueue.asyncAfter(deadline: .now() + timeout, execute: work)
+            }
             conn.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
+                timeoutItem?.cancel()
                 if let data, !data.isEmpty {
                     oneShot.resume(returning: data)
                     return
