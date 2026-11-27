@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// Continuation thread-safe garantie à usage unique (évite tout crash en cas de timeout + erreur simultanés).
-private final class OneShotContinuation<T> {
+private final class OneShotContinuation<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Error>?
 
@@ -27,8 +27,42 @@ private final class OneShotContinuation<T> {
     }
 }
 
+private final class TCPConnectStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fastFailItem: DispatchWorkItem?
+    private var lastWaitError: NWError?
+
+    func recordWaiting(_ error: NWError) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        lastWaitError = error
+        return fastFailItem == nil
+    }
+
+    func setFastFail(_ item: DispatchWorkItem) {
+        lock.lock()
+        fastFailItem?.cancel()
+        fastFailItem = item
+        lock.unlock()
+    }
+
+    func cancelFastFail() {
+        lock.lock()
+        let item = fastFailItem
+        fastFailItem = nil
+        lock.unlock()
+        item?.cancel()
+    }
+
+    func consumeLastWaitError() -> NWError? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastWaitError
+    }
+}
+
 /// Jeton d'annulation hors-actor permettant d'interrompre immédiatement un transfert en cours.
-final class FTPTransferCancellationToken {
+final class FTPTransferCancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var activeDataConnection: NWConnection?
@@ -84,9 +118,9 @@ actor FTPClient {
     private var supportsMLSD: Bool = false
     private var currentRemotePath: String = "/"
 
-    private let onLog: @MainActor (FTPLogEntry.Direction, String) -> Void
+    private let onLog: @MainActor @Sendable (FTPLogEntry.Direction, String) -> Void
 
-    init(onLog: @escaping @MainActor (FTPLogEntry.Direction, String) -> Void) {
+    init(onLog: @escaping @MainActor @Sendable (FTPLogEntry.Direction, String) -> Void) {
         self.onLog = onLog
     }
 
@@ -517,7 +551,7 @@ actor FTPClient {
         } else if let ipv6 = IPv6Address(host) {
             endpointHost = .ipv6(ipv6)
         } else {
-            endpointHost = .name(host, nil)
+            endpointHost = NWEndpoint.Host(host)
         }
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -530,15 +564,15 @@ actor FTPClient {
 
         return try await withCheckedThrowingContinuation { continuation in
             let oneShot = OneShotContinuation<NWConnection>(continuation)
-            var fastFailItem: DispatchWorkItem? = nil
-            var lastWaitError: NWError? = nil
+            let stateBox = TCPConnectStateBox()
 
             let timeoutItem = DispatchWorkItem { [weak conn] in
-                fastFailItem?.cancel()
+                stateBox.cancelFastFail()
                 conn?.cancel()
                 if isDataChannel {
                     oneShot.resume(throwing: FTPError.passivePortTimeout(host, port))
-                } else if let waitErr = lastWaitError, let mapped = Self.mapWaitingError(waitErr, host: host, port: port) {
+                } else if let waitErr = stateBox.consumeLastWaitError(),
+                          let mapped = Self.mapWaitingError(waitErr, host: host, port: port) {
                     oneShot.resume(throwing: mapped)
                 } else {
                     oneShot.resume(throwing: FTPError.connectionTimeout)
@@ -550,40 +584,40 @@ actor FTPClient {
                 switch state {
                 case .ready:
                     timeoutItem.cancel()
-                    fastFailItem?.cancel()
+                    stateBox.cancelFastFail()
                     conn.stateUpdateHandler = nil
                     oneShot.resume(returning: conn)
                 case .waiting(let error):
-                    lastWaitError = error
+                    let shouldScheduleFastFail = stateBox.recordWaiting(error)
                     let desc = error.localizedDescription
                     Task { @MainActor in
                         logCallback(.info, "Attente \(host):\(port) (\(desc))")
                     }
                     if let immediate = Self.mapImmediatePolicyError(error) {
                         timeoutItem.cancel()
-                        fastFailItem?.cancel()
+                        stateBox.cancelFastFail()
                         conn.stateUpdateHandler = nil
                         conn.cancel()
                         oneShot.resume(throwing: immediate)
-                    } else if fastFailItem == nil, let mapped = Self.mapWaitingError(error, host: host, port: port) {
+                    } else if shouldScheduleFastFail, let mapped = Self.mapWaitingError(error, host: host, port: port) {
                         let work = DispatchWorkItem { [weak conn] in
                             timeoutItem.cancel()
                             conn?.stateUpdateHandler = nil
                             conn?.cancel()
                             oneShot.resume(throwing: mapped)
                         }
-                        fastFailItem = work
+                        stateBox.setFastFail(work)
                         networkQueue.asyncAfter(deadline: .now() + 2.2, execute: work)
                     }
                 case .failed(let error):
                     timeoutItem.cancel()
-                    fastFailItem?.cancel()
+                    stateBox.cancelFastFail()
                     conn.stateUpdateHandler = nil
                     conn.cancel()
                     oneShot.resume(throwing: Self.mapWaitingError(error, host: host, port: port) ?? FTPError.connectionFailed(error.localizedDescription))
                 case .cancelled:
                     timeoutItem.cancel()
-                    fastFailItem?.cancel()
+                    stateBox.cancelFastFail()
                     conn.stateUpdateHandler = nil
                     oneShot.resume(throwing: isDataChannel ? FTPError.passivePortTimeout(host, port) : FTPError.connectionTimeout)
                 default:
@@ -699,13 +733,12 @@ actor FTPClient {
     private func receiveChunk(from conn: NWConnection, maxLength: Int, timeout: TimeInterval? = nil) async throws -> Data? {
         try await withCheckedThrowingContinuation { continuation in
             let oneShot = OneShotContinuation<Data?>(continuation)
-            var timeoutItem: DispatchWorkItem? = nil
-            if let timeout {
+            let timeoutItem: DispatchWorkItem? = timeout.map { seconds in
                 let work = DispatchWorkItem {
                     oneShot.resume(throwing: FTPError.connectionTimeout)
                 }
-                timeoutItem = work
-                networkQueue.asyncAfter(deadline: .now() + timeout, execute: work)
+                networkQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+                return work
             }
             conn.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
                 timeoutItem?.cancel()
