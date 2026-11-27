@@ -1,0 +1,50 @@
+name: OUT
+options:
+  bundleIdPrefix: com.out
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    PRODUCT_BUNDLE_IDENTIFIER: com.out.app
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  configs:
+    Release:
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      GCC_OPTIMIZATION_LEVEL: "s"
+      DEAD_CODE_STRIPPING: "YES"
+
+targets:
+  OUT:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OUT_App
+        excludes:
+          - "**/*.plist"
+    dependencies:
+      - sdk: Network.framework
+      - sdk: QuickLook.framework
+      - sdk: PhotosUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleDisplayName: OUT
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: "OUT utilise le réseau local pour se connecter à vos serveurs de fichiers (FTP) par adresse IP."
+        NSPhotoLibraryUsageDescription: "OUT accède uniquement aux photos ou vidéos que vous choisissez pour les envoyer par FTP ou les enregistrer."

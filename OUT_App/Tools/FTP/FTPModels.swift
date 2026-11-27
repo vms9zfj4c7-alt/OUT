@@ -1,0 +1,233 @@
+import Foundation
+
+/// Erreurs réseau et protocole FTP traduites en français.
+enum FTPError: LocalizedError, Equatable {
+    case invalidHost
+    case invalidPort
+    case notConnected
+    case connectionTimeout
+    case connectionFailed(String)
+    case authenticationFailed(String)
+    case passiveModeFailed(String)
+    case serverError(Int, String)
+    case fileAccessFailed(String)
+    case transferCancelled
+    case unexpectedDisconnect
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidHost:
+            return "Adresse IP ou nom d'hôte FTP invalide."
+        case .invalidPort:
+            return "Port FTP invalide (1 à 65535)."
+        case .notConnected:
+            return "Aucune connexion FTP active."
+        case .connectionTimeout:
+            return "Délai de connexion dépassé. Vérifiez l'IP, le port et le pare-feu du serveur."
+        case .connectionFailed(let msg):
+            return "Connexion FTP impossible : \(msg)"
+        case .authenticationFailed(let msg):
+            return "Identifiant ou mot de passe refusé : \(msg)"
+        case .passiveModeFailed(let msg):
+            return "Impossible d'ouvrir le canal de données passif : \(msg)"
+        case .serverError(let code, let msg):
+            return "Erreur FTP \(code) : \(msg)"
+        case .fileAccessFailed(let msg):
+            return "Accès au fichier impossible : \(msg)"
+        case .transferCancelled:
+            return "Transfert annulé."
+        case .unexpectedDisconnect:
+            return "Le serveur FTP a fermé la connexion."
+        }
+    }
+}
+
+/// Profil de serveur FTP sauvegardé localement.
+struct FTPServerProfile: Identifiable, Codable, Equatable {
+    var id: UUID
+    var name: String
+    var host: String
+    var port: UInt16
+    var username: String
+    var password: String
+    var initialPath: String
+    var forceControlHostForPassive: Bool
+    var lastUsedAt: Date
+
+    init(
+        id: UUID = UUID(),
+        name: String = "",
+        host: String,
+        port: UInt16 = 21,
+        username: String = "anonymous",
+        password: String = "",
+        initialPath: String = "/",
+        forceControlHostForPassive: Bool = false,
+        lastUsedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+        self.initialPath = initialPath
+        self.forceControlHostForPassive = forceControlHostForPassive
+        self.lastUsedAt = lastUsedAt
+    }
+
+    var displayTitle: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "\(host):\(port)" : trimmed
+    }
+
+    var subtitle: String {
+        let userLabel = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "anonymous" : username
+        return "\(userLabel)@\(host):\(port)"
+    }
+}
+
+/// État courant du client FTP.
+enum FTPConnectionState: Equatable {
+    case disconnected
+    case connecting(String)
+    case authenticating(String)
+    case connected(host: String, path: String)
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .connecting, .authenticating:
+            return true
+        case .disconnected, .connected:
+            return false
+        }
+    }
+
+    var statusText: String {
+        switch self {
+        case .disconnected:
+            return "Déconnecté"
+        case .connecting(let host):
+            return "Connexion à \(host)..."
+        case .authenticating(let host):
+            return "Authentification (\(host))..."
+        case .connected(let host, _):
+            return "Connecté : \(host)"
+        }
+    }
+}
+
+/// Élément fichier ou dossier distant sur un serveur FTP.
+struct FTPItem: Identifiable, Equatable, Hashable {
+    var id: String { fullPath }
+    let name: String
+    let fullPath: String
+    let isDirectory: Bool
+    let size: Int64?
+    let modifiedDate: Date?
+    let permissions: String?
+
+    var fileExtension: String {
+        guard !isDirectory else { return "" }
+        return (name as NSString).pathExtension.lowercased()
+    }
+
+    var formattedSize: String {
+        if isDirectory {
+            return "Dossier"
+        }
+        guard let size else { return "Taille inconnue" }
+        return OUTFormatters.formatSize(size)
+    }
+
+    var formattedDate: String? {
+        guard let modifiedDate else { return nil }
+        return OUTFormatters.formatDate(modifiedDate)
+    }
+}
+
+/// Critère de tri dans l'explorateur FTP.
+enum FTPSortOption: Int, CaseIterable, Identifiable {
+    case name
+    case size
+    case date
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .name: return "Nom"
+        case .size: return "Taille"
+        case .date: return "Date"
+        }
+    }
+}
+
+/// Portée de recherche de la barre de recherche FTP.
+enum FTPSearchScope: Int, CaseIterable, Identifiable {
+    case currentFolder
+    case recursive
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .currentFolder: return "Dossier actuel"
+        case .recursive: return "Sous-dossiers"
+        }
+    }
+}
+
+/// Transfert FTP en cours (envoi ou récupération).
+struct FTPTransferTask: Identifiable, Equatable {
+    enum Direction: Equatable {
+        case upload
+        case download
+
+        var label: String {
+            switch self {
+            case .upload: return "Envoi FTP"
+            case .download: return "Récupération FTP"
+            }
+        }
+    }
+
+    let id: UUID
+    let filename: String
+    let direction: Direction
+    var bytesTransferred: Int64
+    var totalBytes: Int64?
+
+    var progress: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(max(Double(bytesTransferred) / Double(totalBytes), 0.0), 1.0)
+    }
+
+    var statusLine: String {
+        if let totalBytes, totalBytes > 0 {
+            let pct = Int(((Double(bytesTransferred) / Double(totalBytes)) * 100.0).rounded())
+            return "\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)"
+        }
+        return OUTFormatters.formatSize(bytesTransferred)
+    }
+}
+
+/// Entrée du journal protocole FTP.
+struct FTPLogEntry: Identifiable, Equatable {
+    enum Direction: String {
+        case cmd = "CMD"
+        case rsp = "RSP"
+        case info = "INFO"
+        case err = "ERR"
+    }
+
+    let id = UUID()
+    let timestamp = Date()
+    let direction: Direction
+    let message: String
+}
