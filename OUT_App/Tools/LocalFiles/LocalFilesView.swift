@@ -2,14 +2,14 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-/// Coffre de fichiers locaux OUT : recherche, aperçu QuickLook, partage et envoi rapide vers FTP.
+/// Coffre local OUT : recherche, aperçu QuickLook, partage et envoi FTP en un geste.
 struct LocalFilesView: View {
     @ObservedObject var viewModel: LocalFilesViewModel
     @ObservedObject var ftpViewModel: FTPViewModel
 
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
     @State private var itemToRename: LocalFileItem?
@@ -21,96 +21,42 @@ struct LocalFilesView: View {
             VStack(spacing: 0) {
                 if let notice = viewModel.statusNotice {
                     HStack {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.white)
                         Text(notice)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                         Spacer()
-                        Button("OK") { viewModel.statusNotice = nil }
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white)
+                        Button {
+                            viewModel.statusNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(Color.teal)
                 }
 
-                // Barre d'actions locales
-                HStack(spacing: 8) {
-                    Button {
-                        AppHaptics.light()
-                        viewModel.goUp()
-                    } label: {
-                        Text("Parent")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .disabled(viewModel.isAtRoot)
-
-                    Button {
-                        AppHaptics.selection()
-                        showNewFolderAlert = true
-                    } label: {
-                        Text("+ Dossier")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    Menu {
-                        Button("Depuis Fichiers iPhone") { showFileImporter = true }
-                        Button("Depuis Photothèque") { showPhotosPicker = true }
-                    } label: {
-                        Text("Importer")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.teal)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Menu {
-                        Picker("Trier par", selection: $viewModel.sortOption) {
-                            ForEach(FTPSortOption.allCases) { opt in
-                                Text(opt.title).tag(opt)
-                            }
-                        }
-                    } label: {
-                        Text("Tri : \(viewModel.sortOption.title)")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemGroupedBackground))
-
-                Divider()
-
                 List {
                     Section {
                         if viewModel.filteredItems.isEmpty {
-                            VStack(spacing: 8) {
-                                Text(viewModel.searchText.isEmpty ? "Coffre Local vide" : "Aucun fichier trouvé")
+                            VStack(spacing: 10) {
+                                Image(systemName: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                Text(viewModel.searchText.isEmpty ? "Aucun fichier local" : "Aucun résultat")
                                     .font(.subheadline.weight(.semibold))
                                     .multilineTextAlignment(.center)
-                                Text("Les fichiers récupérés depuis FTP ou importés depuis l'iPhone apparaissent ici et dans l'app Fichiers d'Apple.")
+                                Text("Les téléchargements FTP et imports iPhone apparaissent ici et dans l'app Fichiers.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
+                            .padding(.vertical, 28)
                             .listRowBackground(Color.clear)
                         } else {
                             ForEach(viewModel.filteredItems) { item in
@@ -126,27 +72,49 @@ struct LocalFilesView: View {
                                         ftpViewModel.uploadLocalFileItem(item)
                                     }
                                 )
-                                .contextMenu {
-                                    Button(item.isDirectory ? "Ouvrir" : "Aperçu") {
-                                        viewModel.openItem(item)
-                                    }
-                                    if ftpViewModel.isConnected && !item.isDirectory {
-                                        Button("Envoyer vers FTP") {
-                                            ftpViewModel.uploadLocalFileItem(item)
-                                        }
+                                .swipeActions(edge: .trailing) {
+                                    Button("Supprimer", role: .destructive) {
+                                        itemToDelete = item
                                     }
                                     Button("Renommer") {
                                         renameText = item.name
                                         itemToRename = item
                                     }
-                                    Button("Supprimer", role: .destructive) {
+                                    .tint(.orange)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        viewModel.openItem(item)
+                                    } label: {
+                                        Label(item.isDirectory ? "Ouvrir" : "Aperçu", systemImage: item.isDirectory ? "folder" : "eye")
+                                    }
+                                    if ftpViewModel.isConnected && !item.isDirectory {
+                                        Button {
+                                            ftpViewModel.uploadLocalFileItem(item)
+                                        } label: {
+                                            Label("Envoyer vers FTP", systemImage: "arrow.up.circle")
+                                        }
+                                    }
+                                    Button {
+                                        renameText = item.name
+                                        itemToRename = item
+                                    } label: {
+                                        Label("Renommer", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
                                         itemToDelete = item
+                                    } label: {
+                                        Label("Supprimer", systemImage: "trash")
                                     }
                                 }
                             }
                         }
                     } header: {
-                        Text("Dossier : \(viewModel.relativePathDisplay)")
+                        Text(viewModel.isAtRoot ? "Documents OUT" : viewModel.relativePathDisplay)
+                    } footer: {
+                        if !viewModel.filteredItems.isEmpty {
+                            Text("\(viewModel.filteredItems.count) élément(s) • \(viewModel.totalFolderSizeText)")
+                        }
                     }
                 }
                 .listStyle(.insetGrouped)
@@ -159,12 +127,58 @@ struct LocalFilesView: View {
             .navigationTitle("Fichiers")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Actualiser") {
-                        AppHaptics.light()
-                        viewModel.refresh()
+                ToolbarItem(placement: .topBarLeading) {
+                    if !viewModel.isAtRoot {
+                        Button {
+                            AppHaptics.light()
+                            viewModel.goUp()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left")
+                                Text("Retour")
+                            }
+                            .font(.subheadline.weight(.medium))
+                        }
                     }
-                    .font(.subheadline.weight(.medium))
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Menu {
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Importer depuis Fichiers", systemImage: "doc.badge.plus")
+                            }
+                            Button {
+                                showPhotosPicker = true
+                            } label: {
+                                Label("Importer depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                            }
+                            Button {
+                                showNewFolderAlert = true
+                            } label: {
+                                Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+
+                        Menu {
+                            Picker("Trier par", selection: $viewModel.sortOption) {
+                                ForEach(FTPSortOption.allCases) { opt in
+                                    Text(opt.title).tag(opt)
+                                }
+                            }
+                            Button {
+                                viewModel.refresh()
+                            } label: {
+                                Label("Actualiser", systemImage: "arrow.clockwise")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
                 }
             }
             .onAppear {
@@ -179,13 +193,17 @@ struct LocalFilesView: View {
             }
             .photosPicker(
                 isPresented: $showPhotosPicker,
-                selection: $selectedPhotoItem,
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 20,
                 matching: .any(of: [.images, .videos])
             )
-            .onChange(of: selectedPhotoItem) { newItem in
-                guard let newItem else { return }
-                selectedPhotoItem = nil
-                viewModel.importPhoto(newItem)
+            .onChange(of: selectedPhotoItems) { newItems in
+                guard !newItems.isEmpty else { return }
+                let picked = newItems
+                selectedPhotoItems = []
+                for item in picked {
+                    viewModel.importPhoto(item)
+                }
             }
             .sheet(item: $viewModel.previewItem) { item in
                 QuickLookPreviewSheet(url: item.url)
@@ -254,21 +272,21 @@ private struct LocalFileRowView: View {
     let onUploadFTP: () -> Void
 
     var body: some View {
-        let badge = OUTFileTypeClassifier.badge(fileExtension: item.fileExtension, isDirectory: item.isDirectory)
+        let visual = OUTFileTypeClassifier.visual(fileExtension: item.fileExtension, isDirectory: item.isDirectory)
 
         HStack(spacing: 12) {
             Button(action: onTap) {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(badge.color.opacity(0.15))
-                            .frame(width: 40, height: 40)
-                        Text(badge.code)
-                            .font(.caption2.weight(.black))
-                            .foregroundStyle(badge.color)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(visual.color.opacity(0.14))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: visual.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(visual.color)
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
@@ -296,19 +314,27 @@ private struct LocalFileRowView: View {
             }
             .buttonStyle(.plain)
 
-            if !item.isDirectory {
-                if canUploadFTP {
-                    Button("FTP", action: onUploadFTP)
-                        .font(.caption2.weight(.bold))
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+            if item.isDirectory {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            } else {
+                HStack(spacing: 12) {
+                    if canUploadFTP {
+                        Button(action: onUploadFTP) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    ShareLink(item: item.url) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                ShareLink(item: item.url) {
-                    Text("Partager")
-                        .font(.caption2.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
         .padding(.vertical, 2)

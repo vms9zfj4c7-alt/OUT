@@ -49,6 +49,10 @@ final class LocalFilesService: ObservableObject {
         currentDirectory.standardizedFileURL == rootDirectory.standardizedFileURL
     }
 
+    var totalBytesInFolder: Int64 {
+        items.reduce(0) { $0 + ($1.size ?? 0) }
+    }
+
     var relativePathDisplay: String {
         let rootPath = rootDirectory.standardizedFileURL.path
         let curPath = currentDirectory.standardizedFileURL.path

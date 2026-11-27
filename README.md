@@ -19,9 +19,13 @@ Application iPhone / iPad (**iOS 16+**, **SwiftUI**, **Network**, **QuickLook**,
 
 ### 2. Coffre Local OUT (`Tools/LocalFiles/`)
 - Stockage dans `Documents/` visible directement dans l'application **Fichiers** d'Apple (`Sur mon iPhone > OUT`).
-- Barre de recherche, tri, sous-dossiers, import depuis Fichiers iPhone / Photothèque, aperçu natif **QuickLook** (`PDF`, images, vidéos, texte, archives), **Partage iOS** et envoi direct vers le serveur FTP connecté.
+- Barre de recherche, tri, sous-dossiers, import multiple depuis Fichiers iPhone / Photothèque, aperçu natif **QuickLook** (`PDF`, images, vidéos, texte, archives), **Partage iOS** et envoi direct vers le serveur FTP connecté.
 
-### 3. Architecture modulaire (`Tools/Registry/ToolRegistry.swift`)
+### 3. Testeur IP & Port (`Tools/NetworkProbe/`)
+- Affiche en temps réel l'adresse IP Wi-Fi de l'iPhone et détecte la présence d'un VPN actif.
+- Teste la joignabilité TCP directe sur n'importe quelle paire `IP:Port` (ex. `21`, `1337`, `22`, `80`, `8888`) avec mesure de latence en millisecondes et diagnostic précis (`Réseau local iOS bloqué`, `Port refusé`, `Hôte introuvable`).
+
+### 4. Architecture modulaire (`Tools/Registry/ToolRegistry.swift`)
 Chaque futur outil (serveur Wi-Fi HTTP, SFTP, scanner réseau, etc.) peut être ajouté comme module autonome dans `OUT_App/Tools/` et enregistré dans `ToolRegistry`.
 
 ---

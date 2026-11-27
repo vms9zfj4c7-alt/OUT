@@ -2,7 +2,7 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-/// Interface complète de l'outil Client FTP : connexion IP, exploration, recherche, envoi et récupération.
+/// Explorateur et client FTP complet : connexion rapide, recherche, multi-envoi et récupération.
 struct FTPView: View {
     @ObservedObject var viewModel: FTPViewModel
     @ObservedObject var localFilesService: LocalFilesService
@@ -10,9 +10,11 @@ struct FTPView: View {
 
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showLocalUploadSheet = false
     @State private var showLogsSheet = false
+    @State private var showAdvancedOptions = false
+    @State private var revealPassword = false
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
     @State private var itemToRename: FTPItem?
@@ -23,10 +25,6 @@ struct FTPView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if viewModel.isConnected || viewModel.connectionState.isBusy {
-                    connectedBanner
-                }
-
                 if let notice = viewModel.statusNotice {
                     statusNoticeBanner(notice)
                 }
@@ -38,47 +36,114 @@ struct FTPView: View {
                 if viewModel.isConnected {
                     connectedExplorerContent
                 } else {
-                    disconnectedConnectContent
+                    disconnectedConnectForm
                 }
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("FTP")
+            .navigationTitle(viewModel.isConnected ? viewModel.connectionState.statusText : "FTP")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 10) {
-                        if viewModel.isConnected {
-                            Button("Actualiser") {
-                                AppHaptics.light()
-                                viewModel.refreshCurrentDirectory()
+                ToolbarItem(placement: .topBarLeading) {
+                    if viewModel.canGoUp {
+                        Button {
+                            AppHaptics.light()
+                            viewModel.goUp()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left")
+                                Text("Retour")
                             }
                             .font(.subheadline.weight(.medium))
                         }
-
-                        Button("Logs") {
-                            AppHaptics.selection()
-                            showLogsSheet = true
-                        }
-                        .font(.subheadline.weight(.medium))
                     }
                 }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        if viewModel.isConnected {
+                            Menu {
+                                Button {
+                                    showFileImporter = true
+                                } label: {
+                                    Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
+                                }
+                                Button {
+                                    showPhotosPicker = true
+                                } label: {
+                                    Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                                }
+                                Button {
+                                    showLocalUploadSheet = true
+                                } label: {
+                                    Label("Depuis Coffre OUT", systemImage: "folder")
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up.doc")
+                            }
+
+                            Menu {
+                                Button {
+                                    showNewFolderAlert = true
+                                } label: {
+                                    Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                                }
+                                Button {
+                                    viewModel.refreshCurrentDirectory()
+                                } label: {
+                                    Label("Actualiser", systemImage: "arrow.clockwise")
+                                }
+                                Picker("Trier par", selection: $viewModel.sortOption) {
+                                    ForEach(FTPSortOption.allCases) { opt in
+                                        Text(opt.title).tag(opt)
+                                    }
+                                }
+                                Button {
+                                    showLogsSheet = true
+                                } label: {
+                                    Label("Journal FTP", systemImage: "terminal")
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    AppHaptics.soft()
+                                    viewModel.disconnect()
+                                } label: {
+                                    Label("Déconnecter", systemImage: "xmark.circle")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                        } else {
+                            Button {
+                                AppHaptics.selection()
+                                showLogsSheet = true
+                            } label: {
+                                Image(systemName: "terminal")
+                            }
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                viewModel.refreshNetworkStatus()
             }
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.item],
-                allowsMultipleSelection: false
+                allowsMultipleSelection: true
             ) { result in
                 viewModel.uploadExternalPickedFiles(result)
             }
             .photosPicker(
                 isPresented: $showPhotosPicker,
-                selection: $selectedPhotoItem,
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 20,
                 matching: .any(of: [.images, .videos])
             )
-            .onChange(of: selectedPhotoItem) { newItem in
-                guard let newItem else { return }
-                selectedPhotoItem = nil
-                viewModel.uploadPhotoPickerItem(newItem)
+            .onChange(of: selectedPhotoItems) { newItems in
+                guard !newItems.isEmpty else { return }
+                let picked = newItems
+                selectedPhotoItems = []
+                viewModel.uploadPhotoPickerItems(picked)
             }
             .sheet(isPresented: $showLocalUploadSheet) {
                 LocalUploadPickerSheet(localFilesService: localFilesService) { localItem in
@@ -93,10 +158,10 @@ struct FTPView: View {
                 QuickLookPreviewSheet(url: item.url)
             }
             .sheet(item: $detailItem) { item in
-                FTPItemDetailsSheet(item: item, onDownload: {
+                FTPItemDetailsSheet(item: item) {
                     detailItem = nil
                     viewModel.downloadItem(item)
-                })
+                }
             }
             .alert("Nouveau dossier distant", isPresented: $showNewFolderAlert) {
                 TextField("Nom du dossier", text: $newFolderName)
@@ -158,259 +223,217 @@ struct FTPView: View {
         }
     }
 
-    // MARK: - Vue non connectée (Connexion IP + Serveurs enregistrés)
+    // MARK: - Vue non connectée (Apple Grouped Form propre et épuré)
 
-    private var disconnectedConnectContent: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                VStack(spacing: 12) {
-                    Text("Connexion Serveur FTP")
-                        .font(.headline.weight(.bold))
-                        .multilineTextAlignment(.center)
-
-                    HStack(spacing: 10) {
-                        labeledField("Adresse IP / Hôte", placeholder: "192.168.1.50", text: $viewModel.host)
-                            .keyboardType(.numbersAndPunctuation)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        labeledField("Port", placeholder: "21", text: $viewModel.portText)
-                            .keyboardType(.numberPad)
-                            .frame(width: 78)
+    private var disconnectedConnectForm: some View {
+        Form {
+            Section {
+                HStack(spacing: 10) {
+                    LivePulseBeacon(
+                        color: viewModel.networkSnapshot.wifiIPv4 == nil ? .orange : .green,
+                        isPulsing: false,
+                        dotSize: 8
+                    )
+                    Text(viewModel.networkSnapshot.statusSummary)
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    NavigationLink("Tester port") {
+                        NetworkProbeView(
+                            initialHost: viewModel.host,
+                            initialPort: viewModel.portText
+                        )
                     }
+                    .font(.caption.weight(.semibold))
+                }
+            }
 
-                    HStack(spacing: 10) {
-                        labeledField("Identifiant", placeholder: "anonymous", text: $viewModel.username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+            Section {
+                HStack(spacing: 10) {
+                    Text("IP / Hôte")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .leading)
+                    TextField("192.168.1.21", text: $viewModel.host)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Mot de passe")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            SecureField("Optionnel", text: $viewModel.password)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 9)
-                                .background(Color(.tertiarySystemFill))
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        labeledField("Dossier initial", placeholder: "/", text: $viewModel.initialPath)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        labeledField("Nom (favori)", placeholder: "Mon PC / NAS", text: $viewModel.profileName)
-                    }
-
-                    Toggle("Utiliser l'IP hôte en mode passif (NAT)", isOn: $viewModel.forceControlHostForPassive)
-                        .font(.caption.weight(.medium))
-                        .padding(.top, 2)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            AppHaptics.selection()
-                            viewModel.saveCurrentProfileBookmark()
-                        } label: {
-                            Text("Enregistrer")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(Color(.tertiarySystemFill))
-                                .foregroundStyle(.primary)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .buttonStyle(TactileScaleButtonStyle())
-
-                        Button {
-                            AppHaptics.medium()
-                            viewModel.connectManual()
-                        } label: {
-                            HStack(spacing: 6) {
-                                if viewModel.connectionState.isBusy {
-                                    ProgressView().tint(.white)
-                                }
-                                Text(viewModel.connectionState.isBusy ? "Connexion..." : "Se connecter")
-                                    .font(.subheadline.weight(.bold))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(Color.accentColor)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .buttonStyle(TactileScaleButtonStyle())
-                        .disabled(viewModel.connectionState.isBusy)
+                HStack(spacing: 10) {
+                    Text("Port")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .leading)
+                    TextField("21", text: $viewModel.portText)
+                        .keyboardType(.numberPad)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        portPresetChip(21)
+                        portPresetChip(1337)
                     }
                 }
-                .padding(16)
-                .appleGroupedCard(cornerRadius: 18)
 
-                if !viewModel.savedProfiles.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("SERVEURS ENREGISTRÉS")
-                            .font(.caption.weight(.bold))
-                            .tracking(0.6)
+                HStack(spacing: 10) {
+                    Text("Identifiant")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .leading)
+                    TextField("anonymous", text: $viewModel.username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                HStack(spacing: 10) {
+                    Text("Mot de passe")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .leading)
+                    Group {
+                        if revealPassword {
+                            TextField("Optionnel", text: $viewModel.password)
+                        } else {
+                            SecureField("Optionnel", text: $viewModel.password)
+                        }
+                    }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    Button {
+                        revealPassword.toggle()
+                    } label: {
+                        Image(systemName: revealPassword ? "eye.slash" : "eye")
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.borderless)
+                }
 
-                        VStack(spacing: 0) {
-                            ForEach(Array(viewModel.savedProfiles.enumerated()), id: \.element.id) { index, profile in
-                                HStack(spacing: 12) {
-                                    Button {
-                                        AppHaptics.selection()
-                                        viewModel.applyProfileToForm(profile)
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .fill(Color.accentColor.opacity(0.14))
-                                                    .frame(width: 42, height: 42)
-                                                Text("FTP")
-                                                    .font(.caption.weight(.black))
-                                                    .foregroundStyle(Color.accentColor)
-                                            }
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(profile.displayTitle)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                Text(profile.subtitle)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer(minLength: 4)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
+                DisclosureGroup("Options avancées", isExpanded: $showAdvancedOptions) {
+                    HStack {
+                        Text("Dossier")
+                            .foregroundStyle(.secondary)
+                        TextField("/", text: $viewModel.initialPath)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    HStack {
+                        Text("Favori")
+                            .foregroundStyle(.secondary)
+                        TextField("Nom du serveur", text: $viewModel.profileName)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    Toggle("Mode passif IP hôte (NAT)", isOn: $viewModel.forceControlHostForPassive)
+                    Button("Enregistrer sans connecter") {
+                        AppHaptics.selection()
+                        viewModel.saveCurrentProfileBookmark()
+                    }
+                }
 
-                                    Button("Connecter") {
-                                        AppHaptics.medium()
-                                        viewModel.connect(with: profile)
-                                    }
+                Button {
+                    AppHaptics.medium()
+                    viewModel.connectManual()
+                } label: {
+                    HStack {
+                        Spacer()
+                        if viewModel.connectionState.isBusy {
+                            ProgressView()
+                                .padding(.trailing, 6)
+                        }
+                        Text(viewModel.connectionState.isBusy ? "Connexion..." : "Se connecter")
+                            .fontWeight(.bold)
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                }
+                .disabled(viewModel.connectionState.isBusy)
+            } header: {
+                Text("Nouveau serveur")
+            }
+
+            if !viewModel.savedProfiles.isEmpty {
+                Section("Serveurs favoris") {
+                    ForEach(viewModel.savedProfiles) { profile in
+                        Button {
+                            AppHaptics.medium()
+                            viewModel.connect(with: profile)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(Color.accentColor.opacity(0.14))
+                                        .frame(width: 38, height: 38)
+                                    Image(systemName: "server.rack")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(profile.displayTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(profile.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .contextMenu {
-                                    Button("Remplir le formulaire") {
-                                        viewModel.applyProfileToForm(profile)
-                                    }
-                                    Button("Supprimer", role: .destructive) {
-                                        viewModel.deleteSavedProfile(profile)
-                                    }
-                                }
-
-                                if index < viewModel.savedProfiles.count - 1 {
-                                    Divider().padding(.leading, 64).opacity(0.5)
-                                }
+                                    .foregroundStyle(.tertiary)
                             }
                         }
-                        .appleGroupedCard(cornerRadius: 18)
+                        .swipeActions(edge: .trailing) {
+                            Button("Supprimer", role: .destructive) {
+                                viewModel.deleteSavedProfile(profile)
+                            }
+                        }
+                        .contextMenu {
+                            Button("Connecter") { viewModel.connect(with: profile) }
+                            Button("Charger dans le formulaire") { viewModel.applyProfileToForm(profile) }
+                            Button("Supprimer", role: .destructive) { viewModel.deleteSavedProfile(profile) }
+                        }
                     }
                 }
             }
-            .frame(maxWidth: 680)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
     }
 
-    // MARK: - Vue connectée (Explorateur + Recherche + Transferts)
+    private func portPresetChip(_ port: Int) -> some View {
+        let selected = viewModel.portText == String(port)
+        return Button("\(port)") {
+            AppHaptics.selection()
+            viewModel.portText = String(port)
+        }
+        .buttonStyle(.borderless)
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(selected ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
+        .foregroundStyle(selected ? Color.accentColor : .secondary)
+        .clipShape(Capsule())
+    }
+
+    // MARK: - Vue connectée (Explorateur Apple Fichiers)
 
     private var connectedExplorerContent: some View {
         VStack(spacing: 0) {
-            // Barre d'outils actions & fil d'Ariane
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button {
-                        AppHaptics.light()
-                        viewModel.goUp()
-                    } label: {
-                        Text("Parent")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .disabled(!viewModel.canGoUp)
-
-                    Button {
-                        AppHaptics.selection()
-                        showNewFolderAlert = true
-                    } label: {
-                        Text("+ Dossier")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    Menu {
-                        Button("Depuis Fichiers iPhone") { showFileImporter = true }
-                        Button("Depuis Photothèque") { showPhotosPicker = true }
-                        Button("Depuis Coffre Local OUT") { showLocalUploadSheet = true }
-                    } label: {
-                        Text("Envoyer")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.accentColor)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Menu {
-                        Picker("Trier par", selection: $viewModel.sortOption) {
-                            ForEach(FTPSortOption.allCases) { opt in
-                                Text(opt.title).tag(opt)
-                            }
+            // Fil d'Ariane compact
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(viewModel.pathBreadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                    } label: {
-                        Text("Tri : \(viewModel.sortOption.title)")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        Button(crumb.name) {
+                            AppHaptics.selection()
+                            viewModel.navigate(to: crumb.path)
+                        }
+                        .font(.caption.weight(idx == viewModel.pathBreadcrumbs.count - 1 ? .bold : .medium))
+                        .foregroundStyle(idx == viewModel.pathBreadcrumbs.count - 1 ? Color.accentColor : .secondary)
                     }
                 }
-
-                // Fil d'Ariane horizontal
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(viewModel.pathBreadcrumbs.enumerated()), id: \.offset) { idx, crumb in
-                            if idx > 0 {
-                                Text("/")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Button(crumb.name) {
-                                AppHaptics.selection()
-                                viewModel.navigate(to: crumb.path)
-                            }
-                            .font(.caption.weight(idx == viewModel.pathBreadcrumbs.count - 1 ? .bold : .medium))
-                            .foregroundStyle(idx == viewModel.pathBreadcrumbs.count - 1 ? Color.accentColor : .secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
             .background(Color(.secondarySystemGroupedBackground))
 
             Divider()
@@ -418,22 +441,24 @@ struct FTPView: View {
             if viewModel.isLoadingDirectory || viewModel.isSearchingRecursive {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du répertoire...")
+                    Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement...")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
             }
 
             List {
                 if viewModel.displayedItems.isEmpty && !viewModel.isLoadingDirectory && !viewModel.isSearchingRecursive {
-                    VStack(spacing: 8) {
-                        Text(viewModel.searchText.isEmpty ? "Ce dossier est vide" : "Aucun résultat pour « \(viewModel.searchText) »")
+                    VStack(spacing: 10) {
+                        Image(systemName: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text(viewModel.searchText.isEmpty ? "Dossier vide" : "Aucun résultat pour « \(viewModel.searchText) »")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
                         if !viewModel.searchText.isEmpty && viewModel.searchScope == .currentFolder {
-                            Button("Rechercher dans tous les sous-dossiers") {
+                            Button("Chercher dans tous les sous-dossiers") {
                                 AppHaptics.selection()
                                 viewModel.searchScope = .recursive
                             }
@@ -442,7 +467,7 @@ struct FTPView: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
+                    .padding(.vertical, 34)
                     .listRowBackground(Color.clear)
                 } else {
                     ForEach(viewModel.displayedItems) { item in
@@ -462,19 +487,61 @@ struct FTPView: View {
                                 viewModel.downloadItem(item)
                             }
                         )
-                        .contextMenu {
-                            if item.isDirectory {
-                                Button("Ouvrir le dossier") { viewModel.openItem(item) }
-                            } else {
-                                Button("Télécharger dans OUT") { viewModel.downloadItem(item) }
-                                Button("Détails") { detailItem = item }
+                        .swipeActions(edge: .leading, allowsFullSwipe: !item.isDirectory) {
+                            if !item.isDirectory {
+                                Button {
+                                    AppHaptics.medium()
+                                    viewModel.downloadItem(item, openPreviewAfter: true)
+                                } label: {
+                                    Label("Ouvrir", systemImage: "eye.fill")
+                                }
+                                .tint(.teal)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Supprimer", role: .destructive) {
+                                itemToDelete = item
                             }
                             Button("Renommer") {
                                 renameText = item.name
                                 itemToRename = item
                             }
-                            Button("Supprimer", role: .destructive) {
+                            .tint(.orange)
+                        }
+                        .contextMenu {
+                            if item.isDirectory {
+                                Button {
+                                    viewModel.openItem(item)
+                                } label: {
+                                    Label("Ouvrir le dossier", systemImage: "folder")
+                                }
+                            } else {
+                                Button {
+                                    viewModel.downloadItem(item, openPreviewAfter: true)
+                                } label: {
+                                    Label("Télécharger et aperçu", systemImage: "eye")
+                                }
+                                Button {
+                                    viewModel.downloadItem(item)
+                                } label: {
+                                    Label("Télécharger dans OUT", systemImage: "arrow.down.circle")
+                                }
+                                Button {
+                                    detailItem = item
+                                } label: {
+                                    Label("Informations", systemImage: "info.circle")
+                                }
+                            }
+                            Button {
+                                renameText = item.name
+                                itemToRename = item
+                            } label: {
+                                Label("Renommer", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
                                 itemToDelete = item
+                            } label: {
+                                Label("Supprimer", systemImage: "trash")
                             }
                         }
                     }
@@ -484,7 +551,7 @@ struct FTPView: View {
             .refreshable {
                 viewModel.refreshCurrentDirectory()
             }
-            .searchable(text: $viewModel.searchText, prompt: "Rechercher un fichier ou dossier...")
+            .searchable(text: $viewModel.searchText, prompt: "Rechercher sur le serveur FTP...")
             .searchScopes($viewModel.searchScope) {
                 ForEach(FTPSearchScope.allCases) { scope in
                     Text(scope.title).tag(scope)
@@ -493,59 +560,28 @@ struct FTPView: View {
         }
     }
 
-    // MARK: - Bandeaux supérieurs
-
-    private var connectedBanner: some View {
-        HStack(spacing: 10) {
-            LivePulseBeacon(
-                color: viewModel.isConnected ? .green : .orange,
-                isPulsing: viewModel.connectionState.isBusy,
-                dotSize: 9
-            )
-            VStack(alignment: .leading, spacing: 1) {
-                Text(viewModel.connectionState.statusText)
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
-                if viewModel.isConnected {
-                    Text(viewModel.currentPath)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 4)
-            Button("Déconnecter", role: .destructive) {
-                AppHaptics.soft()
-                viewModel.disconnect()
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(.secondarySystemBackground))
-    }
+    // MARK: - Bandeaux retour & progression
 
     private func statusNoticeBanner(_ notice: String) -> some View {
         HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.white)
             Text(notice)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .lineLimit(2)
+                .lineLimit(1)
             Spacer(minLength: 4)
-            if notice.hasPrefix("Récupéré") {
-                if let downloaded = viewModel.lastDownloadedFile {
-                    Button("Aperçu") {
-                        viewModel.previewItem = downloaded
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.22))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
+            if let downloaded = viewModel.lastDownloadedFile, notice.hasPrefix("Récupéré") {
+                Button("Aperçu") {
+                    viewModel.previewItem = downloaded
                 }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.22))
+                .foregroundStyle(.white)
+                .clipShape(Capsule())
+
                 Button("Fichiers") {
                     viewModel.statusNotice = nil
                     onOpenLocalFiles()
@@ -557,20 +593,31 @@ struct FTPView: View {
                 .foregroundStyle(.white)
                 .clipShape(Capsule())
             }
-            Button("OK") {
+            Button {
                 viewModel.statusNotice = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.9))
             }
-            .font(.caption2.weight(.bold))
-            .foregroundStyle(.white.opacity(0.9))
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background(Color.teal)
     }
 
     private func transferProgressBar(_ task: FTPTransferTask) -> some View {
         VStack(spacing: 6) {
-            HStack {
+            HStack(spacing: 8) {
+                if let q = task.queueSummary {
+                    Text(q)
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.16))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+                }
                 Text("\(task.direction.label) : \(task.filename)")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
@@ -579,10 +626,12 @@ struct FTPView: View {
                     .font(.caption2.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Button("Annuler", role: .destructive) {
+                Button {
                     viewModel.cancelActiveTransfer()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.red)
                 }
-                .font(.caption2.weight(.bold))
             }
 
             if let prog = task.progress {
@@ -592,21 +641,8 @@ struct FTPView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(.tertiarySystemGroupedBackground))
-    }
-
-    private func labeledField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            TextField(placeholder, text: text)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
+        .padding(.vertical, 9)
+        .background(Color(.secondarySystemBackground))
     }
 }
 
@@ -617,21 +653,21 @@ private struct FTPItemRowView: View {
     let onDownload: () -> Void
 
     var body: some View {
-        let badge = OUTFileTypeClassifier.badge(fileExtension: item.fileExtension, isDirectory: item.isDirectory)
+        let visual = OUTFileTypeClassifier.visual(fileExtension: item.fileExtension, isDirectory: item.isDirectory)
 
         HStack(spacing: 12) {
             Button(action: onTapPrimary) {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(badge.color.opacity(0.15))
-                            .frame(width: 40, height: 40)
-                        Text(badge.code)
-                            .font(.caption2.weight(.black))
-                            .foregroundStyle(badge.color)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(visual.color.opacity(0.14))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: visual.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(visual.color)
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
@@ -663,15 +699,16 @@ private struct FTPItemRowView: View {
             .buttonStyle(.plain)
 
             if item.isDirectory {
-                Button("Ouvrir", action: onTapPrimary)
-                    .font(.caption2.weight(.bold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             } else {
-                Button("Récupérer", action: onDownload)
-                    .font(.caption2.weight(.bold))
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                Button(action: onDownload) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.borderless)
             }
         }
         .padding(.vertical, 2)
@@ -688,7 +725,7 @@ private struct LocalUploadPickerSheet: View {
             List {
                 let uploadables = localFilesService.items.filter { !$0.isDirectory }
                 if uploadables.isEmpty {
-                    Text("Aucun fichier dans le Coffre Local actuel. Importez un fichier dans l'onglet Fichiers ou utilisez « Depuis Fichiers iPhone ».")
+                    Text("Aucun fichier dans le Coffre Local actuel. Importez un fichier dans l'onglet Fichiers ou choisissez « Depuis Fichiers iPhone ».")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 16)
@@ -707,15 +744,15 @@ private struct LocalUploadPickerSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text("Envoyer")
-                                    .font(.caption.weight(.bold))
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.title3)
                                     .foregroundStyle(Color.accentColor)
                             }
                         }
                     }
                 }
             }
-            .navigationTitle("Choisir un fichier local")
+            .navigationTitle("Envoyer depuis OUT")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -748,13 +785,15 @@ private struct FTPItemDetailsSheet: View {
 
                 if !item.isDirectory {
                     Section {
-                        Button("Télécharger vers Coffre Local") {
+                        Button {
                             onDownload()
+                        } label: {
+                            Label("Télécharger vers Fichiers OUT", systemImage: "arrow.down.circle.fill")
                         }
                     }
                 }
             }
-            .navigationTitle("Détails fichier")
+            .navigationTitle("Détails")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -773,7 +812,7 @@ private struct FTPLogsSheet: View {
         NavigationStack {
             List {
                 if viewModel.logs.isEmpty {
-                    Text("Aucune commande FTP enregistrée.")
+                    Text("Aucune activité FTP enregistrée.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {

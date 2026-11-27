@@ -52,7 +52,7 @@ enum AppHaptics {
     }
 }
 
-/// Formateurs partagés mis en cache pour zéro allocation lors du défilement des listes.
+/// Formateurs mis en cache pour zéro allocation pendant le défilement.
 enum OUTFormatters {
     private static let byteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
@@ -74,39 +74,45 @@ enum OUTFormatters {
         byteFormatter.string(fromByteCount: max(0, bytes))
     }
 
+    static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond > 1 else { return "" }
+        let formatted = byteFormatter.string(fromByteCount: Int64(bytesPerSecond))
+        return "\(formatted)/s"
+    }
+
     static func formatDate(_ date: Date) -> String {
         dateFormatter.string(from: date)
     }
 }
 
-/// Classification visuelle homogène des fichiers distants et locaux par badge texte net.
+/// Classification visuelle homogène (SF Symbol + couleur) pour fichiers distants et locaux.
 enum OUTFileTypeClassifier {
-    static func badge(fileExtension: String, isDirectory: Bool) -> (code: String, color: Color) {
+    static func visual(fileExtension: String, isDirectory: Bool) -> (symbol: String, color: Color) {
         if isDirectory {
-            return ("DOS", .accentColor)
+            return ("folder.fill", .accentColor)
         }
         switch fileExtension.lowercased() {
         case "png", "jpg", "jpeg", "heic", "webp", "gif", "svg", "raw", "bmp", "tiff":
-            return ("IMG", .blue)
+            return ("photo.fill", .blue)
         case "pdf":
-            return ("PDF", .red)
+            return ("doc.richtext.fill", .red)
         case "mp4", "mov", "m4v", "mkv", "avi", "webm":
-            return ("VID", .purple)
+            return ("film.fill", .purple)
         case "mp3", "wav", "m4a", "flac", "aac", "ogg":
-            return ("AUD", .pink)
-        case "zip", "tar", "gz", "7z", "rar", "bz2", "xz", "ipa", "apk", "dmg":
-            return ("ARC", .orange)
+            return ("music.note", .pink)
+        case "zip", "tar", "gz", "7z", "rar", "bz2", "xz", "ipa", "apk", "dmg", "nsp", "xci", "pkg":
+            return ("archivebox.fill", .orange)
         case "swift", "py", "js", "ts", "html", "css", "json", "xml", "yml", "yaml", "c", "cpp", "h", "ino", "sh":
-            return ("COD", .teal)
+            return ("chevron.left.forwardslash.chevron.right", .teal)
         case "txt", "md", "log", "csv", "rtf", "ini", "conf":
-            return ("TXT", .indigo)
+            return ("doc.text.fill", .indigo)
         default:
-            return ("FIC", .secondary)
+            return ("doc.fill", .secondary)
         }
     }
 }
 
-/// Style de bouton tactile réactif dès l'appui.
+/// Style de bouton tactile réactif dès le contact.
 struct TactileScaleButtonStyle: ButtonStyle {
     var pressedScale: CGFloat = 0.96
     var pressedOpacity: Double = 0.88
@@ -189,7 +195,7 @@ struct AppleGroupedCardModifier: ViewModifier {
                     )
             )
             .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.045),
+                color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.04),
                 radius: 8,
                 y: 2
             )

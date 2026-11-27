@@ -171,26 +171,18 @@ actor FTPClient {
             throw FTPError.serverError(typeReply.code, typeReply.message)
         }
 
-        // UTF-8 optionnel (certains serveurs répondent 500/502 sans impact)
-        _ = try? await sendCommand("OPTS UTF8 ON")
-
-        // Vérification capacité MLSD via FEAT
-        if let featReply = try? await sendCommand("FEAT"), featReply.isPositiveCompletion {
-            let joined = featReply.lines.joined(separator: "\n").uppercased()
-            self.supportsMLSD = joined.contains("MLSD")
-        }
-
-        // Dossier initial
+        // Dossier initial (uniquement si un sous-dossier spécifique est demandé)
         let requestedInitial = profile.initialPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !requestedInitial.isEmpty && requestedInitial != "." {
+        if !requestedInitial.isEmpty && requestedInitial != "." && requestedInitial != "/" {
             _ = try? await sendCommand("CWD \(requestedInitial)")
         }
 
-        let pwdReply = try await sendCommand("PWD")
-        if pwdReply.code == 257, let extracted = parsePWDPath(from: pwdReply.message) {
+        if let pwdReply = try? await sendCommand("PWD"),
+           pwdReply.code == 257,
+           let extracted = parsePWDPath(from: pwdReply.message) {
             currentRemotePath = FTPListingParser.normalizePath(extracted)
         } else {
-            currentRemotePath = "/"
+            currentRemotePath = requestedInitial.isEmpty ? "/" : FTPListingParser.normalizePath(requestedInitial)
         }
 
         await log(.info, "Session FTP ouverte dans \(currentRemotePath)")
@@ -215,8 +207,9 @@ actor FTPClient {
             throw FTPError.serverError(cwdReply.code, cwdReply.message)
         }
 
-        let pwdReply = try await sendCommand("PWD")
-        if pwdReply.code == 257, let extracted = parsePWDPath(from: pwdReply.message) {
+        if let pwdReply = try? await sendCommand("PWD"),
+           pwdReply.code == 257,
+           let extracted = parsePWDPath(from: pwdReply.message) {
             currentRemotePath = FTPListingParser.normalizePath(extracted)
         } else {
             currentRemotePath = normalized
@@ -230,27 +223,11 @@ actor FTPClient {
             _ = try await changeDirectory(to: target)
         }
 
-        let preferMLSD = supportsMLSD
-        let rawListing: String
-        let usedMLSD: Bool
-
-        if preferMLSD {
-            do {
-                rawListing = try await fetchDirectoryListing(command: "MLSD")
-                usedMLSD = true
-            } catch {
-                rawListing = try await fetchDirectoryListing(command: "LIST")
-                usedMLSD = false
-            }
-        } else {
-            rawListing = try await fetchDirectoryListing(command: "LIST")
-            usedMLSD = false
-        }
-
+        let rawListing = try await fetchDirectoryListing(command: "LIST")
         let items = FTPListingParser.parse(
             rawListing: rawListing,
             directoryPath: currentRemotePath,
-            preferMLSD: usedMLSD
+            preferMLSD: false
         )
         return (currentRemotePath, items)
     }

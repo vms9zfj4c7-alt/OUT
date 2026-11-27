@@ -11,41 +11,47 @@ enum OUTTab: Int, CaseIterable, Hashable {
 enum OUTToolID: String, CaseIterable, Identifiable {
     case ftpClient
     case localFiles
+    case networkProbe
 
     var id: String { rawValue }
 }
 
-/// Descripteur modulaire permettant d'ajouter de nouveaux outils dans OUT sans modifier l'ossature.
+/// Descripteur modulaire permettant d'ajouter de nouveaux outils dans OUT.
 struct OUTToolDescriptor: Identifiable, Equatable {
     let id: OUTToolID
-    let badgeCode: String
+    let symbolName: String
     let title: String
     let subtitle: String
-    let category: String
     let accentColor: Color
-    let targetTab: OUTTab
+    let targetTab: OUTTab?
 }
 
-/// Registre central des outils disponibles dans OUT.
+/// Registre central des outils actifs dans OUT.
 enum ToolRegistry {
     static let allTools: [OUTToolDescriptor] = [
         OUTToolDescriptor(
             id: .ftpClient,
-            badgeCode: "FTP",
+            symbolName: "arrow.up.arrow.down.circle.fill",
             title: "Client FTP",
-            subtitle: "Connexion IP/Port, navigation, recherche distante, envoi et récupération de fichiers.",
-            category: "Transfert réseau",
+            subtitle: "Connexion IP/Port, explorateur distant, recherche, envoi et récupération",
             accentColor: .blue,
             targetTab: .ftp
         ),
         OUTToolDescriptor(
             id: .localFiles,
-            badgeCode: "FIC",
-            title: "Coffre Local",
-            subtitle: "Fichiers récupérés, import iPhone/Photos, aperçu natif QuickLook et partage.",
-            category: "Gestion locale",
+            symbolName: "folder.fill",
+            title: "Fichiers iPhone",
+            subtitle: "Fichiers récupérés, import Photos/Fichiers, aperçu QuickLook et partage",
             accentColor: .teal,
             targetTab: .files
+        ),
+        OUTToolDescriptor(
+            id: .networkProbe,
+            symbolName: "antenna.radiowaves.left.and.right",
+            title: "Testeur IP & Port",
+            subtitle: "Vérifier l'IP Wi-Fi de l'iPhone et tester si un port serveur répond",
+            accentColor: .indigo,
+            targetTab: nil
         )
     ]
 }

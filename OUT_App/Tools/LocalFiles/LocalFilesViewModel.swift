@@ -54,6 +54,9 @@ final class LocalFilesViewModel: ObservableObject {
 
     var isAtRoot: Bool { service.isAtRoot }
     var relativePathDisplay: String { service.relativePathDisplay }
+    var totalFolderSizeText: String {
+        OUTFormatters.formatSize(service.totalBytesInFolder)
+    }
 
     func refresh() {
         service.refresh()

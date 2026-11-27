@@ -1,19 +1,26 @@
 import SwiftUI
 
-/// Navigation principale par onglets de l'application OUT.
+/// Navigation principale par onglets de l'application OUT (mémorise le dernier onglet ouvert).
 struct MainTabView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
-    @State private var selectedTab: OUTTab = .tools
+    @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
+
+    private var selectedTabBinding: Binding<OUTTab> {
+        Binding(
+            get: { OUTTab(rawValue: selectedTabRaw) ?? .ftp },
+            set: { selectedTabRaw = $0.rawValue }
+        )
+    }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: selectedTabBinding) {
             OutilsHomeView(
                 ftpViewModel: ftpViewModel,
                 localFilesViewModel: localFilesViewModel,
                 onOpenTab: { target in
                     withAnimation(AppleMotion.fluidSpring) {
-                        selectedTab = target
+                        selectedTabRaw = target.rawValue
                     }
                 }
             )
@@ -27,7 +34,7 @@ struct MainTabView: View {
                 localFilesService: localFilesViewModel.service,
                 onOpenLocalFiles: {
                     withAnimation(AppleMotion.fluidSpring) {
-                        selectedTab = .files
+                        selectedTabRaw = OUTTab.files.rawValue
                     }
                 }
             )

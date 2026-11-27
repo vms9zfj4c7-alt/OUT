@@ -129,7 +129,7 @@ enum FTPConnectionState: Equatable {
         case .authenticating(let host):
             return "Authentification (\(host))..."
         case .connected(let host, _):
-            return "Connecté : \(host)"
+            return host
         }
     }
 }
@@ -195,7 +195,7 @@ enum FTPSearchScope: Int, CaseIterable, Identifiable {
     }
 }
 
-/// Transfert FTP en cours (envoi ou récupération).
+/// Transfert FTP en cours (envoi ou récupération) avec vitesse instantanée.
 struct FTPTransferTask: Identifiable, Equatable {
     enum Direction: Equatable {
         case upload
@@ -203,8 +203,8 @@ struct FTPTransferTask: Identifiable, Equatable {
 
         var label: String {
             switch self {
-            case .upload: return "Envoi FTP"
-            case .download: return "Récupération FTP"
+            case .upload: return "Envoi"
+            case .download: return "Récupération"
             }
         }
     }
@@ -214,6 +214,9 @@ struct FTPTransferTask: Identifiable, Equatable {
     let direction: Direction
     var bytesTransferred: Int64
     var totalBytes: Int64?
+    var queueSummary: String?
+    let startedAt: CFAbsoluteTime
+    var bytesPerSecond: Double
 
     var progress: Double? {
         guard let totalBytes, totalBytes > 0 else { return nil }
@@ -221,11 +224,18 @@ struct FTPTransferTask: Identifiable, Equatable {
     }
 
     var statusLine: String {
+        var parts: [String] = []
         if let totalBytes, totalBytes > 0 {
             let pct = Int(((Double(bytesTransferred) / Double(totalBytes)) * 100.0).rounded())
-            return "\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)"
+            parts.append("\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)")
+        } else {
+            parts.append(OUTFormatters.formatSize(bytesTransferred))
         }
-        return OUTFormatters.formatSize(bytesTransferred)
+        let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
+        if !speedStr.isEmpty {
+            parts.append(speedStr)
+        }
+        return parts.joined(separator: " • ")
     }
 }
 
