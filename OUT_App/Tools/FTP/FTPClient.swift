@@ -545,21 +545,13 @@ actor FTPClient {
             throw FTPError.invalidPort
         }
 
-        let endpointHost: NWEndpoint.Host
-        if let ipv4 = IPv4Address(host) {
-            endpointHost = .ipv4(ipv4)
-        } else if let ipv6 = IPv6Address(host) {
-            endpointHost = .ipv6(ipv6)
-        } else {
-            endpointHost = NWEndpoint.Host(host)
-        }
-
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
         tcpOptions.connectionTimeout = max(6, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
-        let conn = NWConnection(host: endpointHost, port: nwPort, using: params)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        let queue = self.networkQueue
         let logCallback = self.onLog
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -578,7 +570,7 @@ actor FTPClient {
                     oneShot.resume(throwing: FTPError.connectionTimeout)
                 }
             }
-            networkQueue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
 
             conn.stateUpdateHandler = { state in
                 switch state {
@@ -607,7 +599,7 @@ actor FTPClient {
                             oneShot.resume(throwing: mapped)
                         }
                         stateBox.setFastFail(work)
-                        networkQueue.asyncAfter(deadline: .now() + 2.2, execute: work)
+                        queue.asyncAfter(deadline: .now() + 2.2, execute: work)
                     }
                 case .failed(let error):
                     timeoutItem.cancel()
@@ -624,35 +616,32 @@ actor FTPClient {
                     break
                 }
             }
-            conn.start(queue: networkQueue)
+            conn.start(queue: queue)
         }
     }
 
     private static func mapImmediatePolicyError(_ error: NWError) -> FTPError? {
-        switch error {
-        case .dns(let dnsCode) where dnsCode == -65570:
+        let nsErr = error as NSError
+        if nsErr.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
             return .localNetworkDenied
-        case .posix(let code) where code == .EPERM:
-            return .localNetworkDenied
-        default:
-            return nil
         }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 1 {
+            return .localNetworkDenied
+        }
+        return nil
     }
 
     private static func mapWaitingError(_ error: NWError, host: String, port: UInt16) -> FTPError? {
         if let policy = mapImmediatePolicyError(error) {
             return policy
         }
-        switch error {
-        case .posix(let code):
-            switch code {
-            case .ECONNREFUSED:
-                return .connectionRefused(host, port)
-            case .ENETUNREACH, .EHOSTUNREACH, .EHOSTDOWN:
-                return .hostUnreachable(host)
-            default:
-                return nil
-            }
+        let nsErr = error as NSError
+        guard nsErr.domain == NSPOSIXErrorDomain else { return nil }
+        switch nsErr.code {
+        case 61: // ECONNREFUSED
+            return .connectionRefused(host, port)
+        case 51, 64, 65: // ENETUNREACH, EHOSTDOWN, EHOSTUNREACH
+            return .hostUnreachable(host)
         default:
             return nil
         }
@@ -731,13 +720,14 @@ actor FTPClient {
     }
 
     private func receiveChunk(from conn: NWConnection, maxLength: Int, timeout: TimeInterval? = nil) async throws -> Data? {
-        try await withCheckedThrowingContinuation { continuation in
+        let queue = self.networkQueue
+        return try await withCheckedThrowingContinuation { continuation in
             let oneShot = OneShotContinuation<Data?>(continuation)
             let timeoutItem: DispatchWorkItem? = timeout.map { seconds in
                 let work = DispatchWorkItem {
                     oneShot.resume(throwing: FTPError.connectionTimeout)
                 }
-                networkQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+                queue.asyncAfter(deadline: .now() + seconds, execute: work)
                 return work
             }
             conn.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
