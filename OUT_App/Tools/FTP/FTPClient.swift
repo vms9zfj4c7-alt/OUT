@@ -304,12 +304,15 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
                     }
                 }
 
+                let isEOFError: Bool
                 if let error {
-                    self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
-                    return
+                    let nsErr = error as NSError
+                    isEOFError = (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 96)
+                } else {
+                    isEOFError = false
                 }
 
-                if isComplete {
+                if isComplete || isEOFError {
                     if !self.writeBuffer.isEmpty {
                         do {
                             try self.fileHandle.write(contentsOf: self.writeBuffer)
@@ -322,6 +325,11 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
                     self.finished = true
                     self.onProgress(self.receivedBytes, self.totalSize)
                     self.continuation.resume(returning: ())
+                    return
+                }
+
+                if let error {
+                    self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
                     return
                 }
 
@@ -919,15 +927,20 @@ actor FTPClient {
                     oneShot.resume(returning: data)
                     return
                 }
+                if isComplete {
+                    oneShot.resume(returning: nil)
+                    return
+                }
                 if let error {
+                    let nsErr = error as NSError
+                    if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 96 {
+                        oneShot.resume(returning: nil)
+                        return
+                    }
                     oneShot.resume(throwing: FTPError.connectionFailed(error.localizedDescription))
                     return
                 }
-                if isComplete {
-                    oneShot.resume(returning: nil)
-                } else {
-                    oneShot.resume(returning: Data())
-                }
+                oneShot.resume(returning: Data())
             }
         }
     }
