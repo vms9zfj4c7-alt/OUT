@@ -60,8 +60,10 @@ struct OutilsHomeView: View {
                         }
                     }
                     .padding(.vertical, 6)
+
+                    liveActivityStatusRow
                 } header: {
-                    Text("État réseau")
+                    Text("État réseau & écran verrouillé")
                 }
 
                 Section("Outils") {
@@ -106,6 +108,7 @@ struct OutilsHomeView: View {
                         AppHaptics.light()
                         localNetworkManager.requestPermissionIfNeeded(force: true)
                         localFilesViewModel.refresh()
+                        ftpViewModel.refreshLiveActivityStatus()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -113,8 +116,64 @@ struct OutilsHomeView: View {
             }
             .onAppear {
                 localNetworkManager.refreshSnapshot()
+                ftpViewModel.refreshLiveActivityStatus()
             }
         }
+    }
+
+    @ViewBuilder
+    private var liveActivityStatusRow: some View {
+        let diag = ftpViewModel.liveActivityDiagnostic
+        let dotColor: Color = {
+            switch diag.level {
+            case .active: return .green
+            case .ready: return .teal
+            case .disabledInSettings: return .orange
+            case .extensionMissing, .failed: return .red
+            case .unsupportedOS: return .secondary
+            }
+        }()
+
+        HStack(spacing: 12) {
+            LivePulseBeacon(
+                color: dotColor,
+                isPulsing: diag.level == .active,
+                dotSize: 9
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Écran verrouillé : \(diag.statusTitle)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(diag.detailMessage)
+                    .font(.caption)
+                    .foregroundStyle(diag.isHealthy ? Color.secondary : (diag.level == .disabledInSettings ? Color.orange : Color.red))
+                    .lineLimit(3)
+            }
+
+            Spacer(minLength: 4)
+
+            if diag.level == .disabledInSettings {
+                Button("Réglages") {
+                    AppHaptics.selection()
+                    localNetworkManager.openAppSettings()
+                }
+                .font(.caption.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+            } else if diag.isHealthy {
+                Button(diag.level == .active ? "Actif" : "Tester") {
+                    AppHaptics.selection()
+                    ftpViewModel.testLockScreenLiveActivity()
+                }
+                .font(.caption.weight(.bold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(diag.level == .active)
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     private var networkSubtitleText: String {

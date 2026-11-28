@@ -12,15 +12,48 @@ enum FTPTransferLiveOutcome: Equatable {
     case failed
 }
 
+/// État de diagnostic des Live Activities (utile sur écran verrouillé / iPhone sans Dynamic Island).
+struct FTPLiveActivityDiagnostic: Equatable {
+    enum Level: Equatable {
+        case active
+        case ready
+        case disabledInSettings
+        case extensionMissing
+        case failed(String)
+        case unsupportedOS
+    }
+
+    let level: Level
+    let isExtensionPresent: Bool
+    let areActivitiesEnabled: Bool
+    let activeCount: Int
+    let statusTitle: String
+    let detailMessage: String
+
+    var isHealthy: Bool {
+        switch level {
+        case .active, .ready:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// Pilote les Live Activities (écran verrouillé + Dynamic Island, iOS 16.2+) sans jamais bloquer les transferts.
 @MainActor
 final class FTPLiveActivityManager {
     private var lastUpdateAt: CFAbsoluteTime = 0
-    private var delayedStartTask: Task<Void, Never>?
+    private var transferStartedAt: CFAbsoluteTime = 0
     private var latestTask: FTPTransferTask?
     private var latestServerLabel: String = ""
     private var isForeground: Bool = true
     private var activeSessionID: UUID?
+    private var testActivityTask: Task<Void, Never>?
+    private var lastRequestError: String?
+
+    var onDiagnosticChanged: ((FTPLiveActivityDiagnostic) -> Void)?
+    var onLog: ((FTPLogEntry.Direction, String) -> Void)?
 
     #if canImport(ActivityKit)
     @available(iOS 16.2, *)
@@ -30,6 +63,97 @@ final class FTPLiveActivityManager {
     private static var endCleanupTask: Task<Void, Never>?
     #endif
 
+    static func isWidgetExtensionEmbedded() -> Bool {
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL else { return false }
+        let extURL = plugInsURL.appendingPathComponent("OUTLiveActivity.appex")
+        return FileManager.default.fileExists(atPath: extURL.path)
+    }
+
+    func currentDiagnostic() -> FTPLiveActivityDiagnostic {
+        let extPresent = Self.isWidgetExtensionEmbedded()
+        guard #available(iOS 16.2, *) else {
+            return FTPLiveActivityDiagnostic(
+                level: .unsupportedOS,
+                isExtensionPresent: extPresent,
+                areActivitiesEnabled: false,
+                activeCount: 0,
+                statusTitle: "iOS 16.2 requis",
+                detailMessage: "Les Activités en direct nécessitent iOS 16.2 ou plus récent."
+            )
+        }
+
+        #if canImport(ActivityKit)
+        let enabled = ActivityAuthorizationInfo().areActivitiesEnabled
+        let count = Activity<FTPTransferActivityAttributes>.activities.count
+
+        if !extPresent {
+            return FTPLiveActivityDiagnostic(
+                level: .extensionMissing,
+                isExtensionPresent: false,
+                areActivitiesEnabled: enabled,
+                activeCount: count,
+                statusTitle: "Extension absente de l'app",
+                detailMessage: "OUTLiveActivity.appex n'est pas installée (souvent supprimée par Sideloadly/AltStore). Signez et conservez les extensions lors de l'installation de l'IPA."
+            )
+        }
+
+        if !enabled {
+            return FTPLiveActivityDiagnostic(
+                level: .disabledInSettings,
+                isExtensionPresent: true,
+                areActivitiesEnabled: false,
+                activeCount: count,
+                statusTitle: "Désactivée dans Réglages",
+                detailMessage: "Active Réglages > OUT > Activités en direct, puis Réglages > Face ID et code > Activités en direct pour l'écran verrouillé."
+            )
+        }
+
+        if let err = lastRequestError {
+            return FTPLiveActivityDiagnostic(
+                level: .failed(err),
+                isExtensionPresent: true,
+                areActivitiesEnabled: true,
+                activeCount: count,
+                statusTitle: "Refusée par iOS",
+                detailMessage: "\(err). Vérifie que l'extension OUTLiveActivity est bien signée et autorisée sur l'écran verrouillé (Réglages > Face ID et code)."
+            )
+        }
+
+        if Self.activeActivity != nil || count > 0 {
+            return FTPLiveActivityDiagnostic(
+                level: .active,
+                isExtensionPresent: true,
+                areActivitiesEnabled: true,
+                activeCount: max(1, count),
+                statusTitle: "Active sur l'écran verrouillé",
+                detailMessage: "Verrouille l'iPhone ou reviens sur l'écran d'accueil : la progression s'affiche sur l'écran verrouillé (vérifie aussi Réglages > Face ID et code > Activités en direct)."
+            )
+        }
+
+        return FTPLiveActivityDiagnostic(
+            level: .ready,
+            isExtensionPresent: true,
+            areActivitiesEnabled: true,
+            activeCount: 0,
+            statusTitle: "Prête",
+            detailMessage: "S'affiche automatiquement sur l'écran verrouillé dès qu'un transfert FTP démarre."
+        )
+        #else
+        return FTPLiveActivityDiagnostic(
+            level: .unsupportedOS,
+            isExtensionPresent: extPresent,
+            areActivitiesEnabled: false,
+            activeCount: 0,
+            statusTitle: "Indisponible",
+            detailMessage: "Framework ActivityKit indisponible."
+        )
+        #endif
+    }
+
+    func notifyDiagnostic() {
+        onDiagnosticChanged?(currentDiagnostic())
+    }
+
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
@@ -37,11 +161,12 @@ final class FTPLiveActivityManager {
             if latestTask == nil {
                 dismissCompletedActivitiesImmediately()
             } else if let task = latestTask {
+                startActivityNowIfPermitted(task: task, serverLabel: latestServerLabel)
                 forceSyncIfActive(task: task)
             }
+            notifyDiagnostic()
         case .inactive:
             isForeground = false
-            // Dernière fenêtre autorisée avant passage en arrière-plan pour enregistrer l'activité si pas encore lancée
             if let task = latestTask {
                 startActivityNowIfPermitted(task: task, serverLabel: latestServerLabel)
                 forceSyncIfActive(task: task)
@@ -57,46 +182,42 @@ final class FTPLiveActivityManager {
     }
 
     func handleTaskChanged(task: FTPTransferTask?, serverLabel: String, isBatchSession: Bool) {
+        _ = isBatchSession
         guard #available(iOS 16.2, *) else { return }
 
         guard let task else {
-            delayedStartTask?.cancel()
-            delayedStartTask = nil
             latestTask = nil
             activeSessionID = nil
+            notifyDiagnostic()
             return
+        }
+
+        testActivityTask?.cancel()
+        testActivityTask = nil
+
+        if activeSessionID == nil {
+            activeSessionID = task.id
+            transferStartedAt = CFAbsoluteTimeGetCurrent()
+            lastRequestError = nil
         }
 
         latestTask = task
         latestServerLabel = serverLabel
-        if activeSessionID == nil {
-            activeSessionID = task.id
-        }
 
         #if canImport(ActivityKit)
         if Self.activeActivity != nil {
-            // Changement d'élément dans un lot ou passage de « Préparation » au fichier réel : mise à jour immédiate
             let state = makeContentState(from: task, serverLabel: serverLabel, phase: .transferring, statusNote: nil)
             lastUpdateAt = CFAbsoluteTimeGetCurrent()
             pushUpdate(state: state)
+            notifyDiagnostic()
             return
         }
         #endif
 
-        let isSubstantial = (task.totalBytes ?? 0) >= 4_000_000 || isBatchSession || !isForeground
-        if isSubstantial {
-            delayedStartTask?.cancel()
-            delayedStartTask = nil
-            startActivityNowIfPermitted(task: task, serverLabel: serverLabel)
-        } else if delayedStartTask == nil {
-            let capturedSession = activeSessionID
-            delayedStartTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                guard !Task.isCancelled, let self else { return }
-                guard self.activeSessionID == capturedSession, let currentTask = self.latestTask else { return }
-                self.startActivityNowIfPermitted(task: currentTask, serverLabel: self.latestServerLabel)
-            }
-        }
+        // Démarre immédiatement pendant que l'app est au premier plan (.active),
+        // afin que la Live Activity soit déjà enregistrée avant le verrouillage de l'écran.
+        startActivityNowIfPermitted(task: task, serverLabel: serverLabel)
+        notifyDiagnostic()
     }
 
     func handleProgressUpdate(task: FTPTransferTask, serverLabel: String) {
@@ -105,10 +226,13 @@ final class FTPLiveActivityManager {
         latestServerLabel = serverLabel
 
         #if canImport(ActivityKit)
+        if Self.activeActivity == nil, isForeground {
+            startActivityNowIfPermitted(task: task, serverLabel: serverLabel)
+        }
         guard Self.activeActivity != nil else { return }
         let now = CFAbsoluteTimeGetCurrent()
         // Limite les mises à jour IPC ActivityKit à ~1 Hz pour économiser la batterie et éviter le throttling iOS
-        guard (now - lastUpdateAt) >= 0.95 else { return }
+        guard (now - lastUpdateAt) >= 0.9 else { return }
         lastUpdateAt = now
         let state = makeContentState(from: task, serverLabel: serverLabel, phase: .transferring, statusNote: nil)
         pushUpdate(state: state)
@@ -116,16 +240,21 @@ final class FTPLiveActivityManager {
     }
 
     func handleTransferEnded(outcome: FTPTransferLiveOutcome) {
-        delayedStartTask?.cancel()
-        delayedStartTask = nil
+        testActivityTask?.cancel()
+        testActivityTask = nil
+
         let finalTask = latestTask
         let serverLabel = latestServerLabel
+        let elapsed = CFAbsoluteTimeGetCurrent() - transferStartedAt
         latestTask = nil
         activeSessionID = nil
 
         guard #available(iOS 16.2, *) else { return }
         #if canImport(ActivityKit)
-        guard let activity = Self.activeActivity else { return }
+        guard let activity = Self.activeActivity else {
+            notifyDiagnostic()
+            return
+        }
         Self.activeActivity = nil
 
         let currentState = activity.content.state
@@ -178,8 +307,10 @@ final class FTPLiveActivityManager {
         let dismissalPolicy: ActivityUIDismissalPolicy
         if case .cancelled = outcome {
             dismissalPolicy = .immediate
+        } else if isForeground && elapsed < 1.5 {
+            dismissalPolicy = .immediate
         } else {
-            let lingerSeconds: TimeInterval = isForeground ? 3.5 : 12.0
+            let lingerSeconds: TimeInterval = isForeground ? 4.0 : 15.0
             dismissalPolicy = .after(Date().addingTimeInterval(lingerSeconds))
         }
 
@@ -188,6 +319,95 @@ final class FTPLiveActivityManager {
             let content = ActivityContent(state: finalState, staleDate: nil)
             await activity.end(content, dismissalPolicy: dismissalPolicy)
         }
+        notifyDiagnostic()
+        #endif
+    }
+
+    /// Lance une activité de démonstration de 15 s pour vérifier l'affichage sur l'écran verrouillé.
+    func runLockScreenSelfTest() {
+        guard latestTask == nil else {
+            notifyDiagnostic()
+            return
+        }
+        guard #available(iOS 16.2, *) else {
+            notifyDiagnostic()
+            return
+        }
+
+        testActivityTask?.cancel()
+        lastRequestError = nil
+
+        let demoID = UUID()
+        activeSessionID = demoID
+        transferStartedAt = CFAbsoluteTimeGetCurrent()
+        let demoTask = FTPTransferTask(
+            id: demoID,
+            filename: "Test écran verrouillé OUT.bin",
+            direction: .download,
+            bytesTransferred: 12_000_000,
+            totalBytes: 100_000_000,
+            queueSummary: "Test",
+            startedAt: transferStartedAt,
+            bytesPerSecond: 6_200_000,
+            estimatedRemainingSeconds: 14
+        )
+        startActivityNowIfPermitted(task: demoTask, serverLabel: "Verrouille l'iPhone maintenant")
+        notifyDiagnostic()
+
+        #if canImport(ActivityKit)
+        guard Self.activeActivity != nil else {
+            activeSessionID = nil
+            return
+        }
+
+        testActivityTask = Task { [weak self] in
+            for step in 1...15 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.activeSessionID == demoID else { return }
+                let transferred = Int64(12_000_000 + step * 5_800_000)
+                let remaining = max(0, 15 - step)
+                let tickTask = FTPTransferTask(
+                    id: demoID,
+                    filename: "Test écran verrouillé OUT.bin",
+                    direction: .download,
+                    bytesTransferred: min(transferred, 100_000_000),
+                    totalBytes: 100_000_000,
+                    queueSummary: "Test",
+                    startedAt: self.transferStartedAt,
+                    bytesPerSecond: 5_800_000,
+                    estimatedRemainingSeconds: remaining > 0 ? remaining : nil
+                )
+                self.lastUpdateAt = CFAbsoluteTimeGetCurrent()
+                let state = self.makeContentState(
+                    from: tickTask,
+                    serverLabel: "Test écran verrouillé",
+                    phase: .transferring,
+                    statusNote: nil
+                )
+                self.pushUpdate(state: state)
+            }
+            guard !Task.isCancelled, let self, self.activeSessionID == demoID else { return }
+            self.activeSessionID = nil
+            if let activity = Self.activeActivity {
+                Self.activeActivity = nil
+                let doneState = FTPTransferActivityAttributes.ContentState(
+                    filename: "Test écran verrouillé OUT.bin",
+                    isUpload: false,
+                    serverLabel: "OUT",
+                    queueSummary: "Test",
+                    progress: 1.0,
+                    progressPercent: 100,
+                    bytesText: "100 Mo / 100 Mo",
+                    speedText: "",
+                    etaText: nil,
+                    phase: .completed,
+                    statusNote: "Affichage écran verrouillé OK"
+                )
+                let content = ActivityContent(state: doneState, staleDate: nil)
+                await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(6.0)))
+            }
+            self.notifyDiagnostic()
+        }
         #endif
     }
 
@@ -195,32 +415,41 @@ final class FTPLiveActivityManager {
         guard #available(iOS 16.2, *) else { return }
         #if canImport(ActivityKit)
         guard Self.activeActivity == nil else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        // Nettoie d'éventuelles anciennes activités terminées avant d'en créer une nouvelle
+        guard Self.isWidgetExtensionEmbedded() else {
+            lastRequestError = "Extension OUTLiveActivity.appex manquante dans l'application."
+            onLog?(.err, "Live Activity impossible : \(lastRequestError!)")
+            return
+        }
+
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            lastRequestError = "Activités en direct désactivées dans Réglages > OUT."
+            onLog?(.info, lastRequestError!)
+            return
+        }
+
+        // Annule un éventuel end() précédent avant de nettoyer et de créer la nouvelle activité
+        Self.endCleanupTask?.cancel()
+        Self.endCleanupTask = nil
         for existing in Activity<FTPTransferActivityAttributes>.activities {
-            if existing.content.state.phase != .transferring {
-                Task {
-                    await existing.end(existing.content, dismissalPolicy: .immediate)
-                }
-            } else {
-                // Réutilise une activité déjà en cours si présente
-                Self.activeActivity = existing
-                forceSyncIfActive(task: task)
-                return
+            Task {
+                await existing.end(existing.content, dismissalPolicy: .immediate)
             }
         }
 
         let attributes = FTPTransferActivityAttributes(sessionID: (activeSessionID ?? task.id).uuidString)
         let state = makeContentState(from: task, serverLabel: serverLabel, phase: .transferring, statusNote: nil)
-        let content = ActivityContent(state: state, staleDate: nil)
+        let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(35))
 
         do {
             let created = try Activity.request(attributes: attributes, content: content, pushType: nil)
             Self.activeActivity = created
             lastUpdateAt = CFAbsoluteTimeGetCurrent()
+            lastRequestError = nil
+            onLog?(.info, "Activité en direct démarrée (\(task.filename)).")
         } catch {
-            // Silencieux : Apple bloque Activity.request() si l'app est déjà complètement en arrière-plan
+            lastRequestError = error.localizedDescription
+            onLog?(.err, "Échec démarrage Activité en direct : \(error.localizedDescription)")
         }
         #endif
     }
@@ -250,7 +479,7 @@ final class FTPLiveActivityManager {
     @available(iOS 16.2, *)
     private func pushUpdate(state: FTPTransferActivityAttributes.ContentState) {
         guard let activity = Self.activeActivity else { return }
-        let content = ActivityContent(state: state, staleDate: nil)
+        let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(35))
         Task {
             await activity.update(content)
         }

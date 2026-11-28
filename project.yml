@@ -46,7 +46,10 @@ targets:
       path: Config/Info.plist
       properties:
         CFBundleDisplayName: OUT
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
@@ -67,6 +70,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.out.app.LiveActivity
         SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
     sources:
       - path: OUT_LiveActivity
       - path: OUT_Shared

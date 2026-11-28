@@ -47,6 +47,7 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var logs: [FTPLogEntry] = []
     @Published var statusNotice: String?
     @Published var errorMessage: String?
+    @Published private(set) var liveActivityDiagnostic: FTPLiveActivityDiagnostic
 
     private let localFilesService: LocalFilesService
     private let localNetworkManager: LocalNetworkManager
@@ -67,7 +68,15 @@ final class FTPViewModel: ObservableObject {
         self.localFilesService = localFilesService
         self.localNetworkManager = localNetworkManager
         self.networkSnapshot = localNetworkManager.snapshot
+        self.liveActivityDiagnostic = liveActivityManager.currentDiagnostic()
         self.ftpClient = FTPClient { [weak self] direction, message in
+            self?.appendLog(direction, message)
+        }
+
+        liveActivityManager.onDiagnosticChanged = { [weak self] diag in
+            self?.liveActivityDiagnostic = diag
+        }
+        liveActivityManager.onLog = { [weak self] direction, message in
             self?.appendLog(direction, message)
         }
 
@@ -790,6 +799,21 @@ final class FTPViewModel: ObservableObject {
 
     func handleScenePhase(_ phase: ScenePhase) {
         liveActivityManager.handleScenePhaseChanged(phase)
+    }
+
+    func refreshLiveActivityStatus() {
+        liveActivityDiagnostic = liveActivityManager.currentDiagnostic()
+    }
+
+    func testLockScreenLiveActivity() {
+        liveActivityManager.runLockScreenSelfTest()
+        let diag = liveActivityManager.currentDiagnostic()
+        liveActivityDiagnostic = diag
+        if diag.level == .active {
+            statusNotice = "Test Live Activity lancé : verrouille ton iPhone pour vérifier."
+        } else if !diag.isHealthy {
+            errorMessage = diag.detailMessage
+        }
     }
 
     private func setActiveTransferTask(_ task: FTPTransferTask?) {
