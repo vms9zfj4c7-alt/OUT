@@ -157,7 +157,7 @@ struct OutilsHomeView: View {
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         case .shortcuts:
-            return "6 actions"
+            return "7 actions"
         }
     }
 }

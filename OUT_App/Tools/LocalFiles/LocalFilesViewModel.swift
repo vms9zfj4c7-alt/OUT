@@ -128,24 +128,32 @@ final class LocalFilesViewModel: ObservableObject {
     func importPickedURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let targetDir = service.currentDirectory
+        let rootDir = service.rootDirectory
         Task {
-            let importedCount = await Task.detached(priority: .userInitiated) {
+            let result = await Task.detached(priority: .userInitiated) {
                 var count = 0
+                var lastDest: URL?
                 for url in urls {
                     let dest = LocalFilesService.uniqueDestinationURL(in: targetDir, filename: url.lastPathComponent)
                     do {
                         try FileManager.default.moveItem(at: url, to: dest)
                         count += 1
+                        lastDest = dest
                     } catch {
                         if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
                             try? FileManager.default.removeItem(at: url)
                             count += 1
+                            lastDest = dest
                         }
                     }
                 }
-                return count
+                return (count, lastDest)
             }.value
 
+            if let lastDest = result.1 {
+                OUTLocalFileStore.recordSavedFile(url: lastDest, isDownload: false, rootDir: rootDir)
+            }
+            let importedCount = result.0
             service.refresh()
             if importedCount > 0 {
                 statusNotice = importedCount == 1
@@ -161,9 +169,11 @@ final class LocalFilesViewModel: ObservableObject {
     func importPhotos(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         let targetDir = service.currentDirectory
+        let rootDir = service.rootDirectory
         Task {
             var importedCount = 0
             var lastName = ""
+            var lastDest: URL?
 
             for (index, item) in items.enumerated() {
                 guard let resolved = await PickedMediaFile.resolve(item: item, index: index) else {
@@ -174,11 +184,15 @@ final class LocalFilesViewModel: ObservableObject {
                     try FileManager.default.moveItem(at: resolved.url, to: dest)
                     importedCount += 1
                     lastName = dest.lastPathComponent
+                    lastDest = dest
                 } catch {
                     try? FileManager.default.removeItem(at: resolved.url)
                 }
             }
 
+            if let lastDest {
+                OUTLocalFileStore.recordSavedFile(url: lastDest, isDownload: false, rootDir: rootDir)
+            }
             service.refresh()
             if importedCount > 0 {
                 statusNotice = importedCount == 1

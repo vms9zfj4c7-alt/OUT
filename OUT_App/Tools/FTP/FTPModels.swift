@@ -176,6 +176,152 @@ enum FTPProfileStore {
     }
 }
 
+/// Métadonnées d'un fichier stocké dans le Coffre local OUT (partagées avec Raccourcis iPhone).
+struct OUTVaultFileRecord: Equatable, Identifiable {
+    var id: String { relativePath }
+    let relativePath: String
+    let filename: String
+    let folderPath: String
+    let url: URL
+    let size: Int64
+    let modifiedAt: Date
+
+    var relativeDisplayFolder: String {
+        folderPath == "/" ? "Coffre OUT" : folderPath
+    }
+}
+
+/// Suivi et indexation des fichiers du Coffre local OUT (dernier fichier téléchargé / enregistré).
+enum OUTLocalFileStore {
+    static let lastSavedPathKey = "out_last_saved_local_file_v1"
+    static let lastDownloadedPathKey = "out_last_downloaded_local_file_v1"
+
+    static func rootDirectory(fileManager: FileManager = .default) -> URL {
+        let dir = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory.appendingPathComponent("OUTDocuments", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    static func recordSavedFile(
+        url: URL,
+        isDownload: Bool,
+        rootDir: URL? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        let resolvedRoot = (rootDir ?? rootDirectory()).standardizedFileURL
+        let resolvedFile = url.standardizedFileURL
+        let storedValue = relativePath(of: resolvedFile, inside: resolvedRoot) ?? resolvedFile.path
+
+        defaults.set(storedValue, forKey: lastSavedPathKey)
+        if isDownload {
+            defaults.set(storedValue, forKey: lastDownloadedPathKey)
+        }
+    }
+
+    static func listFiles(
+        in rootDir: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> [OUTVaultFileRecord] {
+        let baseDir = (rootDir ?? rootDirectory(fileManager: fileManager)).standardizedFileURL
+        guard fileManager.fileExists(atPath: baseDir.path),
+              let enumerator = fileManager.enumerator(
+                  at: baseDir,
+                  includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+
+        var records: [OUTVaultFileRecord] = []
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey]),
+                  values.isDirectory != true,
+                  values.isRegularFile == true else {
+                continue
+            }
+            let relPath = relativePath(of: fileURL.standardizedFileURL, inside: baseDir) ?? fileURL.lastPathComponent
+            let folderRaw = (relPath as NSString).deletingLastPathComponent
+            let folderPath = folderRaw.isEmpty ? "/" : folderRaw
+            let size = Int64(values.fileSize ?? 0)
+            let modified = values.contentModificationDate ?? .distantPast
+
+            records.append(OUTVaultFileRecord(
+                relativePath: relPath,
+                filename: fileURL.lastPathComponent,
+                folderPath: folderPath,
+                url: fileURL,
+                size: size,
+                modifiedAt: modified
+            ))
+        }
+
+        return records.sorted { lhs, rhs in
+            if lhs.modifiedAt != rhs.modifiedAt {
+                return lhs.modifiedAt > rhs.modifiedAt
+            }
+            return lhs.filename.localizedCaseInsensitiveCompare(rhs.filename) == .orderedAscending
+        }
+    }
+
+    static func resolveFileURL(
+        identifier: String,
+        in rootDir: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let baseDir = (rootDir ?? rootDirectory(fileManager: fileManager)).standardizedFileURL
+
+        if !trimmed.hasPrefix("/") {
+            let components = (trimmed as NSString).pathComponents
+            guard !components.contains("..") else { return nil }
+            let candidate = baseDir.appendingPathComponent(trimmed).standardizedFileURL
+            if fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+
+        let direct = URL(fileURLWithPath: trimmed).standardizedFileURL
+        if direct.path.hasPrefix(baseDir.path), fileManager.fileExists(atPath: direct.path) {
+            return direct
+        }
+        return nil
+    }
+
+    static func latestFileURL(
+        preferDownloaded: Bool = true,
+        in rootDir: URL? = nil,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let baseDir = rootDir ?? rootDirectory(fileManager: fileManager)
+
+        if preferDownloaded,
+           let downloadedID = defaults.string(forKey: lastDownloadedPathKey),
+           let resolved = resolveFileURL(identifier: downloadedID, in: baseDir, fileManager: fileManager) {
+            return resolved
+        }
+
+        if let savedID = defaults.string(forKey: lastSavedPathKey),
+           let resolved = resolveFileURL(identifier: savedID, in: baseDir, fileManager: fileManager) {
+            return resolved
+        }
+
+        return listFiles(in: baseDir, fileManager: fileManager).first?.url
+    }
+
+    private static func relativePath(of fileURL: URL, inside rootDir: URL) -> String? {
+        let rootPath = rootDir.path.hasSuffix("/") ? rootDir.path : rootDir.path + "/"
+        let filePath = fileURL.path
+        guard filePath.hasPrefix(rootPath) else { return nil }
+        let rel = String(filePath.dropFirst(rootPath.count))
+        return rel.isEmpty ? nil : rel
+    }
+}
+
 /// État courant du client FTP.
 enum FTPConnectionState: Equatable {
     case disconnected

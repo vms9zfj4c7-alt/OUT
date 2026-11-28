@@ -179,6 +179,7 @@ final class LocalFilesService: ObservableObject {
         }
         let dest = Self.uniqueDestinationURL(in: currentDirectory, filename: sourceURL.lastPathComponent)
         try FileManager.default.copyItem(at: sourceURL, to: dest)
+        OUTLocalFileStore.recordSavedFile(url: dest, isDownload: false, rootDir: rootDirectory)
         refresh()
         return dest
     }
@@ -189,6 +190,7 @@ final class LocalFilesService: ObservableObject {
         let finalName = cleanName.isEmpty ? "fichier_ftp" : cleanName
         let dest = Self.uniqueDestinationURL(in: rootDirectory, filename: finalName)
         try FileManager.default.moveItem(at: tempURL, to: dest)
+        OUTLocalFileStore.recordSavedFile(url: dest, isDownload: true, rootDir: rootDirectory)
         refresh()
         return dest
     }
@@ -198,6 +200,7 @@ final class LocalFilesService: ObservableObject {
         let cleanName = Self.sanitizeFilename(filename)
         let dest = Self.uniqueDestinationURL(in: currentDirectory, filename: cleanName.isEmpty ? "media.bin" : cleanName)
         try data.write(to: dest, options: .atomic)
+        OUTLocalFileStore.recordSavedFile(url: dest, isDownload: false, rootDir: rootDirectory)
         refresh()
         return dest
     }

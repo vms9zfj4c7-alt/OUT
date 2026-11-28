@@ -58,7 +58,7 @@ enum ToolRegistry {
             id: .shortcuts,
             symbolName: "bolt.square.fill",
             title: "Raccourcis iPhone",
-            subtitle: "Automatiser envoi, téléchargement, listing, suppression FTP et test IP",
+            subtitle: "Automatiser envoi (Fichiers, URL, dernier fichier), téléchargement, listing FTP et test IP",
             accentColor: .orange,
             targetTab: nil
         )

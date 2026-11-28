@@ -1,159 +1,174 @@
 import SwiftUI
-import UIKit
 
-/// Guide intégré et accès rapide aux actions OUT disponibles dans l'app Raccourcis d'iPhone.
+/// Guide et raccourcis prêts à l'emploi pour l'application Raccourcis d'Apple (iOS 16+).
 struct OUTShortcutsView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
+    @Environment(\.openURL) private var openURL
 
-    private struct ShortcutActionInfo: Identifiable {
+    private struct ShortcutActionItem: Identifiable {
         let id = UUID()
         let symbol: String
-        let color: Color
+        let tint: Color
         let title: String
-        let summary: String
+        let description: String
     }
 
-    private let actions: [ShortcutActionInfo] = [
-        ShortcutActionInfo(
+    private let actions: [ShortcutActionItem] = [
+        ShortcutActionItem(
             symbol: "arrow.up.doc.fill",
-            color: .blue,
-            title: "Envoyer un fichier sur FTP",
-            summary: "Envoie un fichier ou média reçu depuis Partager ou un autre raccourci."
+            tint: .blue,
+            title: "Envoyer un fichier en FTP",
+            description: "Accepte Fichiers iPhone, le résultat de « Obtenir le contenu de l'URL », une URL directe, un fichier du Coffre OUT ou le dernier fichier téléchargé."
         ),
-        ShortcutActionInfo(
+        ShortcutActionItem(
             symbol: "arrow.down.doc.fill",
-            color: .teal,
+            tint: .teal,
             title: "Télécharger depuis FTP",
-            summary: "Récupère un fichier distant et peut l'enregistrer dans Coffre OUT."
+            description: "Récupère un fichier distant, le mémorise comme dernier téléchargement dans OUT et le passe à l'action suivante."
         ),
-        ShortcutActionInfo(
-            symbol: "list.bullet.rectangle.fill",
-            color: .indigo,
+        ShortcutActionItem(
+            symbol: "doc.badge.clock.fill",
+            tint: .cyan,
+            title: "Obtenir un fichier OUT",
+            description: "Renvoie en un clic le dernier fichier téléchargé, le dernier fichier ajouté ou un fichier choisi du Coffre OUT."
+        ),
+        ShortcutActionItem(
+            symbol: "list.bullet.rectangle",
+            tint: .indigo,
             title: "Lister un dossier FTP",
-            summary: "Retourne la liste des chemins pour boucler sur des fichiers."
+            description: "Renvoie les noms des fichiers et sous-dossiers pour des automatisations conditionnelles."
         ),
-        ShortcutActionInfo(
+        ShortcutActionItem(
             symbol: "trash.fill",
-            color: .red,
+            tint: .red,
             title: "Supprimer un élément FTP",
-            summary: "Supprime à distance un fichier ou un dossier complet."
+            description: "Supprime un fichier ou un dossier distant après transfert ou nettoyage."
         ),
-        ShortcutActionInfo(
+        ShortcutActionItem(
             symbol: "antenna.radiowaves.left.and.right",
-            color: .purple,
+            tint: .green,
             title: "Tester un serveur IP & Port",
-            summary: "Retourne Vrai ou Faux si le serveur répond avant un transfert."
+            description: "Vérifie si l'IP et le port d'un serveur répondent avant de lancer un transfert."
         ),
-        ShortcutActionInfo(
+        ShortcutActionItem(
             symbol: "folder.badge.plus",
-            color: .orange,
+            tint: .orange,
             title: "Enregistrer dans Coffre OUT",
-            summary: "Classe directement un fichier dans Documents/OUT sur iPhone."
+            description: "Sauvegarde un fichier, un résultat de « Obtenir le contenu de l'URL » ou un lien URL dans Coffre local OUT."
         )
     ]
 
     var body: some View {
-        Form {
+        List {
             Section {
-                Button {
-                    AppHaptics.medium()
-                    openShortcutsURL("shortcuts://create-shortcut")
-                } label: {
-                    Label("Créer un raccourci", systemImage: "plus.circle.fill")
-                        .font(.body.weight(.semibold))
-                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bolt.square.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Compatible Raccourcis & Siri")
+                                .font(.headline)
+                            Text("7 actions natives iOS disponibles dans l'application Raccourcis d'Apple.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
-                Button {
-                    AppHaptics.selection()
-                    openShortcutsURL("shortcuts://")
-                } label: {
-                    Label("Ouvrir l'app Raccourcis", systemImage: "arrow.up.forward.app")
+                    Button {
+                        AppHaptics.selection()
+                        if let url = URL(string: "shortcuts://") {
+                            openURL(url)
+                        }
+                    } label: {
+                        Label("Ouvrir l'app Raccourcis", systemImage: "arrow.up.forward.app.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 6)
+            }
+
+            Section {
+                if ftpViewModel.savedProfiles.isEmpty {
+                    Label("Enregistre d'abord un serveur dans Client FTP pour le choisir directement dans Raccourcis.", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(ftpViewModel.savedProfiles) { profile in
+                        HStack(spacing: 10) {
+                            Image(systemName: "externaldrive.connected.to.line.below")
+                                .foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(profile.displayTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                Text("\(profile.host):\(profile.port) • \(profile.username)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("Prêt")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                    }
                 }
             } header: {
-                Text("Raccourcis Apple")
-            } footer: {
-                Text("Dans Raccourcis, touchez « Ajouter une action » puis cherchez OUT.")
+                Text("Serveurs exposés à Raccourcis (\(ftpViewModel.savedProfiles.count))")
             }
 
-            Section("Serveur automatique") {
-                if let fallback = ftpViewModel.savedProfiles.first ?? FTPProfileStore.loadLastUsedProfile() {
-                    HStack(spacing: 12) {
-                        Image(systemName: "server.rack")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(fallback.displayTitle)
+            Section("Actions et sources compatibles") {
+                ForEach(actions) { action in
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: action.symbol)
+                            .font(.title3)
+                            .foregroundStyle(action.tint)
+                            .frame(width: 28)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(action.title)
                                 .font(.subheadline.weight(.semibold))
-                            Text(fallback.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text("Par défaut")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.16))
-                            .foregroundStyle(Color.accentColor)
-                            .clipShape(Capsule())
-                    }
-                    .padding(.vertical, 2)
-                } else {
-                    Text("Connectez-vous une fois à un serveur FTP dans OUT pour le réutiliser automatiquement dans vos raccourcis.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("6 actions disponibles") {
-                ForEach(actions) { item in
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(item.color.opacity(0.15))
-                                .frame(width: 34, height: 34)
-                            Image(systemName: item.symbol)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(item.color)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                            Text(item.summary)
+                            Text(action.description)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 3)
                 }
             }
 
-            Section("Exemples d'usage") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Partage rapide vers FTP")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Activez « Afficher dans la feuille de partage » sur un raccourci avec l'action Envoyer un fichier sur FTP.")
+            Section("Exemples d'automatisations") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("1. Contenu de l'URL -> Envoyer un fichier en FTP")
+                        .font(.caption.weight(.semibold))
+                    Text("Place « Obtenir le contenu de l'URL » puis « Envoyer un fichier en FTP » : l'entrée Fichier se connecte automatiquement au résultat précédent.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Sauvegarde conditionnelle Wi-Fi")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Testez le port avec « Tester un serveur IP & Port » : s'il vaut Vrai, lancez le téléchargement ou l'envoi automatique.")
+                    Divider()
+
+                    Text("2. Choisir dans Fichiers ou Coffre OUT")
+                        .font(.caption.weight(.semibold))
+                    Text("Touche le champ Fichier pour ouvrir Fichiers iPhone, ou passe Source sur « Choisir dans le Coffre OUT » ou « Dernier fichier téléchargé ».")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    Text("3. Dernier téléchargement -> Envoyer / Partager")
+                        .font(.caption.weight(.semibold))
+                    Text("Utilise « Obtenir un fichier OUT » ou choisis « Dernier fichier téléchargé » directement comme source dans l'envoi FTP.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 4)
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("Raccourcis iPhone")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func openShortcutsURL(_ raw: String) {
-        guard let url = URL(string: raw) else { return }
-        UIApplication.shared.open(url)
     }
 }
