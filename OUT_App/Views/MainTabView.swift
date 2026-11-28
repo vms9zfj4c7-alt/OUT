@@ -1,84 +1,79 @@
 import SwiftUI
 
-/// Navigation principale par onglets de l'application OUT avec transition fluide entre pages et dock flottant partagé.
+/// Navigation principale par onglets de l'application OUT (mémorise le dernier onglet ouvert).
 struct MainTabView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var selectedTab: OUTTab {
-        OUTTab(rawValue: selectedTabRaw) ?? .ftp
-    }
-
-    private var dockAnimation: Animation {
-        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)
+    private var selectedTabBinding: Binding<OUTTab> {
+        Binding(
+            get: { OUTTab(rawValue: selectedTabRaw) ?? .ftp },
+            set: { selectedTabRaw = $0.rawValue }
+        )
     }
 
     var body: some View {
-        let activeTab = selectedTab
-        let showFTPSearch = (activeTab == .ftp && ftpViewModel.isConnected && !ftpViewModel.isSelectionMode && ftpViewModel.isSearchPresented)
-        let showLocalSearch = (activeTab == .files && localFilesViewModel.isSearchPresented)
-        let showSearchBar = showFTPSearch || showLocalSearch
-
-        VStack(spacing: 0) {
-            ZStack {
-                OutilsHomeView(
-                    ftpViewModel: ftpViewModel,
-                    localFilesViewModel: localFilesViewModel,
-                    localNetworkManager: localNetworkManager,
-                    onOpenTab: switchTab(to:)
-                )
-                .opacity(activeTab == .tools ? 1 : 0)
-                .scaleEffect(reduceMotion ? 1 : (activeTab == .tools ? 1 : 0.985))
-                .zIndex(activeTab == .tools ? 1 : 0)
-                .allowsHitTesting(activeTab == .tools)
-                .accessibilityHidden(activeTab != .tools)
-
-                FTPView(
-                    viewModel: ftpViewModel,
-                    localNetworkManager: localNetworkManager,
-                    localFilesService: localFilesViewModel.service
-                )
-                .opacity(activeTab == .ftp ? 1 : 0)
-                .scaleEffect(reduceMotion ? 1 : (activeTab == .ftp ? 1 : 0.985))
-                .zIndex(activeTab == .ftp ? 1 : 0)
-                .allowsHitTesting(activeTab == .ftp)
-                .accessibilityHidden(activeTab != .ftp)
-
-                LocalFilesView(
-                    viewModel: localFilesViewModel,
-                    ftpViewModel: ftpViewModel
-                )
-                .opacity(activeTab == .files ? 1 : 0)
-                .scaleEffect(reduceMotion ? 1 : (activeTab == .files ? 1 : 0.985))
-                .zIndex(activeTab == .files ? 1 : 0)
-                .allowsHitTesting(activeTab == .files)
-                .accessibilityHidden(activeTab != .files)
-            }
-            .animation(dockAnimation, value: selectedTabRaw)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .bottom) {
-                OUTSharedBottomDock(
-                    activeTab: activeTab,
+        TabView(selection: selectedTabBinding) {
+            OutilsHomeView(
+                ftpViewModel: ftpViewModel,
+                localFilesViewModel: localFilesViewModel,
+                localNetworkManager: localNetworkManager,
+                onOpenTab: switchTab(to:)
+            )
+            .modifier(
+                OUTBottomDockModifier(
+                    tab: .tools,
                     ftpViewModel: ftpViewModel,
                     localFilesViewModel: localFilesViewModel,
                     isSearchFocused: $isSearchFocused,
                     onOpenTab: switchTab(to:)
                 )
+            )
+            .tabItem {
+                Label("Outils", systemImage: "square.grid.2x2.fill")
             }
+            .tag(OUTTab.tools)
 
-            if !(showSearchBar && isSearchFocused) {
-                OUTSmoothTabBar(
-                    selectedTab: activeTab,
-                    onSelect: switchTab(to:)
+            FTPView(
+                viewModel: ftpViewModel,
+                localNetworkManager: localNetworkManager,
+                localFilesService: localFilesViewModel.service
+            )
+            .modifier(
+                OUTBottomDockModifier(
+                    tab: .ftp,
+                    ftpViewModel: ftpViewModel,
+                    localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
+                    onOpenTab: switchTab(to:)
                 )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            )
+            .tabItem {
+                Label("FTP", systemImage: "arrow.up.arrow.down.circle.fill")
             }
+            .tag(OUTTab.ftp)
+
+            LocalFilesView(
+                viewModel: localFilesViewModel,
+                ftpViewModel: ftpViewModel
+            )
+            .modifier(
+                OUTBottomDockModifier(
+                    tab: .files,
+                    ftpViewModel: ftpViewModel,
+                    localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
+                    onOpenTab: switchTab(to:)
+                )
+            )
+            .tabItem {
+                Label("Fichiers", systemImage: "folder.fill")
+            }
+            .tag(OUTTab.files)
         }
-        .animation(dockAnimation, value: showSearchBar && isSearchFocused)
         .onChange(of: selectedTabRaw) { _ in
             isSearchFocused = false
         }
@@ -91,183 +86,136 @@ struct MainTabView: View {
         guard selectedTab != target else { return }
         AppHaptics.selection()
         isSearchFocused = false
-        withAnimation(dockAnimation) {
+        withAnimation(AppleMotion.fluidSpring) {
             selectedTabRaw = target.rawValue
         }
     }
-}
 
-/// Barre d'onglets translucide style Apple iOS permettant un fondu fluide entre les pages.
-private struct OUTSmoothTabBar: View {
-    let selectedTab: OUTTab
-    let onSelect: (OUTTab) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Divider().opacity(0.45)
-
-            HStack(spacing: 0) {
-                tabButton(
-                    tab: .tools,
-                    title: "Outils",
-                    symbol: "square.grid.2x2.fill"
-                )
-                tabButton(
-                    tab: .ftp,
-                    title: "FTP",
-                    symbol: "arrow.up.arrow.down.circle.fill"
-                )
-                tabButton(
-                    tab: .files,
-                    title: "Fichiers",
-                    symbol: "folder.fill"
-                )
-            }
-            .padding(.top, 7)
-            .padding(.bottom, 4)
-        }
-        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
-    }
-
-    private func tabButton(tab: OUTTab, title: String, symbol: String) -> some View {
-        let isSelected = (selectedTab == tab)
-        return Button {
-            onSelect(tab)
-        } label: {
-            VStack(spacing: 3) {
-                Image(systemName: symbol)
-                    .font(.system(size: 19, weight: isSelected ? .semibold : .regular))
-                    .scaleEffect(isSelected ? 1.06 : 1.0)
-                Text(title)
-                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-            }
-            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: isSelected)
-        }
-        .buttonStyle(.plain)
+    private var selectedTab: OUTTab {
+        OUTTab(rawValue: selectedTabRaw) ?? .ftp
     }
 }
 
-/// Dock flottant partagé au-dessus de la barre d'onglets (évite toute coupure lors des changements d'onglet).
-private struct OUTSharedBottomDock: View {
-    let activeTab: OUTTab
+/// Superpose de manière fluide le dock flottant (recherche, transferts, toasts, actions de sélection) au-dessus de la TabBar ou du clavier.
+private struct OUTBottomDockModifier: ViewModifier {
+    let tab: OUTTab
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @FocusState.Binding var isSearchFocused: Bool
     let onOpenTab: (OUTTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        let localNotice = (activeTab == .files) ? localFilesViewModel.statusNotice : nil
+    func body(content: Content) -> some View {
+        let localNotice = (tab == .files) ? localFilesViewModel.statusNotice : nil
         let ftpNotice = (localNotice == nil) ? ftpViewModel.statusNotice : nil
-        let showSelectionBar = (activeTab == .ftp && ftpViewModel.isSelectionMode)
-        let showFTPSearch = (activeTab == .ftp && ftpViewModel.isConnected && !ftpViewModel.isSelectionMode && ftpViewModel.isSearchPresented)
-        let showLocalSearch = (activeTab == .files && localFilesViewModel.isSearchPresented)
+        let showSelectionBar = (tab == .ftp && ftpViewModel.isSelectionMode)
+        let showFTPSearch = (tab == .ftp && ftpViewModel.isConnected && !ftpViewModel.isSelectionMode && ftpViewModel.isSearchPresented)
+        let showLocalSearch = (tab == .files && localFilesViewModel.isSearchPresented)
         let showSearchBar = showFTPSearch || showLocalSearch
         let suppressSecondaryForKeyboard = showSearchBar && isSearchFocused
         let hasNotice = !suppressSecondaryForKeyboard && (localNotice != nil || ftpNotice != nil)
         let showTransferCard = !suppressSecondaryForKeyboard && ftpViewModel.hasActiveTransfer
         let hasAny = (showSearchBar || showTransferCard || hasNotice || showSelectionBar)
 
-        VStack(spacing: 8) {
-            if !suppressSecondaryForKeyboard {
-                if let localNotice {
-                    OUTNoticeToast(message: localNotice) {
-                        localFilesViewModel.statusNotice = nil
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if let ftpNotice {
-                    ftpToastView(message: ftpNotice)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-
-            if showTransferCard {
-                FTPTransferFloatingCard(
-                    transferState: ftpViewModel.transferState,
-                    onTapBody: activeTab == .ftp ? nil : { onOpenTab(.ftp) },
-                    onCancel: { ftpViewModel.cancelActiveTransfer() }
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if showSelectionBar {
-                floatingSelectionActionPill
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if showFTPSearch {
-                OUTFloatingSearchPill(
-                    text: $ftpViewModel.searchText,
-                    prompt: "Rechercher sur FTP...",
-                    isFocused: $isSearchFocused,
-                    onClose: {
-                        isSearchFocused = false
-                        ftpViewModel.closeSearch()
-                    }
-                ) {
-                    Picker("Portée de recherche", selection: $ftpViewModel.searchScope) {
-                        ForEach(FTPSearchScope.allCases) { scope in
-                            Text(scope.title).tag(scope)
+        content
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if !suppressSecondaryForKeyboard {
+                        if let localNotice {
+                            OUTNoticeToast(message: localNotice) {
+                                localFilesViewModel.statusNotice = nil
+                            }
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else if let ftpNotice {
+                            ftpToastView(message: ftpNotice)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
-                    .pickerStyle(.segmented)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if showLocalSearch {
-                OUTFloatingSearchPill(
-                    text: $localFilesViewModel.searchText,
-                    prompt: "Rechercher un fichier...",
-                    isFocused: $isSearchFocused,
-                    onClose: {
-                        isSearchFocused = false
-                        localFilesViewModel.closeSearch()
+
+                    if showTransferCard {
+                        FTPTransferFloatingCard(
+                            transferState: ftpViewModel.transferState,
+                            onTapBody: tab == .ftp ? nil : { onOpenTab(.ftp) },
+                            onCancel: { ftpViewModel.cancelActiveTransfer() }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                ) {
-                    EmptyView()
+
+                    if showSelectionBar {
+                        floatingSelectionActionPill
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if showFTPSearch {
+                        OUTFloatingSearchPill(
+                            text: $ftpViewModel.searchText,
+                            prompt: "Rechercher sur FTP...",
+                            isFocused: $isSearchFocused,
+                            onClose: {
+                                isSearchFocused = false
+                                ftpViewModel.closeSearch()
+                            }
+                        ) {
+                            Picker("Portée de recherche", selection: $ftpViewModel.searchScope) {
+                                ForEach(FTPSearchScope.allCases) { scope in
+                                    Text(scope.title).tag(scope)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if showLocalSearch {
+                        OUTFloatingSearchPill(
+                            text: $localFilesViewModel.searchText,
+                            prompt: "Rechercher un fichier...",
+                            isFocused: $isSearchFocused,
+                            onClose: {
+                                isSearchFocused = false
+                                localFilesViewModel.closeSearch()
+                            }
+                        ) {
+                            EmptyView()
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .padding(.horizontal, 12)
+                .padding(.bottom, hasAny ? 8 : 0)
+                .animation(
+                    AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+                    value: "\(showTransferCard)|\(hasNotice)|\(showSelectionBar)|\(showSearchBar)"
+                )
+                .ignoresSafeArea(showSearchBar ? [] : .keyboard, edges: .bottom)
             }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, hasAny ? 8 : 0)
-        .animation(
-            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-            value: "\(showTransferCard)|\(hasNotice)|\(showSelectionBar)|\(showSearchBar)"
-        )
-        .onChange(of: ftpViewModel.searchFocusTrigger) { _ in
-            guard activeTab == .ftp, ftpViewModel.isSearchPresented else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                isSearchFocused = true
+            .onChange(of: ftpViewModel.searchFocusTrigger) { _ in
+                guard tab == .ftp, ftpViewModel.isSearchPresented else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    isSearchFocused = true
+                }
             }
-        }
-        .onChange(of: localFilesViewModel.searchFocusTrigger) { _ in
-            guard activeTab == .files, localFilesViewModel.isSearchPresented else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                isSearchFocused = true
+            .onChange(of: localFilesViewModel.searchFocusTrigger) { _ in
+                guard tab == .files, localFilesViewModel.isSearchPresented else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    isSearchFocused = true
+                }
             }
-        }
-        .onChange(of: ftpViewModel.isSearchPresented) { isPresented in
-            if activeTab == .ftp && !isPresented {
-                isSearchFocused = false
+            .onChange(of: ftpViewModel.isSearchPresented) { isPresented in
+                if tab == .ftp && !isPresented {
+                    isSearchFocused = false
+                }
             }
-        }
-        .onChange(of: localFilesViewModel.isSearchPresented) { isPresented in
-            if activeTab == .files && !isPresented {
-                isSearchFocused = false
+            .onChange(of: localFilesViewModel.isSearchPresented) { isPresented in
+                if tab == .files && !isPresented {
+                    isSearchFocused = false
+                }
             }
-        }
     }
 
     private func ftpToastView(message: String) -> some View {
         var actions: [OUTNoticeAction] = []
         if let downloaded = ftpViewModel.lastDownloadedFile, message.hasPrefix("Récupéré") {
             actions.append(OUTNoticeAction(title: "Aperçu") {
-                if activeTab != .ftp {
+                if tab != .ftp {
                     onOpenTab(.ftp)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         ftpViewModel.previewItem = downloaded
@@ -276,7 +224,7 @@ private struct OUTSharedBottomDock: View {
                     ftpViewModel.previewItem = downloaded
                 }
             })
-            if activeTab != .files {
+            if tab != .files {
                 actions.append(OUTNoticeAction(title: "Fichiers") {
                     ftpViewModel.statusNotice = nil
                     onOpenTab(.files)

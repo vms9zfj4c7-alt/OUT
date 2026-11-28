@@ -1,8 +1,12 @@
 import SwiftUI
+import UIKit
 
-/// Note récapitulative des fonctionnalités disponibles dans OUT (iOS 16+).
+/// Note récapitulative des fonctionnalités disponibles dans OUT (iOS 16+) avec barre tactile interactive de fermeture.
 struct OUTFeatureNotesView: View {
-    @Environment(\.dismiss) private var dismiss
+    @State private var isPressingBar: Bool = false
+    @State private var isHoldingBar: Bool = false
+    @State private var holdTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct FeatureEntry: Identifiable {
         let symbol: String
@@ -80,44 +84,142 @@ struct OUTFeatureNotesView: View {
     ]
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                Text("Fonctionnalités")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-
-                HStack {
-                    Spacer()
-                    Button("Fermer") {
-                        AppHaptics.light()
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.semibold))
+        List {
+            Section("Dans l'application OUT") {
+                ForEach(Self.mainFeatures) { item in
+                    noteRow(item)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background(Color(.secondarySystemGroupedBackground))
 
-            Divider()
-
-            List {
-                Section("Dans l'application OUT") {
-                    ForEach(Self.mainFeatures) { item in
-                        noteRow(item)
-                    }
-                }
-
-                Section("Dans l'app Raccourcis d'Apple & Siri") {
-                    ForEach(Self.shortcutFeatures) { item in
-                        noteRow(item)
-                    }
+            Section("Dans l'app Raccourcis d'Apple & Siri") {
+                ForEach(Self.shortcutFeatures) { item in
+                    noteRow(item)
                 }
             }
-            .listStyle(.insetGrouped)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .listStyle(.insetGrouped)
+        .presentationDragIndicator(.hidden)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            interactiveHeader
+        }
+        .onDisappear {
+            holdTask?.cancel()
+            holdTask = nil
+            isPressingBar = false
+            isHoldingBar = false
+        }
+    }
+
+    private var interactiveHeader: some View {
+        let pressAnim: Animation = reduceMotion
+            ? .easeInOut(duration: 0.14)
+            : .spring(response: 0.26, dampingFraction: 0.72)
+
+        return VStack(spacing: 6) {
+            grabberPillZone(animation: pressAnim)
+
+            Text("Fonctionnalités")
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.32)
+        }
+        .overlay {
+            OUTGrabberPressDetector { pressing in
+                handlePressChanged(pressing, animation: pressAnim)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Fonctionnalités. Glisser vers le bas pour fermer.")
+    }
+
+    private func grabberPillZone(animation: Animation) -> some View {
+        let pillWidth: CGFloat = isHoldingBar ? 174 : (isPressingBar ? 74 : 46)
+        let pillHeight: CGFloat = isHoldingBar ? 24 : (isPressingBar ? 7 : 5)
+
+        return VStack(spacing: 2) {
+            ZStack {
+                Capsule()
+                    .fill(
+                        isHoldingBar
+                            ? Color.accentColor.opacity(0.18)
+                            : (isPressingBar ? Color.accentColor.opacity(0.92) : Color.primary.opacity(0.28))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                isHoldingBar
+                                    ? Color.accentColor.opacity(0.45)
+                                    : Color.white.opacity(isPressingBar ? 0.28 : 0.14),
+                                lineWidth: isHoldingBar ? 0.9 : 0.6
+                            )
+                    )
+                    .shadow(
+                        color: Color.accentColor.opacity(isHoldingBar ? 0.30 : (isPressingBar ? 0.24 : 0.0)),
+                        radius: isHoldingBar ? 8 : 5,
+                        y: 1
+                    )
+                    .frame(width: pillWidth, height: pillHeight)
+
+                if isHoldingBar {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Glisser pour fermer")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                }
+            }
+            .offset(y: isHoldingBar ? 1.5 : (isPressingBar ? 1.0 : 0))
+
+            if !isHoldingBar {
+                Image(systemName: "chevron.compact.down")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(isPressingBar ? Color.accentColor : Color.secondary.opacity(0.55))
+                    .offset(y: isPressingBar ? 1.5 : 0)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+        }
+        .frame(height: 30, alignment: .center)
+        .animation(animation, value: isPressingBar)
+        .animation(animation, value: isHoldingBar)
+    }
+
+    private func handlePressChanged(_ pressing: Bool, animation: Animation) {
+        if pressing {
+            guard !isPressingBar else { return }
+            AppHaptics.soft()
+            withAnimation(animation) {
+                isPressingBar = true
+            }
+            holdTask?.cancel()
+            holdTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled, isPressingBar else { return }
+                AppHaptics.selection()
+                withAnimation(animation) {
+                    isHoldingBar = true
+                }
+            }
+        } else {
+            holdTask?.cancel()
+            holdTask = nil
+            guard isPressingBar || isHoldingBar else { return }
+            withAnimation(animation) {
+                isPressingBar = false
+                isHoldingBar = false
+            }
+        }
     }
 
     private func noteRow(_ item: FeatureEntry) -> some View {
@@ -137,5 +239,64 @@ struct OUTFeatureNotesView: View {
             }
         }
         .padding(.vertical, 3)
+    }
+}
+
+/// Détecteur tactile simultané UIKit qui n'interfère pas avec le geste natif de fermeture de la feuille.
+private struct OUTGrabberPressDetector: UIViewRepresentable {
+    let onPressChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPressChanged: onPressChanged)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let press = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handlePress(_:))
+        )
+        press.minimumPressDuration = 0
+        press.allowableMovement = .greatestFiniteMagnitude
+        press.cancelsTouchesInView = false
+        press.delaysTouchesBegan = false
+        press.delaysTouchesEnded = false
+        press.delegate = context.coordinator
+        view.addGestureRecognizer(press)
+
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onPressChanged = onPressChanged
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onPressChanged: (Bool) -> Void
+
+        init(onPressChanged: @escaping (Bool) -> Void) {
+            self.onPressChanged = onPressChanged
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc func handlePress(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                onPressChanged(true)
+            case .ended, .cancelled, .failed:
+                onPressChanged(false)
+            default:
+                break
+            }
+        }
     }
 }

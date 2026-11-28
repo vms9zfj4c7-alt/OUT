@@ -20,39 +20,22 @@ struct FTPView: View {
     @State private var itemToRename: FTPItem?
     @State private var renameText = ""
     @State private var detailItem: FTPItem?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
-            ZStack {
+            Group {
                 if viewModel.isConnected {
                     connectedExplorerContent
-                        .transition(.opacity)
                 } else {
                     disconnectedConnectForm
-                        .transition(.opacity)
                 }
             }
-            .animation(
-                AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                value: viewModel.isConnected
-            )
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(viewModel.explorerNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Text(viewModel.explorerNavigationTitle)
-                        .font(.headline.weight(.semibold))
-                        .lineLimit(1)
-                        .animation(
-                            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                            value: viewModel.explorerNavigationTitle
-                        )
-                }
-
                 ToolbarItem(placement: .topBarLeading) {
-                    ZStack(alignment: .leading) {
+                    if viewModel.isSelectionMode {
                         Button {
                             AppHaptics.selection()
                             viewModel.toggleSelectAllDisplayed()
@@ -61,10 +44,7 @@ struct FTPView: View {
                             Text(allSelected ? "Désélect." : "Tout sélect.")
                                 .font(.subheadline.weight(.medium))
                         }
-                        .opacity(viewModel.isSelectionMode ? 1 : 0)
-                        .scaleEffect(viewModel.isSelectionMode ? 1 : 0.85)
-                        .allowsHitTesting(viewModel.isSelectionMode)
-
+                    } else if viewModel.canGoUp {
                         Button {
                             AppHaptics.light()
                             viewModel.goUp()
@@ -73,14 +53,7 @@ struct FTPView: View {
                                 .font(.body.weight(.semibold))
                         }
                         .accessibilityLabel("Dossier parent")
-                        .opacity(!viewModel.isSelectionMode && viewModel.canGoUp ? 1 : 0)
-                        .scaleEffect(!viewModel.isSelectionMode && viewModel.canGoUp ? 1 : 0.75)
-                        .allowsHitTesting(!viewModel.isSelectionMode && viewModel.canGoUp)
                     }
-                    .animation(
-                        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                        value: "\(viewModel.isSelectionMode)|\(viewModel.canGoUp)"
-                    )
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -89,7 +62,6 @@ struct FTPView: View {
                             if viewModel.isRefreshingInBackground || viewModel.isSearchingRecursive || viewModel.isDeletingRemote {
                                 ProgressView()
                                     .controlSize(.small)
-                                    .transition(.opacity)
                             }
                             if viewModel.isSelectionMode {
                                 Button("Terminé") {
@@ -97,7 +69,6 @@ struct FTPView: View {
                                     viewModel.exitSelectionMode()
                                 }
                                 .font(.subheadline.weight(.semibold))
-                                .transition(.opacity.combined(with: .scale(scale: 0.88)))
                             } else {
                                 Button {
                                     AppHaptics.selection()
@@ -194,13 +165,8 @@ struct FTPView: View {
                             } label: {
                                 Image(systemName: "terminal")
                             }
-                            .transition(.opacity.combined(with: .scale(scale: 0.88)))
                         }
                     }
-                    .animation(
-                        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                        value: "\(viewModel.isConnected)|\(viewModel.isSelectionMode)|\(viewModel.isRefreshingInBackground)|\(viewModel.isSearchingRecursive)|\(viewModel.isDeletingRemote)"
-                    )
                 }
             }
             .onAppear {
@@ -618,9 +584,8 @@ struct FTPView: View {
     // MARK: - Vue connectée (Explorateur Apple Fichiers)
 
     private var connectedExplorerContent: some View {
-        ZStack {
-            ScrollViewReader { scrollProxy in
-                List {
+        ScrollViewReader { scrollProxy in
+            List {
                 Section {
                     if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
                         HStack(spacing: 10) {
@@ -774,20 +739,7 @@ struct FTPView: View {
                     }
                 }
             }
-            }
-            .background(Color(.systemGroupedBackground))
-            .id(viewModel.currentPath)
-            .transition(
-                reduceMotion
-                    ? .opacity
-                    : .push(from: viewModel.navigationDirection == .forward ? .trailing : .leading)
-            )
         }
-        .clipped()
-        .animation(
-            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-            value: viewModel.currentPath
-        )
         .safeAreaInset(edge: .top, spacing: 0) {
             OUTBreadcrumbBar(
                 items: viewModel.pathBreadcrumbs.map {
