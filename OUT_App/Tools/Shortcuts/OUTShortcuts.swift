@@ -685,9 +685,7 @@ struct GetOUTVaultFileIntent: AppIntent {
                 Summary("Obtenir \(\.$vaultFile) (\(\.$source))")
             }
             DefaultCase {
-                Summary("Obtenir \(\.$source) dans OUT") {
-                    \.$vaultFile
-                }
+                Summary("Obtenir \(\.$source) dans OUT")
             }
         }
     }
@@ -984,7 +982,8 @@ struct SaveToOUTVaultIntent: AppIntent {
     var subfolder: String
 
     static var parameterSummary: some ParameterSummary {
-        Summary("Enregistrer \(\.$file) dans OUT (\(\.$subfolder))") {
+        Summary("Enregistrer \(\.$file) dans OUT") {
+            \.$subfolder
             \.$sourceURL
             \.$customFilename
         }
