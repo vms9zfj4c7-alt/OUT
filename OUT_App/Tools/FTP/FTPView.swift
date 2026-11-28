@@ -26,25 +26,23 @@ struct FTPView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if let notice = viewModel.statusNotice {
-                    statusNoticeBanner(notice)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                FTPTransferProgressBanner(transferState: viewModel.transferState) {
-                    viewModel.cancelActiveTransfer()
-                }
-
+            Group {
                 if viewModel.isConnected {
                     connectedExplorerContent
                 } else {
-                    disconnectedConnectForm
+                    VStack(spacing: 0) {
+                        if let notice = viewModel.statusNotice {
+                            statusNoticeBanner(notice)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
+                        disconnectedConnectForm
+                    }
                 }
             }
             .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.statusNotice != nil)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle(viewModel.isConnected ? viewModel.connectionState.statusText : "FTP")
+            .navigationTitle(viewModel.explorerNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -527,146 +525,172 @@ struct FTPView: View {
     // MARK: - Vue connectée (Explorateur Apple Fichiers)
 
     private var connectedExplorerContent: some View {
-        VStack(spacing: 0) {
-            OUTBreadcrumbBar(
-                items: viewModel.pathBreadcrumbs.map {
-                    OUTBreadcrumbItem(id: $0.path, title: $0.name, isRoot: $0.path == "/")
-                }
-            ) { selected in
-                viewModel.navigate(to: selected.id)
-            }
-
-            Divider()
-
-            ZStack {
-                List {
-                    if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
-                        VStack(spacing: 12) {
-                            ProgressView()
-                            Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du dossier...")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 44)
-                        .listRowBackground(Color.clear)
-                    } else if viewModel.displayedItems.isEmpty {
-                        let isSearching = !viewModel.searchText.isEmpty
-                        OUTEmptyStateView(
-                            symbol: isSearching ? "magnifyingglass" : "folder",
-                            symbolColor: isSearching ? .secondary : .accentColor,
-                            title: isSearching ? "Aucun résultat" : "Dossier vide",
-                            subtitle: isSearching
-                                ? "Aucun fichier ne correspond à « \(viewModel.searchText) »."
-                                : "Ce dossier ne contient aucun fichier pour le moment.",
-                            actionTitle: isSearching && viewModel.searchScope == .currentFolder
-                                ? "Chercher dans les sous-dossiers"
-                                : (!isSearching ? "Envoyer un fichier" : nil),
-                            actionSymbol: isSearching ? "magnifyingglass" : "arrow.up.doc",
-                            onAction: isSearching && viewModel.searchScope == .currentFolder
-                                ? { viewModel.searchScope = .recursive }
-                                : (!isSearching ? { showFileImporter = true } : nil)
-                        )
-                        .listRowBackground(Color.clear)
-                    } else {
-                        Section {
-                            ForEach(viewModel.displayedItems) { item in
-                                FTPItemRowView(
-                                    item: item,
-                                    showFullPath: viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty,
-                                    isCachedLocally: viewModel.isCachedLocally(item),
-                                    onTapPrimary: {
-                                        AppHaptics.selection()
-                                        if item.isDirectory {
-                                            viewModel.openItem(item)
-                                        } else {
-                                            detailItem = item
-                                        }
-                                    },
-                                    onDownload: {
-                                        AppHaptics.medium()
-                                        viewModel.downloadItem(item)
-                                    }
-                                )
-                                .swipeActions(edge: .leading, allowsFullSwipe: !item.isDirectory) {
-                                    if !item.isDirectory {
-                                        Button {
-                                            AppHaptics.medium()
-                                            viewModel.downloadItem(item, openPreviewAfter: true)
-                                        } label: {
-                                            Label("Ouvrir", systemImage: "eye.fill")
-                                        }
-                                        .tint(.teal)
-                                    }
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button("Supprimer", role: .destructive) {
-                                        itemToDelete = item
-                                    }
-                                    Button("Renommer") {
-                                        renameText = item.name
-                                        itemToRename = item
-                                    }
-                                    .tint(.orange)
-                                }
-                                .contextMenu {
+        ZStack {
+            List {
+                if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du dossier...")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 44)
+                    .listRowBackground(Color.clear)
+                } else if viewModel.displayedItems.isEmpty {
+                    let isSearching = !viewModel.searchText.isEmpty
+                    OUTEmptyStateView(
+                        symbol: isSearching ? "magnifyingglass" : "folder",
+                        symbolColor: isSearching ? .secondary : .accentColor,
+                        title: isSearching ? "Aucun résultat" : "Dossier vide",
+                        subtitle: isSearching
+                            ? "Aucun fichier ne correspond à « \(viewModel.searchText) »."
+                            : "Ce dossier ne contient aucun fichier pour le moment.",
+                        actionTitle: isSearching && viewModel.searchScope == .currentFolder
+                            ? "Chercher dans les sous-dossiers"
+                            : (!isSearching ? "Envoyer un fichier" : nil),
+                        actionSymbol: isSearching ? "magnifyingglass" : "arrow.up.doc",
+                        onAction: isSearching && viewModel.searchScope == .currentFolder
+                            ? { viewModel.searchScope = .recursive }
+                            : (!isSearching ? { showFileImporter = true } : nil)
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    Section {
+                        ForEach(viewModel.displayedItems) { item in
+                            FTPItemRowView(
+                                item: item,
+                                showFullPath: viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty,
+                                isCachedLocally: viewModel.isCachedLocally(item),
+                                onTapPrimary: {
+                                    AppHaptics.selection()
                                     if item.isDirectory {
-                                        Button {
-                                            viewModel.openItem(item)
-                                        } label: {
-                                            Label("Ouvrir le dossier", systemImage: "folder")
-                                        }
+                                        viewModel.openItem(item)
                                     } else {
-                                        Button {
-                                            viewModel.downloadItem(item, openPreviewAfter: true)
-                                        } label: {
-                                            Label("Télécharger et aperçu", systemImage: "eye")
-                                        }
-                                        Button {
-                                            viewModel.downloadItem(item)
-                                        } label: {
-                                            Label("Télécharger dans OUT", systemImage: "arrow.down.circle")
-                                        }
-                                        Button {
-                                            detailItem = item
-                                        } label: {
-                                            Label("Informations", systemImage: "info.circle")
-                                        }
+                                        detailItem = item
                                     }
+                                },
+                                onDownload: {
+                                    AppHaptics.medium()
+                                    viewModel.downloadItem(item)
+                                }
+                            )
+                            .swipeActions(edge: .leading, allowsFullSwipe: !item.isDirectory) {
+                                if !item.isDirectory {
                                     Button {
-                                        renameText = item.name
-                                        itemToRename = item
+                                        AppHaptics.medium()
+                                        viewModel.downloadItem(item, openPreviewAfter: true)
                                     } label: {
-                                        Label("Renommer", systemImage: "pencil")
+                                        Label("Ouvrir", systemImage: "eye.fill")
                                     }
-                                    Button(role: .destructive) {
-                                        itemToDelete = item
-                                    } label: {
-                                        Label("Supprimer", systemImage: "trash")
-                                    }
+                                    .tint(.teal)
                                 }
                             }
-                        } footer: {
+                            .swipeActions(edge: .trailing) {
+                                Button("Supprimer", role: .destructive) {
+                                    itemToDelete = item
+                                }
+                                Button("Renommer") {
+                                    renameText = item.name
+                                    itemToRename = item
+                                }
+                                .tint(.orange)
+                            }
+                            .contextMenu {
+                                if item.isDirectory {
+                                    Button {
+                                        viewModel.openItem(item)
+                                    } label: {
+                                        Label("Ouvrir le dossier", systemImage: "folder")
+                                    }
+                                } else {
+                                    Button {
+                                        viewModel.downloadItem(item, openPreviewAfter: true)
+                                    } label: {
+                                        Label("Télécharger et aperçu", systemImage: "eye")
+                                    }
+                                    Button {
+                                        viewModel.downloadItem(item)
+                                    } label: {
+                                        Label("Télécharger dans OUT", systemImage: "arrow.down.circle")
+                                    }
+                                    Button {
+                                        detailItem = item
+                                    } label: {
+                                        Label("Informations", systemImage: "info.circle")
+                                    }
+                                }
+                                Button {
+                                    renameText = item.name
+                                    itemToRename = item
+                                } label: {
+                                    Label("Renommer", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    itemToDelete = item
+                                } label: {
+                                    Label("Supprimer", systemImage: "trash")
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack(spacing: 8) {
+                            Text(viewModel.explorerHostLabel)
+                            Spacer()
                             if !viewModel.folderSummaryText.isEmpty {
                                 Text(viewModel.folderSummaryText)
                             }
                         }
+                        .textCase(nil)
+                        .font(.caption.weight(.medium))
+                    } footer: {
+                        if viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty && !viewModel.displayedItems.isEmpty {
+                            Text("Résultats incluant les sous-dossiers")
+                        }
                     }
                 }
-                .listStyle(.insetGrouped)
-                .refreshable {
-                    viewModel.refreshCurrentDirectory()
-                }
-                .id(viewModel.currentPath)
-                .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
             }
-            .clipped()
-            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentPath)
-            .searchable(text: $viewModel.searchText, prompt: "Rechercher sur le serveur FTP...")
-            .searchScopes($viewModel.searchScope) {
-                ForEach(FTPSearchScope.allCases) { scope in
-                    Text(scope.title).tag(scope)
+            .listStyle(.insetGrouped)
+            .refreshable {
+                viewModel.refreshCurrentDirectory()
+            }
+            .id(viewModel.currentPath)
+            .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
+        }
+        .clipped()
+        .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentPath)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                if let notice = viewModel.statusNotice {
+                    statusNoticeBanner(notice)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
+
+                FTPTransferProgressBanner(transferState: viewModel.transferState) {
+                    viewModel.cancelActiveTransfer()
+                }
+
+                OUTBreadcrumbBar(
+                    items: viewModel.pathBreadcrumbs.map {
+                        OUTBreadcrumbItem(id: $0.path, title: $0.name, isRoot: $0.path == "/")
+                    }
+                ) { selected in
+                    viewModel.navigate(to: selected.id)
+                }
+
+                Divider()
+                    .opacity(0.6)
+            }
+            .background(.bar)
+        }
+        .searchable(
+            text: $viewModel.searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "Rechercher sur le serveur FTP..."
+        )
+        .searchScopes($viewModel.searchScope) {
+            ForEach(FTPSearchScope.allCases) { scope in
+                Text(scope.title).tag(scope)
             }
         }
     }
@@ -695,10 +719,10 @@ struct FTPTransferProgressBanner: View {
 
     var body: some View {
         if let task = transferState.task {
-            VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: task.direction == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
 
                     if let q = task.queueSummary {
@@ -710,31 +734,46 @@ struct FTPTransferProgressBanner: View {
                             .foregroundStyle(Color.accentColor)
                             .clipShape(Capsule())
                     }
-                    Text("\(task.direction.label) : \(task.filename)")
-                        .font(.caption.weight(.semibold))
+
+                    Text(task.filename)
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Spacer()
-                    Text(task.statusLine)
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
                     Button(action: onCancel) {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.red)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
 
                 if let prog = task.progress {
                     ProgressView(value: prog)
+                        .tint(.accentColor)
                 } else {
                     ProgressView()
                 }
+
+                HStack(spacing: 8) {
+                    Text(task.progressPrimaryText)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(task.progressSecondaryText)
+                        .lineLimit(1)
+                }
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .appleGroupedCard(cornerRadius: 14)
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
         }
     }
 }
@@ -757,13 +796,22 @@ private struct FTPItemRowView: View {
                         cornerRadius: 10
                     )
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(item.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
 
                         HStack(spacing: 5) {
+                            if !item.isDirectory && !item.fileExtension.isEmpty {
+                                Text(item.fileExtension.uppercased())
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color(.tertiarySystemFill))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
                             Text(item.formattedSize)
                             if let d = item.formattedDate {
                                 Text("•")
@@ -784,6 +832,7 @@ private struct FTPItemRowView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
 
@@ -799,7 +848,7 @@ private struct FTPItemRowView: View {
                     .foregroundStyle(.tertiary)
             } else {
                 Button(action: onDownload) {
-                    Image(systemName: "arrow.down.circle.fill")
+                    Image(systemName: "arrow.down.circle")
                         .font(.title3)
                         .foregroundStyle(Color.accentColor)
                 }

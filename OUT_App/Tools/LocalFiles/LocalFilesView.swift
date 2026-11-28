@@ -19,118 +19,129 @@ struct LocalFilesView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if let notice = viewModel.statusNotice {
-                    OUTNoticeToast(message: notice) {
-                        viewModel.statusNotice = nil
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                FTPTransferProgressBanner(transferState: ftpViewModel.transferState) {
-                    ftpViewModel.cancelActiveTransfer()
-                }
-
-                OUTBreadcrumbBar(
-                    items: viewModel.pathBreadcrumbs.map {
-                        OUTBreadcrumbItem(
-                            id: $0.url.path,
-                            title: $0.name,
-                            isRoot: $0.url == viewModel.service.rootDirectory
-                        )
-                    }
-                ) { selected in
-                    viewModel.navigate(to: URL(fileURLWithPath: selected.id))
-                }
-
-                Divider()
-
-                ZStack {
-                    List {
-                        Section {
-                            if viewModel.filteredItems.isEmpty {
-                                OUTEmptyStateView(
-                                    symbol: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass",
-                                    symbolColor: viewModel.searchText.isEmpty ? .teal : .secondary,
-                                    title: viewModel.searchText.isEmpty ? "Aucun fichier local" : "Aucun résultat",
-                                    subtitle: viewModel.searchText.isEmpty
-                                        ? "Les téléchargements FTP et imports iPhone apparaissent ici et dans l'app Fichiers."
-                                        : "Aucun élément ne correspond à « \(viewModel.searchText) ».",
-                                    actionTitle: viewModel.searchText.isEmpty ? "Importer un fichier" : nil,
-                                    actionSymbol: viewModel.searchText.isEmpty ? "doc.badge.plus" : nil,
-                                    onAction: viewModel.searchText.isEmpty ? { showFileImporter = true } : nil
-                                )
-                                .listRowBackground(Color.clear)
-                            } else {
-                                ForEach(viewModel.filteredItems) { item in
-                                    LocalFileRowView(
-                                        item: item,
-                                        canUploadFTP: ftpViewModel.isConnected && !item.isDirectory,
-                                        onTap: {
-                                            AppHaptics.selection()
-                                            viewModel.openItem(item)
-                                        },
-                                        onUploadFTP: {
-                                            AppHaptics.medium()
-                                            ftpViewModel.uploadLocalFileItem(item)
-                                        }
-                                    )
-                                    .swipeActions(edge: .trailing) {
-                                        Button("Supprimer", role: .destructive) {
-                                            itemToDelete = item
-                                        }
-                                        Button("Renommer") {
-                                            renameText = item.name
-                                            itemToRename = item
-                                        }
-                                        .tint(.orange)
+            ZStack {
+                List {
+                    Section {
+                        if viewModel.filteredItems.isEmpty {
+                            OUTEmptyStateView(
+                                symbol: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass",
+                                symbolColor: viewModel.searchText.isEmpty ? .teal : .secondary,
+                                title: viewModel.searchText.isEmpty ? "Aucun fichier local" : "Aucun résultat",
+                                subtitle: viewModel.searchText.isEmpty
+                                    ? "Les téléchargements FTP et imports iPhone apparaissent ici et dans l'app Fichiers."
+                                    : "Aucun élément ne correspond à « \(viewModel.searchText) ».",
+                                actionTitle: viewModel.searchText.isEmpty ? "Importer un fichier" : nil,
+                                actionSymbol: viewModel.searchText.isEmpty ? "doc.badge.plus" : nil,
+                                onAction: viewModel.searchText.isEmpty ? { showFileImporter = true } : nil
+                            )
+                            .listRowBackground(Color.clear)
+                        } else {
+                            ForEach(viewModel.filteredItems) { item in
+                                LocalFileRowView(
+                                    item: item,
+                                    canUploadFTP: ftpViewModel.isConnected && !item.isDirectory,
+                                    onTap: {
+                                        AppHaptics.selection()
+                                        viewModel.openItem(item)
+                                    },
+                                    onUploadFTP: {
+                                        AppHaptics.medium()
+                                        ftpViewModel.uploadLocalFileItem(item)
                                     }
-                                    .contextMenu {
+                                )
+                                .swipeActions(edge: .trailing) {
+                                    Button("Supprimer", role: .destructive) {
+                                        itemToDelete = item
+                                    }
+                                    Button("Renommer") {
+                                        renameText = item.name
+                                        itemToRename = item
+                                    }
+                                    .tint(.orange)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        viewModel.openItem(item)
+                                    } label: {
+                                        Label(item.isDirectory ? "Ouvrir" : "Aperçu", systemImage: item.isDirectory ? "folder" : "eye")
+                                    }
+                                    if ftpViewModel.isConnected && !item.isDirectory {
                                         Button {
-                                            viewModel.openItem(item)
+                                            ftpViewModel.uploadLocalFileItem(item)
                                         } label: {
-                                            Label(item.isDirectory ? "Ouvrir" : "Aperçu", systemImage: item.isDirectory ? "folder" : "eye")
+                                            Label("Envoyer vers FTP", systemImage: "arrow.up.circle")
                                         }
-                                        if ftpViewModel.isConnected && !item.isDirectory {
-                                            Button {
-                                                ftpViewModel.uploadLocalFileItem(item)
-                                            } label: {
-                                                Label("Envoyer vers FTP", systemImage: "arrow.up.circle")
-                                            }
-                                        }
-                                        Button {
-                                            renameText = item.name
-                                            itemToRename = item
-                                        } label: {
-                                            Label("Renommer", systemImage: "pencil")
-                                        }
-                                        Button(role: .destructive) {
-                                            itemToDelete = item
-                                        } label: {
-                                            Label("Supprimer", systemImage: "trash")
-                                        }
+                                    }
+                                    Button {
+                                        renameText = item.name
+                                        itemToRename = item
+                                    } label: {
+                                        Label("Renommer", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        itemToDelete = item
+                                    } label: {
+                                        Label("Supprimer", systemImage: "trash")
                                     }
                                 }
                             }
-                        } header: {
+                        }
+                    } header: {
+                        HStack(spacing: 8) {
                             Text(viewModel.isAtRoot ? "Documents OUT" : viewModel.relativePathDisplay)
-                        } footer: {
+                            Spacer()
                             if !viewModel.filteredItems.isEmpty {
-                                Text("\(viewModel.filteredItems.count) élément(s) • \(viewModel.totalFolderSizeText)")
+                                Text("\(viewModel.filteredItems.count) • \(viewModel.totalFolderSizeText)")
                             }
                         }
+                        .textCase(nil)
+                        .font(.caption.weight(.medium))
                     }
-                    .listStyle(.insetGrouped)
-                    .refreshable {
-                        viewModel.refresh()
-                    }
-                    .id(viewModel.currentFolderPath)
-                    .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
                 }
-                .clipped()
-                .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentFolderPath)
-                .searchable(text: $viewModel.searchText, prompt: "Rechercher un fichier local...")
+                .listStyle(.insetGrouped)
+                .refreshable {
+                    viewModel.refresh()
+                }
+                .id(viewModel.currentFolderPath)
+                .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
             }
+            .clipped()
+            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentFolderPath)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    if let notice = viewModel.statusNotice {
+                        OUTNoticeToast(message: notice) {
+                            viewModel.statusNotice = nil
+                        }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    FTPTransferProgressBanner(transferState: ftpViewModel.transferState) {
+                        ftpViewModel.cancelActiveTransfer()
+                    }
+
+                    OUTBreadcrumbBar(
+                        items: viewModel.pathBreadcrumbs.map {
+                            OUTBreadcrumbItem(
+                                id: $0.url.path,
+                                title: $0.name,
+                                isRoot: $0.url == viewModel.service.rootDirectory
+                            )
+                        }
+                    ) { selected in
+                        viewModel.navigate(to: URL(fileURLWithPath: selected.id))
+                    }
+
+                    Divider()
+                        .opacity(0.6)
+                }
+                .background(.bar)
+            }
+            .searchable(
+                text: $viewModel.searchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "Rechercher un fichier local..."
+            )
             .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.statusNotice != nil)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Fichiers")
@@ -314,13 +325,22 @@ private struct LocalFileRowView: View {
                         cornerRadius: 10
                     )
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(item.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
 
                         HStack(spacing: 5) {
+                            if !item.isDirectory && !item.fileExtension.isEmpty {
+                                Text(item.fileExtension.uppercased())
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color(.tertiarySystemFill))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
                             if !item.formattedSize.isEmpty {
                                 Text(item.formattedSize)
                             }
@@ -350,7 +370,7 @@ private struct LocalFileRowView: View {
                 HStack(spacing: 12) {
                     if canUploadFTP {
                         Button(action: onUploadFTP) {
-                            Image(systemName: "arrow.up.circle.fill")
+                            Image(systemName: "arrow.up.circle")
                                 .font(.title3)
                                 .foregroundStyle(Color.accentColor)
                         }

@@ -100,8 +100,14 @@ enum OUTFileTypeClassifier {
             return ("film.fill", .purple)
         case "mp3", "wav", "m4a", "flac", "aac", "ogg":
             return ("music.note", .pink)
-        case "zip", "tar", "gz", "7z", "rar", "bz2", "xz", "ipa", "apk", "dmg", "nsp", "xci", "pkg":
+        case "3ds", "cci", "cia", "3dsx", "cxi", "app", "nds", "gba", "gbc", "gb", "nes", "sfc", "smc", "n64", "z64", "v64", "vpk", "nro", "nsp", "xci", "rvz", "wbfs", "gcm", "dol", "cso", "chd", "rom":
+            return ("gamecontroller.fill", .purple)
+        case "iso", "img", "dmg":
+            return ("opticaldisc.fill", .cyan)
+        case "zip", "tar", "gz", "7z", "rar", "bz2", "xz", "ipa", "apk", "pkg":
             return ("archivebox.fill", .orange)
+        case "bin", "dat", "hex", "elf", "sav":
+            return ("cpu.fill", .mint)
         case "swift", "py", "js", "ts", "html", "css", "json", "xml", "yml", "yaml", "c", "cpp", "h", "ino", "sh":
             return ("chevron.left.forwardslash.chevron.right", .teal)
         case "txt", "md", "log", "csv", "rtf", "ini", "conf":
@@ -291,11 +297,11 @@ struct OUTBreadcrumbBar: View {
                                     .lineLimit(1)
                             }
                             .font(.caption.weight(isLast ? .semibold : .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
                             .background(
                                 Capsule()
-                                    .fill(isLast ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemFill))
+                                    .fill(isLast ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
                             )
                             .foregroundStyle(isLast ? Color.accentColor : .secondary)
                         }
@@ -303,15 +309,27 @@ struct OUTBreadcrumbBar: View {
                         .id(item.id)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-            .background(Color(.secondarySystemGroupedBackground))
-            .onChange(of: items.last?.id) { lastID in
-                guard let lastID else { return }
-                withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
-                    proxy.scrollTo(lastID, anchor: .trailing)
-                }
+            .onAppear {
+                scrollToLast(proxy: proxy, animated: false)
+            }
+            .onChange(of: items.last?.id) { _ in
+                scrollToLast(proxy: proxy, animated: true)
+            }
+        }
+    }
+
+    private func scrollToLast(proxy: ScrollViewProxy, animated: Bool) {
+        guard let lastID = items.last?.id else { return }
+        if animated {
+            withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                proxy.scrollTo(lastID, anchor: .trailing)
+            }
+        } else {
+            DispatchQueue.main.async {
+                proxy.scrollTo(lastID, anchor: .trailing)
             }
         }
     }

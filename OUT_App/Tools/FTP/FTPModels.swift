@@ -229,27 +229,31 @@ struct FTPTransferTask: Identifiable, Equatable {
         return min(max(Double(bytesTransferred) / Double(totalBytes), 0.0), 1.0)
     }
 
-    var statusLine: String {
-        var parts: [String] = []
+    var progressPrimaryText: String {
         if let totalBytes, totalBytes > 0 {
             let pct = Int(((Double(bytesTransferred) / Double(totalBytes)) * 100.0).rounded())
-            parts.append("\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)")
-        } else {
-            parts.append(OUTFormatters.formatSize(bytesTransferred))
+            return "\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)"
         }
+        return "\(direction.label) • \(OUTFormatters.formatSize(bytesTransferred))"
+    }
+
+    var progressSecondaryText: String {
         let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
-        if !speedStr.isEmpty {
-            parts.append(speedStr)
-            if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
-                let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
-                if etaSec >= 60 {
-                    parts.append("~\(etaSec / 60)m \(etaSec % 60)s")
-                } else if etaSec > 0 {
-                    parts.append("~\(etaSec)s")
-                }
+        guard !speedStr.isEmpty else { return direction.label }
+        if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
+            let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
+            if etaSec >= 60 {
+                return "\(speedStr) • ~\(etaSec / 60)m \(etaSec % 60)s"
+            } else if etaSec > 0 {
+                return "\(speedStr) • ~\(etaSec)s"
             }
         }
-        return parts.joined(separator: " • ")
+        return speedStr
+    }
+
+    var statusLine: String {
+        let secondary = progressSecondaryText
+        return secondary == direction.label ? progressPrimaryText : "\(progressPrimaryText) • \(secondary)"
     }
 }
 

@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// ViewModel optimisé du client FTP : connexion rapide, multi-envoi streaming, recherche et diag réseau.
@@ -51,6 +52,9 @@ final class FTPViewModel: ObservableObject {
     private var activeProfileInSession: FTPServerProfile?
     private var directoryCache: [String: [FTPItem]] = [:]
     private var downloadedPreviewCache: [String: URL] = [:]
+    private var speedWindowBytes: Int64 = 0
+    private var speedWindowTime: CFAbsoluteTime = 0
+    private var smoothedTransferSpeed: Double = 0
     private var cancellables: Set<AnyCancellable> = []
 
     init(localFilesService: LocalFilesService, localNetworkManager: LocalNetworkManager) {
@@ -76,6 +80,20 @@ final class FTPViewModel: ObservableObject {
 
     var canGoUp: Bool {
         isConnected && FTPListingParser.normalizePath(currentPath) != "/"
+    }
+
+    var explorerNavigationTitle: String {
+        guard isConnected else { return "FTP" }
+        let normalized = FTPListingParser.normalizePath(currentPath)
+        if normalized == "/" {
+            return connectionState.statusText
+        }
+        let folder = normalized.split(separator: "/").last.map(String.init) ?? ""
+        return folder.isEmpty ? connectionState.statusText : folder
+    }
+
+    var explorerHostLabel: String {
+        connectionState.statusText
     }
 
     var previewableFilesInFolder: [FTPItem] {
@@ -245,7 +263,7 @@ final class FTPViewModel: ObservableObject {
         recursiveSearchTask = nil
         activeTransferToken?.cancel()
         activeTransferToken = nil
-        transferState.task = nil
+        setActiveTransferTask(nil)
         activeProfileInSession = nil
         directoryCache.removeAll()
         downloadedPreviewCache.removeAll()
@@ -409,7 +427,7 @@ final class FTPViewModel: ObservableObject {
         activeTransferToken = token
         let taskID = UUID()
         let start = CFAbsoluteTimeGetCurrent()
-        transferState.task = FTPTransferTask(
+        setActiveTransferTask(FTPTransferTask(
             id: taskID,
             filename: item.name,
             direction: .download,
@@ -418,7 +436,7 @@ final class FTPViewModel: ObservableObject {
             queueSummary: nil,
             startedAt: start,
             bytesPerSecond: 0
-        )
+        ))
         statusNotice = nil
         lastDownloadedFile = nil
 
@@ -443,7 +461,7 @@ final class FTPViewModel: ObservableObject {
                     preferredFilename: item.name
                 )
                 self.downloadedPreviewCache[cacheKey] = savedURL
-                self.transferState.task = nil
+                self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
                 let downloadedItem = PreviewFileItem(url: savedURL)
                 self.lastDownloadedFile = downloadedItem
@@ -455,7 +473,7 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.success()
             } catch {
                 try? FileManager.default.removeItem(at: tempURL)
-                self.transferState.task = nil
+                self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
                 if case FTPError.transferCancelled = error {
                     self.statusNotice = "Téléchargement annulé."
@@ -515,7 +533,7 @@ final class FTPViewModel: ObservableObject {
             var uploadedCount = 0
             var lastUploadedName = ""
             defer {
-                self.transferState.task = nil
+                self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
             }
 
@@ -579,7 +597,7 @@ final class FTPViewModel: ObservableObject {
         case .photoItem(let item, let index):
             let prepTaskID = UUID()
             let prepStart = CFAbsoluteTimeGetCurrent()
-            transferState.task = FTPTransferTask(
+            setActiveTransferTask(FTPTransferTask(
                 id: prepTaskID,
                 filename: "Préparation média \(index + 1)...",
                 direction: .upload,
@@ -588,7 +606,7 @@ final class FTPViewModel: ObservableObject {
                 queueSummary: summary,
                 startedAt: prepStart,
                 bytesPerSecond: 0
-            )
+            ))
             guard let resolved = await PickedMediaFile.resolve(item: item, index: index) else {
                 if totalSources == 1 {
                     throw FTPError.fileAccessFailed("Impossible de lire le média sélectionné.")
@@ -614,7 +632,7 @@ final class FTPViewModel: ObservableObject {
         let fileSize = (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         let taskID = UUID()
         let start = CFAbsoluteTimeGetCurrent()
-        transferState.task = FTPTransferTask(
+        setActiveTransferTask(FTPTransferTask(
             id: taskID,
             filename: displayName,
             direction: .upload,
@@ -623,7 +641,7 @@ final class FTPViewModel: ObservableObject {
             queueSummary: summary,
             startedAt: start,
             bytesPerSecond: 0
-        )
+        ))
 
         let remoteDest = FTPListingParser.joinPath(destFolder, displayName)
         let progressHandler = makeProgressHandler(taskID: taskID, startedAt: start)
@@ -639,14 +657,40 @@ final class FTPViewModel: ObservableObject {
         return displayName
     }
 
+    private func setActiveTransferTask(_ task: FTPTransferTask?) {
+        if task == nil || transferState.task?.id != task?.id {
+            speedWindowBytes = 0
+            speedWindowTime = task?.startedAt ?? 0
+            smoothedTransferSpeed = 0
+        }
+        transferState.task = task
+        UIApplication.shared.isIdleTimerDisabled = (task != nil)
+    }
+
     private func makeProgressHandler(taskID: UUID, startedAt: CFAbsoluteTime) -> @Sendable (Int64, Int64?) -> Void {
         { [weak self] transferred, total in
-            let now = CFAbsoluteTimeGetCurrent()
-            let speed = Double(transferred) / max(0.12, now - startedAt)
             Task { @MainActor [weak self] in
                 guard let self, self.transferState.task?.id == taskID else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                if self.speedWindowTime <= 0 {
+                    self.speedWindowTime = startedAt
+                }
+                let dt = now - self.speedWindowTime
+                if dt >= 0.45 && transferred >= self.speedWindowBytes {
+                    let instant = Double(transferred - self.speedWindowBytes) / dt
+                    if self.smoothedTransferSpeed > 0 {
+                        self.smoothedTransferSpeed = self.smoothedTransferSpeed * 0.6 + instant * 0.4
+                    } else {
+                        self.smoothedTransferSpeed = instant
+                    }
+                    self.speedWindowBytes = transferred
+                    self.speedWindowTime = now
+                } else if self.smoothedTransferSpeed <= 0 {
+                    self.smoothedTransferSpeed = Double(transferred) / max(0.15, now - startedAt)
+                }
+
                 self.transferState.task?.bytesTransferred = transferred
-                self.transferState.task?.bytesPerSecond = speed
+                self.transferState.task?.bytesPerSecond = self.smoothedTransferSpeed
                 if let total {
                     self.transferState.task?.totalBytes = total
                 }
