@@ -55,6 +55,7 @@ final class FTPViewModel: ObservableObject {
     private var speedWindowBytes: Int64 = 0
     private var speedWindowTime: CFAbsoluteTime = 0
     private var smoothedTransferSpeed: Double = 0
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var cancellables: Set<AnyCancellable> = []
 
     init(localFilesService: LocalFilesService, localNetworkManager: LocalNetworkManager) {
@@ -664,7 +665,22 @@ final class FTPViewModel: ObservableObject {
             smoothedTransferSpeed = 0
         }
         transferState.task = task
-        UIApplication.shared.isIdleTimerDisabled = (task != nil)
+        let isActive = (task != nil)
+        UIApplication.shared.isIdleTimerDisabled = isActive
+        if isActive {
+            if backgroundTaskID == .invalid {
+                backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OUT.FTPTransfer") { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.backgroundTaskID != .invalid else { return }
+                        UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                        self.backgroundTaskID = .invalid
+                    }
+                }
+            }
+        } else if backgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            backgroundTaskID = .invalid
+        }
     }
 
     private func makeProgressHandler(taskID: UUID, startedAt: CFAbsoluteTime) -> @Sendable (Int64, Int64?) -> Void {

@@ -240,8 +240,13 @@ private final class FTPDataSocket: @unchecked Sendable {
         timeout: TimeInterval,
         cancellationToken: FTPTransferCancellationToken
     ) throws -> FTPDataSocket {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        let isNumeric = host.withCString { cstr in
+            Darwin.inet_pton(AF_INET, cstr, &v4) == 1 || Darwin.inet_pton(AF_INET6, cstr, &v6) == 1
+        }
         var hints = addrinfo(
-            ai_flags: AI_ADDRCONFIG,
+            ai_flags: isNumeric ? (AI_NUMERICHOST | AI_NUMERICSERV) : AI_ADDRCONFIG,
             ai_family: AF_UNSPEC,
             ai_socktype: SOCK_STREAM,
             ai_protocol: IPPROTO_TCP,
@@ -344,13 +349,13 @@ private final class FTPDataSocket: @unchecked Sendable {
         var serviceType = Int32(NET_SERVICE_TYPE_RD)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
 
-        for target in [Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
+        for target in [Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
             var val = target
             if Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
             }
         }
-        for target in [Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
+        for target in [Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
             var val = target
             if Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
@@ -424,61 +429,103 @@ private final class FTPDataSocket: @unchecked Sendable {
         defer { _ = Darwin.close(fileFD) }
 
         _ = Darwin.fcntl(fileFD, F_RDAHEAD, 1)
-        _ = Darwin.fcntl(fileFD, F_NOCACHE, 1)
 
-        let capacity = 262_144
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-        defer { buffer.deallocate() }
+        let chunkCapacity = 524_288
+        let bufferCount = 3
+        let buffers = (0..<bufferCount).map { _ in UnsafeMutablePointer<UInt8>.allocate(capacity: chunkCapacity) }
+        defer {
+            for ptr in buffers {
+                ptr.deallocate()
+            }
+        }
+
+        let ioState = FTPIOTransferState(bufferCount: bufferCount)
+        let readGroup = DispatchGroup()
+        let readQueue = DispatchQueue(label: "com.out.app.ftp.sock.read.\(UUID().uuidString)", qos: .userInitiated)
+
+        readGroup.enter()
+        readQueue.async {
+            defer { readGroup.leave() }
+            while let idx = ioState.acquireFreeBuffer() {
+                if cancellationToken.isCancelled || self.isAborted() {
+                    ioState.releaseBuffer(idx)
+                    ioState.fail(FTPError.transferCancelled)
+                    return
+                }
+                let ptr = buffers[idx]
+                var n = 0
+                while true {
+                    n = Darwin.read(fileFD, ptr, chunkCapacity)
+                    if n < 0 && errno == EINTR {
+                        continue
+                    }
+                    break
+                }
+                if n < 0 {
+                    ioState.releaseBuffer(idx)
+                    ioState.fail(FTPError.fileAccessFailed(String(cString: strerror(errno))))
+                    return
+                }
+                if n == 0 {
+                    ioState.releaseBuffer(idx)
+                    ioState.markEOF()
+                    return
+                }
+                ioState.enqueueReady(bufferIndex: idx, byteCount: n)
+            }
+        }
+
+        defer {
+            ioState.stop()
+            readGroup.wait()
+        }
 
         var sentBytes: Int64 = 0
         var lastEmit = CFAbsoluteTimeGetCurrent()
         var lastActivity = lastEmit
         onProgress(0, totalBytes)
 
-        while true {
-            if cancellationToken.isCancelled {
-                throw FTPError.transferCancelled
-            }
-
-            let bytesRead = Darwin.read(fileFD, buffer, capacity)
-            if bytesRead < 0 {
-                if errno == EINTR { continue }
-                throw FTPError.fileAccessFailed(String(cString: strerror(errno)))
-            }
-            if bytesRead == 0 {
-                break
-            }
-
+        while let chunk = try ioState.nextReadyChunk() {
+            let bufPtr = buffers[chunk.bufferIndex]
             var offset = 0
-            while offset < bytesRead {
-                if cancellationToken.isCancelled {
+            while offset < chunk.byteCount {
+                if cancellationToken.isCancelled || isAborted() {
+                    ioState.releaseBuffer(chunk.bufferIndex)
                     throw FTPError.transferCancelled
                 }
 
-                let sent = Darwin.send(fd, buffer.advanced(by: offset), bytesRead - offset, 0)
+                let sent = Darwin.send(fd, bufPtr.advanced(by: offset), chunk.byteCount - offset, 0)
                 if sent > 0 {
                     offset += sent
                     sentBytes += Int64(sent)
                     let now = CFAbsoluteTimeGetCurrent()
                     lastActivity = now
-                    if (now - lastEmit) >= 0.15 {
+                    if (now - lastEmit) >= 0.20 {
                         lastEmit = now
                         onProgress(sentBytes, totalBytes)
                     }
                 } else if sent < 0 && errno == EINTR {
                     continue
                 } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    try waitSocketReady(fd: fd, event: Int16(POLLOUT), cancellationToken: cancellationToken, lastActivity: lastActivity)
+                    do {
+                        try waitSocketReady(fd: fd, event: Int16(POLLOUT), cancellationToken: cancellationToken, lastActivity: lastActivity)
+                    } catch {
+                        ioState.releaseBuffer(chunk.bufferIndex)
+                        throw error
+                    }
                 } else {
-                    if cancellationToken.isCancelled {
+                    ioState.releaseBuffer(chunk.bufferIndex)
+                    if cancellationToken.isCancelled || isAborted() {
                         throw FTPError.transferCancelled
                     }
                     let msg = sent == 0 ? "Connexion interrompue" : String(cString: strerror(errno))
                     throw FTPError.connectionFailed(msg)
                 }
             }
+            ioState.releaseBuffer(chunk.bufferIndex)
         }
 
+        try ioState.checkFailure()
         onProgress(sentBytes, totalBytes)
         detachAndClose(gracefulWriteShutdown: true, cancellationToken: cancellationToken)
     }
@@ -498,13 +545,47 @@ private final class FTPDataSocket: @unchecked Sendable {
         }
         defer { _ = Darwin.close(outFD) }
 
-        _ = Darwin.fcntl(outFD, F_NOCACHE, 1)
+        let chunkCapacity = 524_288
+        let bufferCount = 3
+        let buffers = (0..<bufferCount).map { _ in UnsafeMutablePointer<UInt8>.allocate(capacity: chunkCapacity) }
+        defer {
+            for ptr in buffers {
+                ptr.deallocate()
+            }
+        }
 
-        let capacity = 1_048_576
-        let flushThreshold = 524_288
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-        defer { buffer.deallocate() }
+        let ioState = FTPIOTransferState(bufferCount: bufferCount)
+        let writeGroup = DispatchGroup()
+        let writeQueue = DispatchQueue(label: "com.out.app.ftp.sock.write.\(UUID().uuidString)", qos: .userInitiated)
 
+        writeGroup.enter()
+        writeQueue.async {
+            defer { writeGroup.leave() }
+            do {
+                while let chunk = try ioState.nextReadyChunk() {
+                    do {
+                        try Self.writeAll(fd: outFD, ptr: buffers[chunk.bufferIndex], count: chunk.byteCount)
+                        ioState.releaseBuffer(chunk.bufferIndex)
+                    } catch {
+                        ioState.releaseBuffer(chunk.bufferIndex)
+                        ioState.fail(error)
+                        return
+                    }
+                }
+            } catch {
+                // Propagé par ioState.checkFailure()
+            }
+        }
+
+        var abortedByCleanup = true
+        defer {
+            if abortedByCleanup {
+                ioState.stop()
+            }
+            writeGroup.wait()
+        }
+
+        var currentIdx = ioState.acquireFreeBuffer()
         var staged = 0
         var receivedBytes: Int64 = 0
         var lastEmit = CFAbsoluteTimeGetCurrent()
@@ -515,20 +596,31 @@ private final class FTPDataSocket: @unchecked Sendable {
             if cancellationToken.isCancelled || isAborted() {
                 throw FTPError.transferCancelled
             }
+            if currentIdx == nil {
+                try ioState.checkFailure()
+                currentIdx = ioState.acquireFreeBuffer()
+                if currentIdx == nil {
+                    try ioState.checkFailure()
+                    throw FTPError.transferCancelled
+                }
+            }
 
-            let received = Darwin.recv(fd, buffer.advanced(by: staged), capacity - staged, 0)
+            let idx = currentIdx!
+            let ptr = buffers[idx]
+            let received = Darwin.recv(fd, ptr.advanced(by: staged), chunkCapacity - staged, 0)
             if received > 0 {
                 staged += received
                 receivedBytes += Int64(received)
                 let now = CFAbsoluteTimeGetCurrent()
                 lastActivity = now
 
-                if staged >= flushThreshold {
-                    try Self.writeAll(fd: outFD, ptr: buffer, count: staged)
+                if staged >= chunkCapacity {
+                    ioState.enqueueReady(bufferIndex: idx, byteCount: staged)
                     staged = 0
+                    currentIdx = nil
                 }
 
-                if (now - lastEmit) >= 0.15 {
+                if (now - lastEmit) >= 0.20 {
                     lastEmit = now
                     onProgress(receivedBytes, totalSize)
                 }
@@ -540,9 +632,10 @@ private final class FTPDataSocket: @unchecked Sendable {
             } else if errno == EINTR {
                 continue
             } else if errno == EAGAIN || errno == EWOULDBLOCK {
-                if staged > 0 {
-                    try Self.writeAll(fd: outFD, ptr: buffer, count: staged)
+                if staged >= 131_072 {
+                    ioState.enqueueReady(bufferIndex: idx, byteCount: staged)
                     staged = 0
+                    currentIdx = nil
                 }
                 try waitSocketReady(fd: fd, event: Int16(POLLIN), cancellationToken: cancellationToken, lastActivity: lastActivity)
             } else {
@@ -553,9 +646,18 @@ private final class FTPDataSocket: @unchecked Sendable {
             }
         }
 
-        if staged > 0 {
-            try Self.writeAll(fd: outFD, ptr: buffer, count: staged)
+        if let idx = currentIdx {
+            if staged > 0 {
+                ioState.enqueueReady(bufferIndex: idx, byteCount: staged)
+            } else {
+                ioState.releaseBuffer(idx)
+            }
         }
+
+        abortedByCleanup = false
+        ioState.markEOF()
+        writeGroup.wait()
+        try ioState.checkFailure()
 
         onProgress(receivedBytes, totalSize)
         detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
@@ -610,6 +712,95 @@ private final class FTPDataSocket: @unchecked Sendable {
             } else {
                 throw FTPError.fileAccessFailed(String(cString: strerror(errno)))
             }
+        }
+    }
+}
+
+/// État producteur/consommateur borné pour recouvrir les lectures/écritures disque avec les échanges réseau.
+private final class FTPIOTransferState: @unchecked Sendable {
+    struct Chunk {
+        let bufferIndex: Int
+        let byteCount: Int
+    }
+
+    private let condition = NSCondition()
+    private var freeIndices: [Int]
+    private var readyQueue: [Chunk] = []
+    private var eofReached = false
+    private var stopped = false
+    private var failure: Error?
+
+    init(bufferCount: Int) {
+        self.freeIndices = Array(0..<bufferCount)
+    }
+
+    func acquireFreeBuffer() -> Int? {
+        condition.lock()
+        defer { condition.unlock() }
+        while freeIndices.isEmpty && !stopped && failure == nil {
+            condition.wait()
+        }
+        guard !stopped, failure == nil, !freeIndices.isEmpty else { return nil }
+        return freeIndices.removeFirst()
+    }
+
+    func enqueueReady(bufferIndex: Int, byteCount: Int) {
+        condition.lock()
+        readyQueue.append(Chunk(bufferIndex: bufferIndex, byteCount: byteCount))
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func markEOF() {
+        condition.lock()
+        eofReached = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func fail(_ error: Error) {
+        condition.lock()
+        if failure == nil {
+            failure = error
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func stop() {
+        condition.lock()
+        stopped = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func nextReadyChunk() throws -> Chunk? {
+        condition.lock()
+        defer { condition.unlock() }
+        while readyQueue.isEmpty && !eofReached && !stopped && failure == nil {
+            condition.wait()
+        }
+        if let err = failure {
+            throw err
+        }
+        if !readyQueue.isEmpty {
+            return readyQueue.removeFirst()
+        }
+        return nil
+    }
+
+    func releaseBuffer(_ index: Int) {
+        condition.lock()
+        freeIndices.append(index)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func checkFailure() throws {
+        condition.lock()
+        defer { condition.unlock() }
+        if let err = failure {
+            throw err
         }
     }
 }
