@@ -20,7 +20,7 @@ struct FTPView: View {
     @State private var newFolderName = ""
     @State private var itemToRename: FTPItem?
     @State private var renameText = ""
-    @State private var itemToDelete: FTPItem?
+    @State private var itemsToDelete: [FTPItem] = []
     @State private var detailItem: FTPItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -46,7 +46,16 @@ struct FTPView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if viewModel.canGoUp {
+                    if viewModel.isSelectionMode {
+                        Button {
+                            AppHaptics.selection()
+                            viewModel.toggleSelectAllDisplayed()
+                        } label: {
+                            let allSelected = !viewModel.displayedItems.isEmpty && viewModel.selectedItemIDs.count == viewModel.displayedItems.count
+                            Text(allSelected ? "Désélect." : "Tout sélect.")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    } else if viewModel.canGoUp {
                         Button {
                             AppHaptics.light()
                             viewModel.goUp()
@@ -63,70 +72,86 @@ struct FTPView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         if viewModel.isConnected {
-                            if viewModel.isRefreshingInBackground || viewModel.isSearchingRecursive {
+                            if viewModel.isRefreshingInBackground || viewModel.isSearchingRecursive || viewModel.isDeletingRemote {
                                 ProgressView()
                                     .controlSize(.small)
                             }
-                            Menu {
-                                Button {
-                                    DispatchQueue.main.async {
-                                        showFileImporter = true
+                            if viewModel.isSelectionMode {
+                                Button("Terminé") {
+                                    AppHaptics.light()
+                                    viewModel.exitSelectionMode()
+                                }
+                                .font(.subheadline.weight(.semibold))
+                            } else {
+                                Menu {
+                                    Button {
+                                        DispatchQueue.main.async {
+                                            showFileImporter = true
+                                        }
+                                    } label: {
+                                        Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
+                                    }
+                                    Button {
+                                        DispatchQueue.main.async {
+                                            showPhotosPicker = true
+                                        }
+                                    } label: {
+                                        Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                                    }
+                                    Button {
+                                        DispatchQueue.main.async {
+                                            showLocalUploadSheet = true
+                                        }
+                                    } label: {
+                                        Label("Depuis Coffre OUT", systemImage: "folder")
                                     }
                                 } label: {
-                                    Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
+                                    Image(systemName: "arrow.up.doc")
                                 }
-                                Button {
-                                    DispatchQueue.main.async {
-                                        showPhotosPicker = true
-                                    }
-                                } label: {
-                                    Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
-                                }
-                                Button {
-                                    DispatchQueue.main.async {
-                                        showLocalUploadSheet = true
-                                    }
-                                } label: {
-                                    Label("Depuis Coffre OUT", systemImage: "folder")
-                                }
-                            } label: {
-                                Image(systemName: "arrow.up.doc")
-                            }
 
-                            Menu {
-                                Button {
-                                    DispatchQueue.main.async {
-                                        showNewFolderAlert = true
+                                Menu {
+                                    if !viewModel.displayedItems.isEmpty {
+                                        Button {
+                                            AppHaptics.selection()
+                                            viewModel.enterSelectionMode()
+                                        } label: {
+                                            Label("Sélectionner", systemImage: "checkmark.circle")
+                                        }
+                                    }
+                                    Button {
+                                        DispatchQueue.main.async {
+                                            showNewFolderAlert = true
+                                        }
+                                    } label: {
+                                        Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                                    }
+                                    Button {
+                                        viewModel.refreshCurrentDirectory()
+                                    } label: {
+                                        Label("Actualiser", systemImage: "arrow.clockwise")
+                                    }
+                                    Picker("Trier par", selection: $viewModel.sortOption) {
+                                        ForEach(FTPSortOption.allCases) { opt in
+                                            Text(opt.title).tag(opt)
+                                        }
+                                    }
+                                    Button {
+                                        DispatchQueue.main.async {
+                                            showLogsSheet = true
+                                        }
+                                    } label: {
+                                        Label("Journal FTP", systemImage: "terminal")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        AppHaptics.soft()
+                                        viewModel.disconnect()
+                                    } label: {
+                                        Label("Déconnecter", systemImage: "xmark.circle")
                                     }
                                 } label: {
-                                    Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                                    Image(systemName: "ellipsis.circle")
                                 }
-                                Button {
-                                    viewModel.refreshCurrentDirectory()
-                                } label: {
-                                    Label("Actualiser", systemImage: "arrow.clockwise")
-                                }
-                                Picker("Trier par", selection: $viewModel.sortOption) {
-                                    ForEach(FTPSortOption.allCases) { opt in
-                                        Text(opt.title).tag(opt)
-                                    }
-                                }
-                                Button {
-                                    DispatchQueue.main.async {
-                                        showLogsSheet = true
-                                    }
-                                } label: {
-                                    Label("Journal FTP", systemImage: "terminal")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    AppHaptics.soft()
-                                    viewModel.disconnect()
-                                } label: {
-                                    Label("Déconnecter", systemImage: "xmark.circle")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
                             }
                         } else {
                             Button {
@@ -201,6 +226,17 @@ struct FTPView: View {
                         onDownload: { selected in
                             detailItem = nil
                             viewModel.downloadItem(selected)
+                        },
+                        onRename: { selected in
+                            detailItem = nil
+                            renameText = selected.name
+                            DispatchQueue.main.async {
+                                itemToRename = selected
+                            }
+                        },
+                        onDelete: { selected in
+                            detailItem = nil
+                            viewModel.deleteItem(selected)
                         }
                     )
                 }
@@ -238,19 +274,18 @@ struct FTPView: View {
                 .alert(
                     "Confirmer la suppression",
                     isPresented: Binding(
-                        get: { itemToDelete != nil },
-                        set: { if !$0 { itemToDelete = nil } }
+                        get: { !itemsToDelete.isEmpty },
+                        set: { if !$0 { itemsToDelete = [] } }
                     )
                 ) {
-                    Button("Annuler", role: .cancel) { itemToDelete = nil }
+                    Button("Annuler", role: .cancel) { itemsToDelete = [] }
                     Button("Supprimer", role: .destructive) {
-                        if let target = itemToDelete {
-                            viewModel.deleteItem(target)
-                        }
-                        itemToDelete = nil
+                        let targets = itemsToDelete
+                        itemsToDelete = []
+                        viewModel.deleteItems(targets)
                     }
                 } message: {
-                    Text(itemToDelete.map { "Supprimer « \($0.name) » sur le serveur FTP ?" } ?? "")
+                    Text(deleteConfirmationMessage)
                 }
 
             Color.clear
@@ -277,6 +312,16 @@ struct FTPView: View {
                 }
         }
         .allowsHitTesting(false)
+    }
+
+    private var deleteConfirmationMessage: String {
+        if itemsToDelete.count == 1, let single = itemsToDelete.first {
+            if single.isDirectory {
+                return "Supprimer définitivement le dossier « \(single.name) » et tout son contenu sur le serveur FTP ?"
+            }
+            return "Supprimer définitivement « \(single.name) » sur le serveur FTP ?"
+        }
+        return "Supprimer définitivement \(itemsToDelete.count) éléments sur le serveur FTP ?"
     }
 
     // MARK: - Vue non connectée (Apple Grouped Form propre et épuré)
@@ -562,9 +607,13 @@ struct FTPView: View {
                                 item: item,
                                 showFullPath: viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty,
                                 isCachedLocally: viewModel.isCachedLocally(item),
+                                isSelectionMode: viewModel.isSelectionMode,
+                                isSelected: viewModel.selectedItemIDs.contains(item.id),
                                 onTapPrimary: {
                                     AppHaptics.selection()
-                                    if item.isDirectory {
+                                    if viewModel.isSelectionMode {
+                                        viewModel.toggleSelection(for: item)
+                                    } else if item.isDirectory {
                                         viewModel.openItem(item)
                                     } else {
                                         detailItem = item
@@ -575,8 +624,8 @@ struct FTPView: View {
                                     viewModel.downloadItem(item)
                                 }
                             )
-                            .swipeActions(edge: .leading, allowsFullSwipe: !item.isDirectory) {
-                                if !item.isDirectory {
+                            .swipeActions(edge: .leading, allowsFullSwipe: !viewModel.isSelectionMode && !item.isDirectory) {
+                                if !viewModel.isSelectionMode && !item.isDirectory {
                                     Button {
                                         AppHaptics.medium()
                                         viewModel.downloadItem(item, openPreviewAfter: true)
@@ -587,49 +636,53 @@ struct FTPView: View {
                                 }
                             }
                             .swipeActions(edge: .trailing) {
-                                Button("Supprimer", role: .destructive) {
-                                    itemToDelete = item
+                                if !viewModel.isSelectionMode {
+                                    Button("Supprimer", role: .destructive) {
+                                        itemsToDelete = [item]
+                                    }
+                                    Button("Renommer") {
+                                        renameText = item.name
+                                        itemToRename = item
+                                    }
+                                    .tint(.orange)
                                 }
-                                Button("Renommer") {
-                                    renameText = item.name
-                                    itemToRename = item
-                                }
-                                .tint(.orange)
                             }
                             .contextMenu {
-                                if item.isDirectory {
-                                    Button {
-                                        viewModel.openItem(item)
-                                    } label: {
-                                        Label("Ouvrir le dossier", systemImage: "folder")
+                                if !viewModel.isSelectionMode {
+                                    if item.isDirectory {
+                                        Button {
+                                            viewModel.openItem(item)
+                                        } label: {
+                                            Label("Ouvrir le dossier", systemImage: "folder")
+                                        }
+                                    } else {
+                                        Button {
+                                            viewModel.downloadItem(item, openPreviewAfter: true)
+                                        } label: {
+                                            Label("Télécharger et aperçu", systemImage: "eye")
+                                        }
+                                        Button {
+                                            viewModel.downloadItem(item)
+                                        } label: {
+                                            Label("Télécharger dans OUT", systemImage: "arrow.down.circle")
+                                        }
+                                        Button {
+                                            detailItem = item
+                                        } label: {
+                                            Label("Informations", systemImage: "info.circle")
+                                        }
                                     }
-                                } else {
                                     Button {
-                                        viewModel.downloadItem(item, openPreviewAfter: true)
+                                        renameText = item.name
+                                        itemToRename = item
                                     } label: {
-                                        Label("Télécharger et aperçu", systemImage: "eye")
+                                        Label("Renommer", systemImage: "pencil")
                                     }
-                                    Button {
-                                        viewModel.downloadItem(item)
+                                    Button(role: .destructive) {
+                                        itemsToDelete = [item]
                                     } label: {
-                                        Label("Télécharger dans OUT", systemImage: "arrow.down.circle")
+                                        Label("Supprimer sur le serveur", systemImage: "trash")
                                     }
-                                    Button {
-                                        detailItem = item
-                                    } label: {
-                                        Label("Informations", systemImage: "info.circle")
-                                    }
-                                }
-                                Button {
-                                    renameText = item.name
-                                    itemToRename = item
-                                } label: {
-                                    Label("Renommer", systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    itemToDelete = item
-                                } label: {
-                                    Label("Supprimer", systemImage: "trash")
                                 }
                             }
                         }
@@ -682,6 +735,36 @@ struct FTPView: View {
                     .opacity(0.6)
             }
             .background(.bar)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if viewModel.isSelectionMode {
+                HStack(spacing: 12) {
+                    Text(
+                        viewModel.selectedItemIDs.isEmpty
+                            ? "Sélectionnez des fichiers"
+                            : "\(viewModel.selectedItemIDs.count) sélectionné(s)"
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        AppHaptics.warning()
+                        itemsToDelete = viewModel.selectedItems
+                    } label: {
+                        Label("Supprimer", systemImage: "trash")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(viewModel.selectedItemIDs.isEmpty || viewModel.isDeletingRemote)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.bar)
+                .overlay(alignment: .top) {
+                    Divider().opacity(0.6)
+                }
+            }
         }
         .searchable(
             text: $viewModel.searchText,
@@ -782,6 +865,8 @@ private struct FTPItemRowView: View {
     let item: FTPItem
     let showFullPath: Bool
     let isCachedLocally: Bool
+    var isSelectionMode: Bool = false
+    var isSelected: Bool = false
     let onTapPrimary: () -> Void
     let onDownload: () -> Void
 
@@ -789,6 +874,12 @@ private struct FTPItemRowView: View {
         HStack(spacing: 12) {
             Button(action: onTapPrimary) {
                 HStack(spacing: 12) {
+                    if isSelectionMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    }
+
                     OUTFileThumbnail(
                         fileExtension: item.fileExtension,
                         isDirectory: item.isDirectory,
@@ -842,17 +933,19 @@ private struct FTPItemRowView: View {
             }
             .buttonStyle(.plain)
 
-            if item.isDirectory {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            } else {
-                Button(action: onDownload) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
+            if !isSelectionMode {
+                if item.isDirectory {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Button(action: onDownload) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.title3)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless)
             }
         }
         .padding(.vertical, 2)
@@ -921,8 +1014,11 @@ private struct FTPItemDetailsSheet: View {
     let isCachedLocally: (FTPItem) -> Bool
     let onPreview: (FTPItem) -> Void
     let onDownload: (FTPItem) -> Void
+    let onRename: (FTPItem) -> Void
+    let onDelete: (FTPItem) -> Void
 
     @State private var currentItem: FTPItem
+    @State private var showDeleteConfirm = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -931,12 +1027,16 @@ private struct FTPItemDetailsSheet: View {
         filesInFolder: [FTPItem],
         isCachedLocally: @escaping (FTPItem) -> Bool,
         onPreview: @escaping (FTPItem) -> Void,
-        onDownload: @escaping (FTPItem) -> Void
+        onDownload: @escaping (FTPItem) -> Void,
+        onRename: @escaping (FTPItem) -> Void,
+        onDelete: @escaping (FTPItem) -> Void
     ) {
         self.filesInFolder = filesInFolder
         self.isCachedLocally = isCachedLocally
         self.onPreview = onPreview
         self.onDownload = onDownload
+        self.onRename = onRename
+        self.onDelete = onDelete
         _currentItem = State(initialValue: initialItem)
     }
 
@@ -1029,6 +1129,29 @@ private struct FTPItemDetailsSheet: View {
                         LabeledContent("Position", value: positionLabel)
                     }
                 }
+
+                Section {
+                    Button {
+                        onRename(currentItem)
+                    } label: {
+                        Label("Renommer sur le serveur", systemImage: "pencil")
+                    }
+
+                    Button(role: .destructive) {
+                        AppHaptics.warning()
+                        showDeleteConfirm = true
+                    } label: {
+                        Label("Supprimer sur le serveur FTP", systemImage: "trash")
+                    }
+                }
+            }
+            .alert("Confirmer la suppression", isPresented: $showDeleteConfirm) {
+                Button("Annuler", role: .cancel) {}
+                Button("Supprimer", role: .destructive) {
+                    onDelete(currentItem)
+                }
+            } message: {
+                Text("Supprimer définitivement « \(currentItem.name) » sur le serveur FTP ?")
             }
             .navigationTitle("Fichier")
             .navigationBarTitleDisplayMode(.inline)

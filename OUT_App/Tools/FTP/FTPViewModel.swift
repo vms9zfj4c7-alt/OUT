@@ -33,6 +33,9 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var isLoadingDirectory: Bool = false
     @Published private(set) var isRefreshingInBackground: Bool = false
     @Published private(set) var isSearchingRecursive: Bool = false
+    @Published private(set) var isDeletingRemote: Bool = false
+    @Published var isSelectionMode: Bool = false
+    @Published var selectedItemIDs: Set<String> = []
     let transferState = FTPTransferState()
     @Published private(set) var lastDownloadedFile: PreviewFileItem?
     @Published var previewItem: PreviewFileItem?
@@ -99,6 +102,38 @@ final class FTPViewModel: ObservableObject {
 
     var previewableFilesInFolder: [FTPItem] {
         displayedItems.filter { !$0.isDirectory }
+    }
+
+    var selectedItems: [FTPItem] {
+        displayedItems.filter { selectedItemIDs.contains($0.id) }
+    }
+
+    func enterSelectionMode() {
+        guard isConnected else { return }
+        selectedItemIDs.removeAll()
+        isSelectionMode = true
+    }
+
+    func exitSelectionMode() {
+        isSelectionMode = false
+        selectedItemIDs.removeAll()
+    }
+
+    func toggleSelection(for item: FTPItem) {
+        if selectedItemIDs.contains(item.id) {
+            selectedItemIDs.remove(item.id)
+        } else {
+            selectedItemIDs.insert(item.id)
+        }
+    }
+
+    func toggleSelectAllDisplayed() {
+        let allIDs = Set(displayedItems.map(\.id))
+        if !allIDs.isEmpty && selectedItemIDs == allIDs {
+            selectedItemIDs.removeAll()
+        } else {
+            selectedItemIDs = allIDs
+        }
     }
 
     var folderSummaryText: String {
@@ -271,6 +306,9 @@ final class FTPViewModel: ObservableObject {
         isSearchingRecursive = false
         isLoadingDirectory = false
         isRefreshingInBackground = false
+        isDeletingRemote = false
+        isSelectionMode = false
+        selectedItemIDs.removeAll()
 
         Task {
             await ftpClient.disconnect()
@@ -300,6 +338,8 @@ final class FTPViewModel: ObservableObject {
         guard isConnected else { return }
         let normalized = FTPListingParser.normalizePath(path)
         let oldPath = FTPListingParser.normalizePath(currentPath)
+        isSelectionMode = false
+        selectedItemIDs.removeAll()
         navigationTask?.cancel()
         recursiveSearchTask?.cancel()
         isSearchingRecursive = false
@@ -797,20 +837,65 @@ final class FTPViewModel: ObservableObject {
     }
 
     func deleteItem(_ item: FTPItem) {
-        guard isConnected else { return }
+        deleteItems([item])
+    }
+
+    func deleteItems(_ items: [FTPItem]) {
+        guard isConnected, !items.isEmpty, !isDeletingRemote else { return }
+        isDeletingRemote = true
+        statusNotice = nil
+
         Task {
+            defer {
+                self.isDeletingRemote = false
+            }
+
+            var deletedCount = 0
+            var lastDeletedName = ""
+            var deletedIDs: Set<String> = []
+
             do {
-                try await withIdleReconnectRetry {
-                    try await ftpClient.deleteItem(item)
+                for item in items {
+                    if Task.isCancelled { break }
+                    try await withIdleReconnectRetry {
+                        try await ftpClient.deleteItem(item)
+                    }
+                    deletedCount += 1
+                    lastDeletedName = item.name
+                    deletedIDs.insert(item.id)
+
+                    let normalizedItemPath = FTPListingParser.normalizePath(item.fullPath)
+                    let parentPath = FTPListingParser.parentPath(of: normalizedItemPath)
+                    directoryCache.removeValue(forKey: parentPath)
+                    if item.isDirectory {
+                        directoryCache.removeValue(forKey: normalizedItemPath)
+                        let prefix = normalizedItemPath + "/"
+                        for key in directoryCache.keys where key.hasPrefix(prefix) {
+                            directoryCache.removeValue(forKey: key)
+                        }
+                    }
                 }
-                statusNotice = "Supprimé : \(item.name)"
+
+                if !deletedIDs.isEmpty {
+                    recursiveSearchResults.removeAll { deletedIDs.contains($0.id) }
+                    selectedItemIDs.subtract(deletedIDs)
+                }
+
+                isSelectionMode = false
+                selectedItemIDs.removeAll()
+                statusNotice = deletedCount == 1
+                    ? "Supprimé : \(lastDeletedName)"
+                    : "\(deletedCount) éléments supprimés sur FTP"
                 AppHaptics.soft()
                 directoryCache.removeValue(forKey: currentPath)
-                if item.isDirectory {
-                    directoryCache.removeValue(forKey: item.fullPath)
-                }
                 await loadDirectory(path: currentPath, forceRefresh: true)
             } catch {
+                if !deletedIDs.isEmpty {
+                    recursiveSearchResults.removeAll { deletedIDs.contains($0.id) }
+                    selectedItemIDs.subtract(deletedIDs)
+                    directoryCache.removeValue(forKey: currentPath)
+                    await loadDirectory(path: currentPath, forceRefresh: true)
+                }
                 reportError(error)
                 AppHaptics.warning()
             }

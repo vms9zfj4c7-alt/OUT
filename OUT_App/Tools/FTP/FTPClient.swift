@@ -1274,10 +1274,85 @@ actor FTPClient {
     }
 
     func deleteItem(_ item: FTPItem) async throws {
-        let cmd = item.isDirectory ? "RMD \(item.fullPath)" : "DELE \(item.fullPath)"
-        let reply = try await sendCommand(cmd)
-        guard reply.isPositiveCompletion else {
-            throw FTPError.serverError(reply.code, reply.message)
+        let targetPath = FTPListingParser.normalizePath(item.fullPath)
+        if item.isDirectory {
+            guard targetPath != "/" else {
+                throw FTPError.serverError(550, "Impossible de supprimer le dossier racine.")
+            }
+            var visited: Set<String> = []
+            try await deleteDirectory(path: targetPath, visited: &visited)
+        } else {
+            try await deleteFile(path: targetPath)
+        }
+    }
+
+    private func deleteFile(path: String) async throws {
+        let reply = try await sendCommand("DELE \(path)")
+        if reply.isPositiveCompletion {
+            return
+        }
+
+        // Repli pour serveurs FTP exigeant CWD dans le dossier parent puis DELE relatif
+        let parent = FTPListingParser.parentPath(of: path)
+        let name = (path as NSString).lastPathComponent
+        if !name.isEmpty {
+            let savedPath = currentRemotePath
+            if (try? await changeDirectory(to: parent)) != nil {
+                let relReply = try? await sendCommand("DELE \(name)")
+                if currentRemotePath != savedPath {
+                    _ = try? await changeDirectory(to: savedPath)
+                }
+                if let relReply, relReply.isPositiveCompletion {
+                    return
+                }
+            }
+        }
+
+        throw FTPError.serverError(reply.code, reply.message)
+    }
+
+    private func deleteDirectory(path: String, visited: inout Set<String>) async throws {
+        let normalized = FTPListingParser.normalizePath(path)
+        guard normalized != "/" else { return }
+        guard visited.insert(normalized).inserted else { return }
+
+        let parent = FTPListingParser.parentPath(of: normalized)
+        let savedPath = currentRemotePath
+
+        // Quitte le dossier avant RMD pour éviter le refus « dossier actif » sur certains serveurs
+        if currentRemotePath == normalized || currentRemotePath.hasPrefix(normalized + "/") {
+            _ = try? await changeDirectory(to: parent)
+        }
+
+        let quickReply = try await sendCommand("RMD \(normalized)")
+        if quickReply.isPositiveCompletion {
+            if currentRemotePath != savedPath && savedPath != normalized && !savedPath.hasPrefix(normalized + "/") {
+                _ = try? await changeDirectory(to: savedPath)
+            }
+            return
+        }
+
+        // Suppression récursive du contenu si le dossier n'est pas vide
+        let listing = try await listDirectory(path: normalized)
+        for child in listing.items {
+            if child.isDirectory {
+                try await deleteDirectory(path: child.fullPath, visited: &visited)
+            } else {
+                try await deleteFile(path: child.fullPath)
+            }
+        }
+
+        _ = try? await changeDirectory(to: parent)
+        let finalReply = try await sendCommand("RMD \(normalized)")
+        if !finalReply.isPositiveCompletion {
+            let folderName = (normalized as NSString).lastPathComponent
+            if !folderName.isEmpty, currentRemotePath == parent {
+                let relReply = try? await sendCommand("RMD \(folderName)")
+                if let relReply, relReply.isPositiveCompletion {
+                    return
+                }
+            }
+            throw FTPError.serverError(finalReply.code, finalReply.message)
         }
     }
 
