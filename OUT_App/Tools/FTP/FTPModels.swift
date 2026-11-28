@@ -195,6 +195,12 @@ enum FTPSearchScope: Int, CaseIterable, Identifiable {
     }
 }
 
+/// État observable isolé pour la barre de progression afin d'éviter de recalculer toute la liste pendant les transferts.
+@MainActor
+final class FTPTransferState: ObservableObject {
+    @Published var task: FTPTransferTask?
+}
+
 /// Transfert FTP en cours (envoi ou récupération) avec vitesse instantanée.
 struct FTPTransferTask: Identifiable, Equatable {
     enum Direction: Equatable {

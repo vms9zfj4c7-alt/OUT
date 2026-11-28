@@ -91,37 +91,66 @@ final class LocalFilesViewModel: ObservableObject {
         case .failure(let error):
             errorMessage = "Import impossible : \(error.localizedDescription)"
         case .success(let urls):
-            var importedCount = 0
-            for url in urls {
-                if (try? service.importExternalFile(from: url)) != nil {
-                    importedCount += 1
+            guard !urls.isEmpty else { return }
+            let targetDir = service.currentDirectory
+            Task {
+                let importedCount = await Task.detached(priority: .userInitiated) {
+                    var count = 0
+                    for url in urls {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if accessed { url.stopAccessingSecurityScopedResource() }
+                        }
+                        let dest = LocalFilesService.uniqueDestinationURL(in: targetDir, filename: url.lastPathComponent)
+                        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                            count += 1
+                        }
+                    }
+                    return count
+                }.value
+
+                service.refresh()
+                if importedCount > 0 {
+                    statusNotice = importedCount == 1
+                        ? "1 fichier importé dans Coffre Local."
+                        : "\(importedCount) fichiers importés dans Coffre Local."
+                    AppHaptics.success()
+                } else {
+                    errorMessage = "Aucun fichier n'a pu être copié."
                 }
-            }
-            if importedCount > 0 {
-                statusNotice = importedCount == 1
-                    ? "1 fichier importé dans Coffre Local."
-                    : "\(importedCount) fichiers importés dans Coffre Local."
-                AppHaptics.success()
-            } else {
-                errorMessage = "Aucun fichier n'a pu être copié."
             }
         }
     }
 
-    func importPhoto(_ item: PhotosPickerItem) {
+    func importPhotos(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let targetDir = service.currentDirectory
         Task {
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    errorMessage = "Lecture du média impossible."
-                    return
+            var importedCount = 0
+            var lastName = ""
+
+            for (index, item) in items.enumerated() {
+                guard let resolved = await PickedMediaFile.resolve(item: item, index: index) else {
+                    continue
                 }
-                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                let filename = "media_\(Int(Date().timeIntervalSince1970)).\(ext)"
-                let saved = try service.saveImportedData(data, filename: filename)
-                statusNotice = "Enregistré : \(saved.lastPathComponent)"
+                let dest = LocalFilesService.uniqueDestinationURL(in: targetDir, filename: resolved.filename)
+                do {
+                    try FileManager.default.moveItem(at: resolved.url, to: dest)
+                    importedCount += 1
+                    lastName = dest.lastPathComponent
+                } catch {
+                    try? FileManager.default.removeItem(at: resolved.url)
+                }
+            }
+
+            service.refresh()
+            if importedCount > 0 {
+                statusNotice = importedCount == 1
+                    ? "Enregistré : \(lastName)"
+                    : "\(importedCount) médias importés dans Coffre Local."
                 AppHaptics.success()
-            } catch {
-                errorMessage = "Import photo impossible : \(error.localizedDescription)"
+            } else {
+                errorMessage = "Import média impossible."
             }
         }
     }

@@ -14,6 +14,7 @@ enum AppleMotion {
 }
 
 /// Générateurs haptiques préchauffés pour un retour tactile immédiat.
+@MainActor
 enum AppHaptics {
     private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
     private static let softGenerator = UIImpactFeedbackGenerator(style: .soft)

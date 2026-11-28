@@ -23,6 +23,7 @@ struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
+        guard context.coordinator.url != url else { return }
         context.coordinator.url = url
         if let preview = uiViewController.viewControllers.first as? QLPreviewController {
             preview.reloadData()

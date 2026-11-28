@@ -115,7 +115,7 @@ final class LocalFilesService: ObservableObject {
     }
 
     func createFolder(named rawName: String) {
-        let cleaned = sanitizeFilename(rawName)
+        let cleaned = Self.sanitizeFilename(rawName)
         guard !cleaned.isEmpty else { return }
         let folderURL = currentDirectory.appendingPathComponent(cleaned, isDirectory: true)
         do {
@@ -127,7 +127,7 @@ final class LocalFilesService: ObservableObject {
     }
 
     func rename(item: LocalFileItem, to rawName: String) {
-        let cleaned = sanitizeFilename(rawName)
+        let cleaned = Self.sanitizeFilename(rawName)
         guard !cleaned.isEmpty, cleaned != item.name else { return }
         let destURL = item.url.deletingLastPathComponent().appendingPathComponent(cleaned)
         do {
@@ -153,7 +153,7 @@ final class LocalFilesService: ObservableObject {
         defer {
             if accessed { sourceURL.stopAccessingSecurityScopedResource() }
         }
-        let dest = uniqueDestinationURL(in: currentDirectory, filename: sourceURL.lastPathComponent)
+        let dest = Self.uniqueDestinationURL(in: currentDirectory, filename: sourceURL.lastPathComponent)
         try FileManager.default.copyItem(at: sourceURL, to: dest)
         refresh()
         return dest
@@ -161,9 +161,9 @@ final class LocalFilesService: ObservableObject {
 
     @discardableResult
     func saveDownloadedTempFile(tempURL: URL, preferredFilename: String) throws -> URL {
-        let cleanName = sanitizeFilename(preferredFilename)
+        let cleanName = Self.sanitizeFilename(preferredFilename)
         let finalName = cleanName.isEmpty ? "fichier_ftp" : cleanName
-        let dest = uniqueDestinationURL(in: rootDirectory, filename: finalName)
+        let dest = Self.uniqueDestinationURL(in: rootDirectory, filename: finalName)
         try FileManager.default.moveItem(at: tempURL, to: dest)
         refresh()
         return dest
@@ -171,18 +171,20 @@ final class LocalFilesService: ObservableObject {
 
     @discardableResult
     func saveImportedData(_ data: Data, filename: String) throws -> URL {
-        let cleanName = sanitizeFilename(filename)
-        let dest = uniqueDestinationURL(in: currentDirectory, filename: cleanName.isEmpty ? "media.bin" : cleanName)
+        let cleanName = Self.sanitizeFilename(filename)
+        let dest = Self.uniqueDestinationURL(in: currentDirectory, filename: cleanName.isEmpty ? "media.bin" : cleanName)
         try data.write(to: dest, options: .atomic)
         refresh()
         return dest
     }
 
-    func uniqueDestinationURL(in directory: URL, filename: String) -> URL {
-        let ns = filename as NSString
+    nonisolated static func uniqueDestinationURL(in directory: URL, filename: String) -> URL {
+        let cleaned = sanitizeFilename(filename)
+        let safeName = cleaned.isEmpty ? "fichier" : cleaned
+        let ns = safeName as NSString
         let ext = ns.pathExtension
         let stem = ns.deletingPathExtension
-        var candidate = directory.appendingPathComponent(filename)
+        var candidate = directory.appendingPathComponent(safeName)
         var counter = 1
         while FileManager.default.fileExists(atPath: candidate.path) {
             let nextName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
@@ -192,7 +194,7 @@ final class LocalFilesService: ObservableObject {
         return candidate
     }
 
-    private func sanitizeFilename(_ name: String) -> String {
+    nonisolated static func sanitizeFilename(_ name: String) -> String {
         let invalid = CharacterSet(charactersIn: "/:")
         return name
             .trimmingCharacters(in: .whitespacesAndNewlines)

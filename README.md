@@ -15,10 +15,10 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
   - Handshake allégé (`USER` -> `PASS` -> `TYPE I` -> `PWD`) et reconnexion automatique transparente si le serveur ferme la session après inactivité.
   - Navigation dossiers (`CWD`, `Retour`, fil d'Ariane horizontal), tri (`Nom`, `Taille`, `Date`), barre de recherche `.searchable` avec portée **Dossier actuel** / **Sous-dossiers** (recherche récursive BFS bornée).
   - Transferts optimisés en streaming :
-    - Envoi (`STOR`) par pipeline `FTPUploadPipeline` (`256 Ko` par bloc, jusqu'à 3 blocs en vol, attente du code `226` avant fermeture socket).
-    - Récupération (`RETR`) par `FTPDownloadPipeline` (lectures réseau `512 Ko`, tampon disque `256 Ko`).
-    - Sélection multiple depuis Fichiers iPhone ou Photothèque (jusqu'à 20 médias), annulation immédiate (`FTPTransferCancellationToken`), barre de progression avec vitesse (`Mo/s` / `Ko/s`) et ETA.
-  - Fin de flux `NWConnection` sécurisée : `isComplete` et l'erreur `POSIX 96 (ENODATA / No message available on stream)` sont traités proprement comme une fin de transfert normale (dans `receiveChunk` et `FTPDownloadPipeline`).
+    - Envoi (`STOR`) par pipeline `FTPUploadPipeline` (`512 Ko` par bloc, jusqu'à 4 blocs en vol, `contentContext: .finalMessage`, attente du code `226` avant fermeture socket).
+    - Récupération (`RETR`) par `FTPDownloadPipeline` (lectures réseau `512 Ko`, tampon disque `512 Ko`, file d'I/O dédiée).
+    - Sélection multiple depuis Fichiers iPhone ou Photothèque (jusqu'à 20 médias via `PickedMediaFile` sur disque sans charger la vidéo en RAM), annulation immédiate (`FTPTransferCancellationToken`), barre de progression isolée (`FTPTransferState`) avec vitesse (`Mo/s` / `Ko/s`) et ETA.
+  - Fin de flux `NWConnection` sécurisée : `isComplete` (y compris accompagné d'un dernier bloc de données) et l'erreur `96` (`NWError.posix(.ENODATA)` / domaine `Network.NWError` ou `NSPOSIXErrorDomain`) sont traités proprement comme une fin de transfert normale (dans `NetworkDiagnostics.isStreamEOFError`, `receiveChunk` et `FTPDownloadPipeline`), sans relancer de lecture après EOF.
   - Journal protocole (`CMD` avec `PASS` masqué, `RSP`, `INFO`, `ERR`) accessible depuis la barre d'outils et directement depuis les alertes d'erreur.
 - **Permissions Réseau local / Wi-Fi (`OUT_App/Core/NetworkDiagnostics.swift`)** :
   - Déclaration `NSLocalNetworkUsageDescription` et `NSBonjourServices: [_ftp._tcp]` dans `project.yml`.
@@ -38,7 +38,8 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
 - `.github/workflows/build-ipa.yml` : workflow CI macOS (`xcodegen generate`, `xcodebuild` Release sans signature, empaquetage `OUT-unsigned.ipa`, publication Release `latest`).
 - `OUT_App/App/OUTApp.swift` : point d'entrée `@main` créant `LocalNetworkManager`, `FTPViewModel` et `LocalFilesViewModel`.
 - `OUT_App/Core/DesignSystem.swift` : courbes `AppleMotion`, haptiques `AppHaptics`, formateurs en cache `OUTFormatters`, classification `OUTFileTypeClassifier`, `LivePulseBeacon`.
-- `OUT_App/Core/NetworkDiagnostics.swift` : `LocalNetworkManager`, `NetworkDiagnostics` (IP Wi-Fi, détection VPN, sonde TCP, détection `localNetworkDenied`).
+- `OUT_App/Core/NetworkDiagnostics.swift` : `LocalNetworkManager`, `NetworkDiagnostics` (IP Wi-Fi, détection VPN, sonde TCP, détection `localNetworkDenied`, décodage `NWError`).
+- `OUT_App/Core/MediaTransfer.swift` : `PickedMediaFile` (`Transferable` / `FileRepresentation` sur disque pour médias `PhotosPicker`).
 - `OUT_App/Tools/Registry/ToolRegistry.swift` : `OUTTab`, `OUTToolID`, `OUTToolDescriptor`, `ToolRegistry.allTools`.
 - `OUT_App/Views/MainTabView.swift` : `TabView` à 3 onglets (`Outils`, `FTP`, `Fichiers`), mémorisation de l'onglet via `@AppStorage` (défaut sur `FTP`).
 - `OUT_App/Views/OutilsHomeView.swift` : tableau de bord des outils + état réseau en direct.

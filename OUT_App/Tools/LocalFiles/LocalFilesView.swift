@@ -201,9 +201,7 @@ struct LocalFilesView: View {
                 guard !newItems.isEmpty else { return }
                 let picked = newItems
                 selectedPhotoItems = []
-                for item in picked {
-                    viewModel.importPhoto(item)
-                }
+                viewModel.importPhotos(picked)
             }
             .sheet(item: $viewModel.previewItem) { item in
                 QuickLookPreviewSheet(url: item.url)

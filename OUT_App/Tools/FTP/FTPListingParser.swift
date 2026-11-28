@@ -41,7 +41,7 @@ enum FTPListingParser {
     static func normalizePath(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "/" }
-        var components = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: true)
         var resolved: [Substring] = []
         for comp in components {
             if comp == "." { continue }
@@ -73,23 +73,23 @@ enum FTPListingParser {
     }
 
     static func parse(rawListing: String, directoryPath: String, preferMLSD: Bool) -> [FTPItem] {
-        let lines = rawListing.components(separatedBy: .newlines)
         var items: [FTPItem] = []
-        items.reserveCapacity(lines.count)
         var seenPaths: Set<String> = []
+        let now = Date()
+        let currentYear = Calendar.current.component(.year, from: now)
+        let futureCutoff = now.addingTimeInterval(86400 * 30)
 
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: .newlines)
+        rawListing.enumerateLines { line, _ in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
+            guard !trimmed.isEmpty else { return }
             if trimmed.lowercased().hasPrefix("total ") && trimmed.dropFirst(6).allSatisfy(\.isNumber) {
-                continue
+                return
             }
 
             let parsed: FTPItem?
             if preferMLSD, let mlsdItem = parseMLSDLine(line, directoryPath: directoryPath) {
                 parsed = mlsdItem
-            } else if let unixItem = parseUnixLine(line, directoryPath: directoryPath) {
+            } else if let unixItem = parseUnixLine(line, directoryPath: directoryPath, currentYear: currentYear, futureCutoff: futureCutoff) {
                 parsed = unixItem
             } else if let dosItem = parseDOSLine(line, directoryPath: directoryPath) {
                 parsed = dosItem
@@ -97,8 +97,8 @@ enum FTPListingParser {
                 parsed = parsePlainNameLine(trimmed, directoryPath: directoryPath)
             }
 
-            guard let item = parsed else { continue }
-            if item.name == "." || item.name == ".." { continue }
+            guard let item = parsed else { return }
+            if item.name == "." || item.name == ".." { return }
             if seenPaths.insert(item.fullPath).inserted {
                 items.append(item)
             }
@@ -155,7 +155,12 @@ enum FTPListingParser {
         )
     }
 
-    private static func parseUnixLine(_ line: String, directoryPath: String) -> FTPItem? {
+    private static func parseUnixLine(
+        _ line: String,
+        directoryPath: String,
+        currentYear: Int,
+        futureCutoff: Date
+    ) -> FTPItem? {
         // Exemple : -rw-r--r--   1 user  group    12345 Nov 27 19:20 mon fichier.zip
         guard line.count >= 10 else { return nil }
         let firstChar = line[line.startIndex]
@@ -201,7 +206,13 @@ enum FTPListingParser {
         let monthStr = tokens[5].0
         let dayStr = tokens[6].0
         let timeOrYearStr = tokens[7].0
-        let date = parseUnixDate(month: monthStr, day: dayStr, timeOrYear: timeOrYearStr)
+        let date = parseUnixDate(
+            month: monthStr,
+            day: dayStr,
+            timeOrYear: timeOrYearStr,
+            currentYear: currentYear,
+            futureCutoff: futureCutoff
+        )
 
         return FTPItem(
             name: itemName,
@@ -213,11 +224,16 @@ enum FTPListingParser {
         )
     }
 
-    private static func parseUnixDate(month: String, day: String, timeOrYear: String) -> Date? {
+    private static func parseUnixDate(
+        month: String,
+        day: String,
+        timeOrYear: String,
+        currentYear: Int,
+        futureCutoff: Date
+    ) -> Date? {
         if timeOrYear.contains(":") {
-            let currentYear = Calendar.current.component(.year, from: Date())
             if let d = unixMonthTimeFormatter.date(from: "\(month) \(day) \(timeOrYear) \(currentYear)") {
-                if d > Date().addingTimeInterval(86400 * 30) {
+                if d > futureCutoff {
                     return unixMonthTimeFormatter.date(from: "\(month) \(day) \(timeOrYear) \(currentYear - 1)")
                 }
                 return d

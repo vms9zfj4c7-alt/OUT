@@ -197,12 +197,37 @@ enum NetworkDiagnostics {
         }
     }
 
-    static func isLocalNetworkDeniedError(_ error: NWError) -> Bool {
+    static func posixErrorCode(from error: NWError) -> Int32? {
+        if case .posix(let code) = error {
+            return code.rawValue
+        }
         let ns = error as NSError
-        if ns.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
+        if ns.domain == NSPOSIXErrorDomain {
+            return Int32(ns.code)
+        }
+        if ns.domain == "Network.NWError" && ns.code > 0 && ns.code < 256 {
+            return Int32(ns.code)
+        }
+        return nil
+    }
+
+    static func isStreamEOFError(_ error: NWError) -> Bool {
+        if posixErrorCode(from: error) == 96 {
             return true
         }
-        if ns.domain == NSPOSIXErrorDomain && ns.code == 1 {
+        let desc = error.localizedDescription
+        return desc.contains("error 96") || desc.localizedCaseInsensitiveContains("No message available on STREAM")
+    }
+
+    static func isLocalNetworkDeniedError(_ error: NWError) -> Bool {
+        if case .dns(let dnsCode) = error, dnsCode == -65570 {
+            return true
+        }
+        if posixErrorCode(from: error) == 1 {
+            return true
+        }
+        let ns = error as NSError
+        if ns.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
             return true
         }
         return false
@@ -346,8 +371,8 @@ enum NetworkDiagnostics {
                         return
                     }
                     let first = box.recordWait(err)
-                    let ns = err as NSError
-                    if first && ns.domain == NSPOSIXErrorDomain && (ns.code == 61 || ns.code == 51 || ns.code == 64 || ns.code == 65) {
+                    let code = Self.posixErrorCode(from: err)
+                    if first && (code == 61 || code == 51 || code == 64 || code == 65) {
                         let work = DispatchWorkItem { [weak conn] in
                             timeoutWork.cancel()
                             conn?.stateUpdateHandler = nil
@@ -378,9 +403,8 @@ enum NetworkDiagnostics {
         if isLocalNetworkDeniedError(error) {
             return "Accès Réseau local refusé par iOS (activez Réglages > OUT > Réseau local)."
         }
-        let ns = error as NSError
-        if ns.domain == NSPOSIXErrorDomain {
-            switch ns.code {
+        if let code = posixErrorCode(from: error) {
+            switch code {
             case 61:
                 return "Port \(port) fermé ou refusé par \(host) (serveur arrêté ou pare-feu)."
             case 51, 64, 65:

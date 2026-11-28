@@ -35,7 +35,7 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var displayedItems: [FTPItem] = []
     @Published private(set) var isLoadingDirectory: Bool = false
     @Published private(set) var isSearchingRecursive: Bool = false
-    @Published private(set) var activeTransfer: FTPTransferTask?
+    let transferState = FTPTransferState()
     @Published private(set) var lastDownloadedFile: PreviewFileItem?
     @Published var previewItem: PreviewFileItem?
     @Published private(set) var savedProfiles: [FTPServerProfile] = []
@@ -170,7 +170,7 @@ final class FTPViewModel: ObservableObject {
                     self.lastErrorIsLocalNetworkDenied = true
                     self.localNetworkManager.markDeniedFromTraffic()
                 }
-                self.errorMessage = error.localizedDescription
+                self.reportError(error)
                 AppHaptics.warning()
             }
         }
@@ -220,7 +220,7 @@ final class FTPViewModel: ObservableObject {
         recursiveSearchTask = nil
         activeTransferToken?.cancel()
         activeTransferToken = nil
-        activeTransfer = nil
+        transferState.task = nil
         activeProfileInSession = nil
         isSearchingRecursive = false
         isLoadingDirectory = false
@@ -287,7 +287,7 @@ final class FTPViewModel: ObservableObject {
             }
             directoryItems = result.items
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error)
         }
     }
 
@@ -317,7 +317,7 @@ final class FTPViewModel: ObservableObject {
 
     func downloadItem(_ item: FTPItem, openPreviewAfter: Bool = false) {
         guard isConnected, !item.isDirectory else { return }
-        guard activeTransfer == nil else {
+        guard transferState.task == nil else {
             errorMessage = "Un transfert est déjà en cours."
             return
         }
@@ -326,7 +326,7 @@ final class FTPViewModel: ObservableObject {
         activeTransferToken = token
         let taskID = UUID()
         let start = CFAbsoluteTimeGetCurrent()
-        activeTransfer = FTPTransferTask(
+        transferState.task = FTPTransferTask(
             id: taskID,
             filename: item.name,
             direction: .download,
@@ -341,6 +341,7 @@ final class FTPViewModel: ObservableObject {
 
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("out_dl_\(UUID().uuidString)_\(item.name)")
+        let progressHandler = makeProgressHandler(taskID: taskID, startedAt: start)
 
         Task {
             do {
@@ -349,26 +350,16 @@ final class FTPViewModel: ObservableObject {
                         remotePath: item.fullPath,
                         expectedSize: item.size,
                         destinationTempURL: tempURL,
-                        cancellationToken: token
-                    ) { [weak self] received, total in
-                        let now = CFAbsoluteTimeGetCurrent()
-                        let speed = Double(received) / max(0.12, now - start)
-                        Task { @MainActor [weak self] in
-                            guard let self, self.activeTransfer?.id == taskID else { return }
-                            self.activeTransfer?.bytesTransferred = received
-                            self.activeTransfer?.bytesPerSecond = speed
-                            if let total {
-                                self.activeTransfer?.totalBytes = total
-                            }
-                        }
-                    }
+                        cancellationToken: token,
+                        onProgress: progressHandler
+                    )
                 }
 
                 let savedURL = try localFilesService.saveDownloadedTempFile(
                     tempURL: tempURL,
                     preferredFilename: item.name
                 )
-                self.activeTransfer = nil
+                self.transferState.task = nil
                 self.activeTransferToken = nil
                 let downloadedItem = PreviewFileItem(url: savedURL)
                 self.lastDownloadedFile = downloadedItem
@@ -380,16 +371,21 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.success()
             } catch {
                 try? FileManager.default.removeItem(at: tempURL)
-                self.activeTransfer = nil
+                self.transferState.task = nil
                 self.activeTransferToken = nil
                 if case FTPError.transferCancelled = error {
                     self.statusNotice = "Téléchargement annulé."
                 } else {
-                    self.errorMessage = error.localizedDescription
+                    self.reportError(error)
                     AppHaptics.warning()
                 }
             }
         }
+    }
+
+    private enum FTPUploadSource {
+        case fileURL(url: URL, name: String, securityScoped: Bool)
+        case photoItem(item: PhotosPickerItem, index: Int)
     }
 
     func uploadExternalPickedFiles(_ result: Result<[URL], Error>) {
@@ -398,44 +394,28 @@ final class FTPViewModel: ObservableObject {
             errorMessage = "Sélection impossible : \(error.localizedDescription)"
         case .success(let urls):
             guard !urls.isEmpty else { return }
-            let jobs = urls.map { (url: $0, name: $0.lastPathComponent, scoped: true, deleteAfter: false) }
-            uploadBatch(jobs)
+            let sources = urls.map { FTPUploadSource.fileURL(url: $0, name: $0.lastPathComponent, securityScoped: true) }
+            uploadBatch(sources)
         }
     }
 
     func uploadPhotoPickerItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
-        Task {
-            var jobs: [(url: URL, name: String, scoped: Bool, deleteAfter: Bool)] = []
-            for (idx, item) in items.enumerated() {
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                    let filename = "media_\(Int(Date().timeIntervalSince1970))_\(idx + 1).\(ext)"
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("out_up_\(UUID().uuidString)_\(filename)")
-                    if (try? data.write(to: tempURL, options: .atomic)) != nil {
-                        jobs.append((url: tempURL, name: filename, scoped: false, deleteAfter: true))
-                    }
-                }
-            }
-            guard !jobs.isEmpty else {
-                errorMessage = "Impossible de lire les médias sélectionnés."
-                return
-            }
-            uploadBatch(jobs)
-        }
+        let sources = items.enumerated().map { FTPUploadSource.photoItem(item: $0.element, index: $0.offset) }
+        uploadBatch(sources)
     }
 
     func uploadLocalFileItem(_ item: LocalFileItem) {
         guard !item.isDirectory else { return }
-        uploadBatch([(url: item.url, name: item.name, scoped: false, deleteAfter: false)])
+        uploadBatch([.fileURL(url: item.url, name: item.name, securityScoped: false)])
     }
 
-    private func uploadBatch(_ jobs: [(url: URL, name: String, scoped: Bool, deleteAfter: Bool)]) {
+    private func uploadBatch(_ sources: [FTPUploadSource]) {
         guard isConnected else {
             errorMessage = FTPError.notConnected.localizedDescription
             return
         }
-        guard activeTransfer == nil else {
+        guard transferState.task == nil else {
             errorMessage = "Un transfert est déjà en cours."
             return
         }
@@ -447,71 +427,141 @@ final class FTPViewModel: ObservableObject {
 
         Task {
             var uploadedCount = 0
+            var lastUploadedName = ""
             defer {
-                for job in jobs where job.deleteAfter {
-                    try? FileManager.default.removeItem(at: job.url)
-                }
-                self.activeTransfer = nil
+                self.transferState.task = nil
                 self.activeTransferToken = nil
             }
 
             do {
-                for (index, job) in jobs.enumerated() {
+                for (index, source) in sources.enumerated() {
                     if token.isCancelled { throw FTPError.transferCancelled }
-                    let scoped = job.scoped ? job.url.startAccessingSecurityScopedResource() : false
-                    defer {
-                        if scoped { job.url.stopAccessingSecurityScopedResource() }
+                    let summary = sources.count > 1 ? "\(index + 1)/\(sources.count)" : nil
+                    if let uploadedName = try await uploadSingleSource(
+                        source,
+                        destFolder: destFolder,
+                        summary: summary,
+                        totalSources: sources.count,
+                        token: token
+                    ) {
+                        uploadedCount += 1
+                        lastUploadedName = uploadedName
                     }
+                }
 
-                    let fileSize = (try? job.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                    let taskID = UUID()
-                    let start = CFAbsoluteTimeGetCurrent()
-                    let summary = jobs.count > 1 ? "\(index + 1)/\(jobs.count)" : nil
-                    self.activeTransfer = FTPTransferTask(
-                        id: taskID,
-                        filename: job.name,
-                        direction: .upload,
-                        bytesTransferred: 0,
-                        totalBytes: fileSize,
-                        queueSummary: summary,
-                        startedAt: start,
-                        bytesPerSecond: 0
-                    )
-
-                    let remoteDest = FTPListingParser.joinPath(destFolder, job.name)
-                    try await withIdleReconnectRetry {
-                        try await ftpClient.uploadFile(
-                            localURL: job.url,
-                            remotePath: remoteDest,
-                            totalBytes: fileSize,
-                            cancellationToken: token
-                        ) { [weak self] sent, total in
-                            let now = CFAbsoluteTimeGetCurrent()
-                            let speed = Double(sent) / max(0.12, now - start)
-                            Task { @MainActor [weak self] in
-                                guard let self, self.activeTransfer?.id == taskID else { return }
-                                self.activeTransfer?.bytesTransferred = sent
-                                self.activeTransfer?.bytesPerSecond = speed
-                                if let total {
-                                    self.activeTransfer?.totalBytes = total
-                                }
-                            }
-                        }
-                    }
-                    uploadedCount += 1
+                guard uploadedCount > 0 else {
+                    reportError(FTPError.fileAccessFailed("Impossible de lire les médias sélectionnés."))
+                    AppHaptics.warning()
+                    return
                 }
 
                 self.statusNotice = uploadedCount == 1
-                    ? "Envoyé : \(jobs[0].name)"
+                    ? "Envoyé : \(lastUploadedName)"
                     : "\(uploadedCount) fichiers envoyés sur FTP"
                 AppHaptics.success()
                 await self.loadDirectory(path: destFolder)
             } catch {
                 if case FTPError.transferCancelled = error {
-                    self.statusNotice = uploadedCount > 0 ? "Envoi interrompu (\(uploadedCount)/\(jobs.count))." : "Envoi annulé."
+                    self.statusNotice = uploadedCount > 0 ? "Envoi interrompu (\(uploadedCount)/\(sources.count))." : "Envoi annulé."
                 } else {
-                    self.errorMessage = error.localizedDescription
+                    self.reportError(error)
                     AppHaptics.warning()
+                }
+            }
+        }
+    }
+
+    private func uploadSingleSource(
+        _ source: FTPUploadSource,
+        destFolder: String,
+        summary: String?,
+        totalSources: Int,
+        token: FTPTransferCancellationToken
+    ) async throws -> String? {
+        let localURL: URL
+        let displayName: String
+        let securityScoped: Bool
+        let deleteAfter: Bool
+
+        switch source {
+        case .fileURL(let url, let name, let scoped):
+            localURL = url
+            displayName = name
+            securityScoped = scoped
+            deleteAfter = false
+        case .photoItem(let item, let index):
+            let prepTaskID = UUID()
+            let prepStart = CFAbsoluteTimeGetCurrent()
+            transferState.task = FTPTransferTask(
+                id: prepTaskID,
+                filename: "Préparation média \(index + 1)...",
+                direction: .upload,
+                bytesTransferred: 0,
+                totalBytes: nil,
+                queueSummary: summary,
+                startedAt: prepStart,
+                bytesPerSecond: 0
+            )
+            guard let resolved = await PickedMediaFile.resolve(item: item, index: index) else {
+                if totalSources == 1 {
+                    throw FTPError.fileAccessFailed("Impossible de lire le média sélectionné.")
+                }
+                return nil
+            }
+            if token.isCancelled {
+                try? FileManager.default.removeItem(at: resolved.url)
+                throw FTPError.transferCancelled
+            }
+            localURL = resolved.url
+            displayName = resolved.filename
+            securityScoped = false
+            deleteAfter = true
+        }
+
+        let accessed = securityScoped ? localURL.startAccessingSecurityScopedResource() : false
+        defer {
+            if accessed { localURL.stopAccessingSecurityScopedResource() }
+            if deleteAfter { try? FileManager.default.removeItem(at: localURL) }
+        }
+
+        let fileSize = (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        let taskID = UUID()
+        let start = CFAbsoluteTimeGetCurrent()
+        transferState.task = FTPTransferTask(
+            id: taskID,
+            filename: displayName,
+            direction: .upload,
+            bytesTransferred: 0,
+            totalBytes: fileSize,
+            queueSummary: summary,
+            startedAt: start,
+            bytesPerSecond: 0
+        )
+
+        let remoteDest = FTPListingParser.joinPath(destFolder, displayName)
+        let progressHandler = makeProgressHandler(taskID: taskID, startedAt: start)
+        try await withIdleReconnectRetry {
+            try await ftpClient.uploadFile(
+                localURL: localURL,
+                remotePath: remoteDest,
+                totalBytes: fileSize,
+                cancellationToken: token,
+                onProgress: progressHandler
+            )
+        }
+        return displayName
+    }
+
+    private func makeProgressHandler(taskID: UUID, startedAt: CFAbsoluteTime) -> @Sendable (Int64, Int64?) -> Void {
+        { [weak self] transferred, total in
+            let now = CFAbsoluteTimeGetCurrent()
+            let speed = Double(transferred) / max(0.12, now - startedAt)
+            Task { @MainActor [weak self] in
+                guard let self, self.transferState.task?.id == taskID else { return }
+                self.transferState.task?.bytesTransferred = transferred
+                self.transferState.task?.bytesPerSecond = speed
+                if let total {
+                    self.transferState.task?.totalBytes = total
                 }
             }
         }
@@ -532,7 +582,7 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.success()
                 await loadDirectory(path: currentPath)
             } catch {
-                errorMessage = error.localizedDescription
+                reportError(error)
                 AppHaptics.warning()
             }
         }
@@ -549,7 +599,7 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.success()
                 await loadDirectory(path: currentPath)
             } catch {
-                errorMessage = error.localizedDescription
+                reportError(error)
                 AppHaptics.warning()
             }
         }
@@ -566,7 +616,7 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.soft()
                 await loadDirectory(path: currentPath)
             } catch {
-                errorMessage = error.localizedDescription
+                reportError(error)
                 AppHaptics.warning()
             }
         }
@@ -660,10 +710,16 @@ final class FTPViewModel: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled {
-                    self.errorMessage = error.localizedDescription
+                    self.reportError(error)
                 }
             }
         }
+    }
+
+    private func reportError(_ error: Error) {
+        let message = error.localizedDescription
+        appendLog(.err, message)
+        errorMessage = message
     }
 
     private func appendLog(_ direction: FTPLogEntry.Direction, _ message: String) {

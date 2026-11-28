@@ -99,6 +99,11 @@ final class FTPTransferCancellationToken: @unchecked Sendable {
     }
 }
 
+private struct NWReceiveResult: Sendable {
+    let data: Data
+    let isEOF: Bool
+}
+
 struct FTPReply {
     let code: Int
     let message: String
@@ -109,7 +114,7 @@ struct FTPReply {
     var isPositiveIntermediate: Bool { (300...399).contains(code) }
 }
 
-/// Pipeline d'envoi TCP à fenêtre glissante (blocs de 256 Ko, jusqu'à 3 en vol) sans attente par bloc.
+/// Pipeline d'envoi TCP à fenêtre glissante (blocs de 512 Ko, jusqu'à 4 en vol) sans attente par bloc.
 private final class FTPUploadPipeline: @unchecked Sendable {
     private let connection: NWConnection
     private let fileHandle: FileHandle
@@ -119,8 +124,8 @@ private final class FTPUploadPipeline: @unchecked Sendable {
     private let onProgress: @Sendable (Int64, Int64?) -> Void
     private let continuation: OneShotContinuation<Void>
 
-    private let chunkSize = 262_144
-    private let maxInFlight = 3
+    private let chunkSize = 524_288
+    private let maxInFlight = 4
     private var inFlight = 0
     private var reachedEOF = false
     private var finished = false
@@ -204,7 +209,7 @@ private final class FTPUploadPipeline: @unchecked Sendable {
     private func sendEOF() {
         guard !finished else { return }
         onProgress(sentBytes, totalBytes)
-        connection.send(content: nil, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { error in
+        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
             self.ioQueue.async {
                 guard !self.finished else { return }
                 self.finished = true
@@ -224,7 +229,7 @@ private final class FTPUploadPipeline: @unchecked Sendable {
     }
 }
 
-/// Pipeline de réception TCP à tampon disque de 256 Ko (lectures jusqu'à 512 Ko sans saut de Task par paquet).
+/// Pipeline de réception TCP à tampon disque de 512 Ko (lectures jusqu'à 512 Ko sans saut de Task par paquet).
 private final class FTPDownloadPipeline: @unchecked Sendable {
     private let connection: NWConnection
     private let fileHandle: FileHandle
@@ -235,7 +240,7 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
     private let continuation: OneShotContinuation<Void>
 
     private let readLength = 524_288
-    private let flushThreshold = 262_144
+    private let flushThreshold = 524_288
     private var writeBuffer: Data
     private var receivedBytes: Int64 = 0
     private var lastEmit = CFAbsoluteTimeGetCurrent()
@@ -258,7 +263,7 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
         self.onProgress = onProgress
         self.continuation = continuation
         var buf = Data()
-        buf.reserveCapacity(524_288)
+        buf.reserveCapacity(1_048_576)
         self.writeBuffer = buf
     }
 
@@ -304,12 +309,11 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
                     }
                 }
 
-                let isEOFError: Bool
-                if let error {
-                    let nsErr = error as NSError
-                    isEOFError = (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 96)
-                } else {
-                    isEOFError = false
+                let isEOFError = error.map { NetworkDiagnostics.isStreamEOFError($0) } ?? false
+
+                if let error, !isEOFError {
+                    self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
+                    return
                 }
 
                 if isComplete || isEOFError {
@@ -325,11 +329,6 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
                     self.finished = true
                     self.onProgress(self.receivedBytes, self.totalSize)
                     self.continuation.resume(returning: ())
-                    return
-                }
-
-                if let error {
-                    self.fail(self.cancellationToken.isCancelled ? FTPError.transferCancelled : FTPError.connectionFailed(error.localizedDescription))
                     return
                 }
 
@@ -686,6 +685,7 @@ actor FTPClient {
         } catch {
             dataConn.cancel()
             collectTask.cancel()
+            _ = try? await collectTask.value
             throw error
         }
     }
@@ -727,7 +727,7 @@ actor FTPClient {
         }
 
         let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = !isDataChannel
+        tcpOptions.noDelay = true
         tcpOptions.connectionTimeout = max(6, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
@@ -812,23 +812,15 @@ actor FTPClient {
     }
 
     private static func mapImmediatePolicyError(_ error: NWError) -> FTPError? {
-        let nsErr = error as NSError
-        if nsErr.code == -65570 || error.localizedDescription.localizedCaseInsensitiveContains("PolicyDenied") {
-            return .localNetworkDenied
-        }
-        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 1 {
-            return .localNetworkDenied
-        }
-        return nil
+        NetworkDiagnostics.isLocalNetworkDeniedError(error) ? .localNetworkDenied : nil
     }
 
     private static func mapWaitingError(_ error: NWError, host: String, port: UInt16) -> FTPError? {
         if let policy = mapImmediatePolicyError(error) {
             return policy
         }
-        let nsErr = error as NSError
-        guard nsErr.domain == NSPOSIXErrorDomain else { return nil }
-        switch nsErr.code {
+        guard let code = NetworkDiagnostics.posixErrorCode(from: error) else { return nil }
+        switch code {
         case 61: // ECONNREFUSED
             return .connectionRefused(host, port)
         case 51, 64, 65: // ENETUNREACH, EHOSTDOWN, EHOSTUNREACH
@@ -902,18 +894,23 @@ actor FTPClient {
                 return String(data: lineData, encoding: .isoLatin1) ?? String(decoding: lineData, as: UTF8.self)
             }
 
-            let chunk = try await receiveChunk(from: conn, maxLength: 8192, timeout: 12.0)
-            guard let data = chunk, !data.isEmpty else {
+            let result = try await receiveChunk(from: conn, maxLength: 8192, timeout: 12.0)
+            if !result.data.isEmpty {
+                controlRxBuffer.append(result.data)
+                if controlRxBuffer.contains(0x0A) {
+                    continue
+                }
+            }
+            if result.isEOF {
                 throw FTPError.unexpectedDisconnect
             }
-            controlRxBuffer.append(data)
         }
     }
 
-    private func receiveChunk(from conn: NWConnection, maxLength: Int, timeout: TimeInterval? = nil) async throws -> Data? {
+    private func receiveChunk(from conn: NWConnection, maxLength: Int, timeout: TimeInterval? = nil) async throws -> NWReceiveResult {
         let queue = self.networkQueue
         return try await withCheckedThrowingContinuation { continuation in
-            let oneShot = OneShotContinuation<Data?>(continuation)
+            let oneShot = OneShotContinuation<NWReceiveResult>(continuation)
             let timeoutItem: DispatchWorkItem? = timeout.map { seconds in
                 let work = DispatchWorkItem {
                     oneShot.resume(throwing: FTPError.connectionTimeout)
@@ -923,24 +920,17 @@ actor FTPClient {
             }
             conn.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
                 timeoutItem?.cancel()
-                if let data, !data.isEmpty {
-                    oneShot.resume(returning: data)
-                    return
-                }
-                if isComplete {
-                    oneShot.resume(returning: nil)
-                    return
-                }
-                if let error {
-                    let nsErr = error as NSError
-                    if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == 96 {
-                        oneShot.resume(returning: nil)
-                        return
-                    }
+                let chunkData = data ?? Data()
+                let eofByError = error.map { NetworkDiagnostics.isStreamEOFError($0) } ?? false
+                if let error, !eofByError {
                     oneShot.resume(throwing: FTPError.connectionFailed(error.localizedDescription))
                     return
                 }
-                oneShot.resume(returning: Data())
+                if isComplete || eofByError {
+                    oneShot.resume(returning: NWReceiveResult(data: chunkData, isEOF: true))
+                    return
+                }
+                oneShot.resume(returning: NWReceiveResult(data: chunkData, isEOF: false))
             }
         }
     }
@@ -949,10 +939,12 @@ actor FTPClient {
         var buffer = Data()
         while true {
             if Task.isCancelled { throw FTPError.transferCancelled }
-            let chunk = try await receiveChunk(from: connection, maxLength: 262_144)
-            guard let data = chunk else { break }
-            if !data.isEmpty {
-                buffer.append(data)
+            let result = try await receiveChunk(from: connection, maxLength: 262_144, timeout: 25.0)
+            if !result.data.isEmpty {
+                buffer.append(result.data)
+            }
+            if result.isEOF {
+                break
             }
         }
         return buffer
@@ -965,7 +957,7 @@ actor FTPClient {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        let queue = self.networkQueue
+        let queue = DispatchQueue(label: "com.out.app.ftp.dl.\(UUID().uuidString)", qos: .userInitiated)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let oneShot = OneShotContinuation<Void>(continuation)
             let pipeline = FTPDownloadPipeline(
@@ -988,7 +980,7 @@ actor FTPClient {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        let queue = self.networkQueue
+        let queue = DispatchQueue(label: "com.out.app.ftp.ul.\(UUID().uuidString)", qos: .userInitiated)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let oneShot = OneShotContinuation<Void>(continuation)
             let pipeline = FTPUploadPipeline(

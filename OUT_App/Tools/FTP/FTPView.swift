@@ -30,8 +30,8 @@ struct FTPView: View {
                     statusNoticeBanner(notice)
                 }
 
-                if let transfer = viewModel.activeTransfer {
-                    transferProgressBar(transfer)
+                FTPTransferProgressBanner(transferState: viewModel.transferState) {
+                    viewModel.cancelActiveTransfer()
                 }
 
                 if viewModel.isConnected {
@@ -648,43 +648,49 @@ struct FTPView: View {
         .background(Color.teal)
     }
 
-    private func transferProgressBar(_ task: FTPTransferTask) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                if let q = task.queueSummary {
-                    Text(q)
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.16))
-                        .foregroundStyle(Color.accentColor)
-                        .clipShape(Capsule())
-                }
-                Text("\(task.direction.label) : \(task.filename)")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Spacer()
-                Text(task.statusLine)
-                    .font(.caption2.weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Button {
-                    viewModel.cancelActiveTransfer()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.red)
-                }
-            }
+}
 
-            if let prog = task.progress {
-                ProgressView(value: prog)
-            } else {
-                ProgressView()
+private struct FTPTransferProgressBanner: View {
+    @ObservedObject var transferState: FTPTransferState
+    let onCancel: () -> Void
+
+    var body: some View {
+        if let task = transferState.task {
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    if let q = task.queueSummary {
+                        Text(q)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(Capsule())
+                    }
+                    Text("\(task.direction.label) : \(task.filename)")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text(task.statusLine)
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if let prog = task.progress {
+                    ProgressView(value: prog)
+                } else {
+                    ProgressView()
+                }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color(.secondarySystemBackground))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(Color(.secondarySystemBackground))
     }
 }
 
