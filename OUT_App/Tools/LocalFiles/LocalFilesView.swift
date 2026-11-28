@@ -15,13 +15,28 @@ struct LocalFilesView: View {
     @State private var itemToRename: LocalFileItem?
     @State private var renameText = ""
     @State private var itemToDelete: LocalFileItem?
+    @State private var searchJumpRequestID: Int = 0
+    @FocusState private var isSearchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
             ZStack {
-                List {
-                    Section {
+                ScrollViewReader { scrollProxy in
+                    List {
+                        Section {
+                            OUTInlineSearchBar(
+                                text: $viewModel.searchText,
+                                prompt: "Rechercher un fichier local...",
+                                isFocused: $isSearchFocused
+                            )
+                            .id("out_local_search_bar")
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                        }
+
+                        Section {
                         if viewModel.filteredItems.isEmpty {
                             OUTEmptyStateView(
                                 symbol: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass",
@@ -100,8 +115,21 @@ struct LocalFilesView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     viewModel.refresh()
+                }
+                .onChange(of: searchJumpRequestID) { _ in
+                    withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                        scrollProxy.scrollTo("out_local_search_bar", anchor: .top)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        isSearchFocused = true
+                    }
+                }
+                .onChange(of: viewModel.currentFolderPath) { _ in
+                    isSearchFocused = false
+                }
                 }
                 .id(viewModel.currentFolderPath)
                 .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
@@ -131,11 +159,6 @@ struct LocalFilesView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .searchable(
-                text: $viewModel.searchText,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Rechercher un fichier local..."
-            )
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Fichiers")
             .navigationBarTitleDisplayMode(.inline)
@@ -184,6 +207,12 @@ struct LocalFilesView: View {
                         }
 
                         Menu {
+                            Button {
+                                AppHaptics.selection()
+                                searchJumpRequestID += 1
+                            } label: {
+                                Label("Rechercher", systemImage: "magnifyingglass")
+                            }
                             Picker("Trier par", selection: $viewModel.sortOption) {
                                 ForEach(FTPSortOption.allCases) { opt in
                                     Text(opt.title).tag(opt)

@@ -20,6 +20,8 @@ struct FTPView: View {
     @State private var itemToRename: FTPItem?
     @State private var renameText = ""
     @State private var detailItem: FTPItem?
+    @State private var searchJumpRequestID: Int = 0
+    @FocusState private var isSearchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -100,6 +102,12 @@ struct FTPView: View {
                                 }
 
                                 Menu {
+                                    Button {
+                                        AppHaptics.selection()
+                                        searchJumpRequestID += 1
+                                    } label: {
+                                        Label("Rechercher", systemImage: "magnifyingglass")
+                                    }
                                     if !viewModel.displayedItems.isEmpty {
                                         Button {
                                             AppHaptics.selection()
@@ -570,8 +578,28 @@ struct FTPView: View {
 
     private var connectedExplorerContent: some View {
         ZStack {
-            List {
-                if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
+            ScrollViewReader { scrollProxy in
+                List {
+                    Section {
+                        OUTInlineSearchBar(
+                            text: $viewModel.searchText,
+                            prompt: "Rechercher sur le serveur FTP...",
+                            isFocused: $isSearchFocused
+                        ) {
+                            Picker("Portée de recherche", selection: $viewModel.searchScope) {
+                                ForEach(FTPSearchScope.allCases) { scope in
+                                    Text(scope.title).tag(scope)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .id("out_ftp_search_bar")
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                    }
+
+                    if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
                     VStack(spacing: 12) {
                         ProgressView()
                         Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du dossier...")
@@ -704,8 +732,21 @@ struct FTPView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 viewModel.refreshCurrentDirectory()
+            }
+            .onChange(of: searchJumpRequestID) { _ in
+                withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                    scrollProxy.scrollTo("out_ftp_search_bar", anchor: .top)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    isSearchFocused = true
+                }
+            }
+            .onChange(of: viewModel.currentPath) { _ in
+                isSearchFocused = false
+            }
             }
             .id(viewModel.currentPath)
             .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
@@ -732,16 +773,6 @@ struct FTPView: View {
                 Color.clear
                     .frame(height: bottomClearance)
                     .allowsHitTesting(false)
-            }
-        }
-        .searchable(
-            text: $viewModel.searchText,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "Rechercher sur le serveur FTP..."
-        )
-        .searchScopes($viewModel.searchScope) {
-            ForEach(FTPSearchScope.allCases) { scope in
-                Text(scope.title).tag(scope)
             }
         }
     }
