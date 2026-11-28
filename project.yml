@@ -39,6 +39,7 @@ targets:
       - sdk: QuickLook.framework
       - sdk: PhotosUI.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: AppIntents.framework
       - sdk: ActivityKit.framework
         weak: true
     info:

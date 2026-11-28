@@ -55,7 +55,7 @@ enum FTPError: LocalizedError, Equatable {
 }
 
 /// Profil de serveur FTP sauvegardé localement.
-struct FTPServerProfile: Identifiable, Codable, Equatable {
+struct FTPServerProfile: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var name: String
     var host: String
@@ -96,6 +96,83 @@ struct FTPServerProfile: Identifiable, Codable, Equatable {
     var subtitle: String {
         let userLabel = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "anonymous" : username
         return "\(userLabel)@\(host):\(port)"
+    }
+}
+
+/// Persistance partagée des serveurs FTP favoris entre l'interface et les actions Raccourcis iPhone.
+enum FTPProfileStore {
+    static let savedProfilesKey = "out_ftp_saved_profiles_v1"
+    static let lastUsedProfileKey = "out_ftp_last_profile_v1"
+
+    static func loadSavedProfiles() -> [FTPServerProfile] {
+        guard let data = UserDefaults.standard.data(forKey: savedProfilesKey),
+              let decoded = try? JSONDecoder().decode([FTPServerProfile].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.lastUsedAt > $1.lastUsedAt }
+    }
+
+    static func saveProfiles(_ profiles: [FTPServerProfile]) {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: savedProfilesKey)
+        }
+    }
+
+    static func loadLastUsedProfile() -> FTPServerProfile? {
+        guard let data = UserDefaults.standard.data(forKey: lastUsedProfileKey),
+              let decoded = try? JSONDecoder().decode(FTPServerProfile.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func saveLastUsedProfile(_ profile: FTPServerProfile) {
+        if let data = try? JSONEncoder().encode(profile) {
+            UserDefaults.standard.set(data, forKey: lastUsedProfileKey)
+        }
+    }
+
+    static func resolveProfile(
+        savedProfileID: String?,
+        host: String?,
+        port: Int?,
+        username: String?,
+        password: String?
+    ) -> FTPServerProfile? {
+        let saved = loadSavedProfiles()
+        var base: FTPServerProfile?
+        if let savedProfileID, let uuid = UUID(uuidString: savedProfileID) {
+            base = saved.first { $0.id == uuid }
+        }
+        if base == nil {
+            base = loadLastUsedProfile() ?? saved.first
+        }
+
+        let cleanHost = host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedHost = cleanHost.isEmpty ? (base?.host.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : cleanHost
+        guard !resolvedHost.isEmpty else { return nil }
+
+        let resolvedPortInt = port ?? Int(base?.port ?? 21)
+        let clampedPort = UInt16(min(max(resolvedPortInt, 1), 65535))
+
+        let cleanUser = username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedUser = cleanUser.isEmpty ? (base?.username ?? "anonymous") : cleanUser
+
+        let resolvedPass = password ?? (base?.password ?? "")
+        let resolvedInitial = base?.initialPath ?? "/"
+        let forceNAT = base?.forceControlHostForPassive ?? false
+
+        return FTPServerProfile(
+            id: base?.id ?? UUID(),
+            name: base?.name ?? "",
+            host: resolvedHost,
+            port: clampedPort,
+            username: resolvedUser.isEmpty ? "anonymous" : resolvedUser,
+            password: resolvedPass,
+            initialPath: resolvedInitial,
+            forceControlHostForPassive: forceNAT,
+            lastUsedAt: Date()
+        )
     }
 }
 

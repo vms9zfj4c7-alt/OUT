@@ -48,8 +48,6 @@ final class FTPViewModel: ObservableObject {
     @Published var statusNotice: String?
     @Published var errorMessage: String?
 
-    private let savedProfilesKey = "out_ftp_saved_profiles_v1"
-    private let lastUsedProfileKey = "out_ftp_last_profile_v1"
     private let localFilesService: LocalFilesService
     private let localNetworkManager: LocalNetworkManager
     private var ftpClient: FTPClient!
@@ -1072,18 +1070,12 @@ final class FTPViewModel: ObservableObject {
     }
 
     private func loadSavedProfiles() {
-        guard let data = UserDefaults.standard.data(forKey: savedProfilesKey),
-              let decoded = try? JSONDecoder().decode([FTPServerProfile].self, from: data) else {
-            savedProfiles = []
-            return
-        }
-        savedProfiles = decoded.sorted { $0.lastUsedAt > $1.lastUsedAt }
+        savedProfiles = FTPProfileStore.loadSavedProfiles()
     }
 
     private func saveProfilesToDisk() {
-        if let data = try? JSONEncoder().encode(savedProfiles) {
-            UserDefaults.standard.set(data, forKey: savedProfilesKey)
-        }
+        FTPProfileStore.saveProfiles(savedProfiles)
+        OUTAppShortcutsProvider.updateAppShortcutParameters()
     }
 
     private func upsertSavedProfile(_ profile: FTPServerProfile) {
@@ -1102,15 +1094,12 @@ final class FTPViewModel: ObservableObject {
     }
 
     private func loadLastUsedProfileFields() {
-        if let data = UserDefaults.standard.data(forKey: lastUsedProfileKey),
-           let decoded = try? JSONDecoder().decode(FTPServerProfile.self, from: data) {
+        if let decoded = FTPProfileStore.loadLastUsedProfile() {
             applyProfileToForm(decoded)
         }
     }
 
     private func persistLastUsedProfile(_ profile: FTPServerProfile) {
-        if let data = try? JSONEncoder().encode(profile) {
-            UserDefaults.standard.set(data, forKey: lastUsedProfileKey)
-        }
+        FTPProfileStore.saveLastUsedProfile(profile)
     }
 }

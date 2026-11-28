@@ -79,10 +79,7 @@ struct OutilsHomeView: View {
                             .buttonStyle(.plain)
                         } else {
                             NavigationLink {
-                                NetworkProbeView(
-                                    initialHost: ftpViewModel.host,
-                                    initialPort: ftpViewModel.portText
-                                )
+                                destinationView(for: tool.id)
                             } label: {
                                 ToolRowContent(
                                     tool: tool,
@@ -136,6 +133,21 @@ struct OutilsHomeView: View {
         }
     }
 
+    @ViewBuilder
+    private func destinationView(for id: OUTToolID) -> some View {
+        switch id {
+        case .networkProbe:
+            NetworkProbeView(
+                initialHost: ftpViewModel.host,
+                initialPort: ftpViewModel.portText
+            )
+        case .shortcuts:
+            OUTShortcutsView(ftpViewModel: ftpViewModel)
+        default:
+            EmptyView()
+        }
+    }
+
     private func statusBadge(for id: OUTToolID) -> String {
         switch id {
         case .ftpClient:
@@ -144,6 +156,8 @@ struct OutilsHomeView: View {
             return "\(localFilesViewModel.service.items.count) fichier(s)"
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
+        case .shortcuts:
+            return "6 actions"
         }
     }
 }
