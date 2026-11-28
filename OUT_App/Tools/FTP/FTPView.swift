@@ -131,6 +131,11 @@ struct FTPView: View {
                                     } label: {
                                         Label("Actualiser", systemImage: "arrow.clockwise")
                                     }
+                                    Button {
+                                        viewModel.copyCurrentPathToClipboard()
+                                    } label: {
+                                        Label("Copier le chemin (\(viewModel.currentPath))", systemImage: "doc.on.doc")
+                                    }
                                     Picker("Trier par", selection: $viewModel.sortOption) {
                                         ForEach(FTPSortOption.allCases) { opt in
                                             Text(opt.title).tag(opt)
@@ -666,6 +671,11 @@ struct FTPView: View {
                                             viewModel.openItem(item)
                                         } label: {
                                             Label("Ouvrir le dossier", systemImage: "folder")
+                                        }
+                                        Button {
+                                            viewModel.copyItemPathToClipboard(item)
+                                        } label: {
+                                            Label("Copier le chemin", systemImage: "doc.on.doc")
                                         }
                                     } else {
                                         Button {

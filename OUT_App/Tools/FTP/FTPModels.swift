@@ -322,6 +322,59 @@ enum OUTLocalFileStore {
     }
 }
 
+/// Mémorisation partagée des dossiers FTP visités dans OUT pour les proposer dans Raccourcis iPhone.
+enum FTPFolderHistoryStore {
+    static let visitedFoldersKey = "out_ftp_visited_folders_v1"
+    private static let maxStoredFolders = 80
+
+    static func recordFolder(
+        _ path: String,
+        subdirectories: [String] = [],
+        defaults: UserDefaults = .standard
+    ) {
+        let existing = loadRawStored(defaults: defaults)
+        let current = FTPListingParser.normalizePath(path)
+
+        var ordered: [String] = [current]
+        for sub in subdirectories {
+            let normSub = FTPListingParser.normalizePath(sub)
+            if !ordered.contains(normSub) {
+                ordered.append(normSub)
+            }
+        }
+        for item in existing where !ordered.contains(item) {
+            ordered.append(item)
+        }
+        if !ordered.contains("/") {
+            ordered.append("/")
+        }
+        if ordered.count > maxStoredFolders {
+            ordered = Array(ordered.prefix(maxStoredFolders))
+        }
+        defaults.set(ordered, forKey: visitedFoldersKey)
+    }
+
+    static func loadFolders(defaults: UserDefaults = .standard) -> [String] {
+        var result: [String] = ["/"]
+        for raw in loadRawStored(defaults: defaults) {
+            let norm = FTPListingParser.normalizePath(raw)
+            if !result.contains(norm) {
+                result.append(norm)
+            }
+        }
+        return result
+    }
+
+    static func lastVisitedFolder(defaults: UserDefaults = .standard) -> String {
+        loadRawStored(defaults: defaults).first ?? "/"
+    }
+
+    private static func loadRawStored(defaults: UserDefaults) -> [String] {
+        (defaults.stringArray(forKey: visitedFoldersKey) ?? [])
+            .map { FTPListingParser.normalizePath($0) }
+    }
+}
+
 /// État courant du client FTP.
 enum FTPConnectionState: Equatable {
     case disconnected

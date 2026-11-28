@@ -452,6 +452,10 @@ final class FTPViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             directoryCache[result.resolvedPath] = result.items
+            FTPFolderHistoryStore.recordFolder(
+                result.resolvedPath,
+                subdirectories: result.items.filter(\.isDirectory).map(\.fullPath)
+            )
             if currentPath != result.resolvedPath {
                 currentPath = result.resolvedPath
             }
@@ -878,6 +882,24 @@ final class FTPViewModel: ObservableObject {
 
     func cancelActiveTransfer() {
         activeTransferToken?.cancel()
+    }
+
+    func copyCurrentPathToClipboard() {
+        let normalized = FTPListingParser.normalizePath(currentPath)
+        UIPasteboard.general.string = normalized
+        FTPFolderHistoryStore.recordFolder(normalized)
+        AppHaptics.selection()
+        statusNotice = "Chemin copié : \(normalized)"
+    }
+
+    func copyItemPathToClipboard(_ item: FTPItem) {
+        let normalized = FTPListingParser.normalizePath(item.fullPath)
+        UIPasteboard.general.string = normalized
+        if item.isDirectory {
+            FTPFolderHistoryStore.recordFolder(normalized)
+        }
+        AppHaptics.selection()
+        statusNotice = "Chemin copié : \(normalized)"
     }
 
     func createFolder(named name: String) {

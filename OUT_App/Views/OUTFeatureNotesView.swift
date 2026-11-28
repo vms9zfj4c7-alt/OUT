@@ -50,7 +50,13 @@ struct OUTFeatureNotesView: View {
             symbol: "arrow.up.doc.fill",
             tint: .orange,
             title: "Envoyer un fichier en FTP",
-            detail: "Compatible avec Fichiers iPhone, « Obtenir le contenu de l'URL », une URL directe, le Coffre OUT ou le dernier fichier téléchargé."
+            detail: "Accepte Fichiers iPhone, une variable/action Raccourcis, du texte, une URL, le Coffre OUT ou le dernier téléchargement — avec liste des dossiers FTP."
+        ),
+        FeatureEntry(
+            symbol: "folder.badge.gearshape",
+            tint: .orange,
+            title: "Choisir un dossier FTP",
+            detail: "Parcourt et retourne le chemin exact d'un dossier sur votre serveur FTP pour le réutiliser dans « vers »."
         ),
         FeatureEntry(
             symbol: "arrow.down.doc.fill",

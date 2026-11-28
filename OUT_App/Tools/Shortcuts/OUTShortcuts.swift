@@ -10,6 +10,7 @@ enum OUTShortcutError: Error, CustomLocalizedStringResourceConvertible {
     case missingRemotePath
     case unreadableFile
     case vaultFileNotFound
+    case noRemoteFoldersFound
     case urlDownloadFailed(String)
 
     var localizedStringResource: LocalizedStringResource {
@@ -17,13 +18,15 @@ enum OUTShortcutError: Error, CustomLocalizedStringResourceConvertible {
         case .missingServerHost:
             return "Aucun serveur FTP configuré. Choisis un favori enregistré dans OUT ou renseigne le champ Hôte."
         case .missingInput:
-            return "Aucune source fournie. Choisis un fichier dans Fichiers, dans le Coffre OUT, sélectionne « Dernier fichier téléchargé » ou branche « Obtenir le contenu de l'URL »."
+            return "Aucune entrée fournie. Choisis Fichiers, passe Source sur « Variable / Texte / Action », « Contenu d'une URL », « Coffre OUT » ou « Dernier fichier téléchargé »."
         case .missingRemotePath:
             return "Le chemin du fichier ou dossier distant est requis."
         case .unreadableFile:
-            return "Impossible de lire le fichier fourni."
+            return "Impossible de lire le fichier ou texte fourni."
         case .vaultFileNotFound:
             return "Ce fichier est introuvable dans le Coffre local OUT."
+        case .noRemoteFoldersFound:
+            return "Aucun dossier trouvé à cet emplacement sur le serveur FTP."
         case .urlDownloadFailed(let detail):
             return "Téléchargement depuis l'URL impossible : \(detail)"
         }
@@ -141,21 +144,64 @@ struct OUTVaultFileQuery: EntityStringQuery {
     }
 }
 
+// MARK: - Liste dynamique des dossiers FTP (serveur live + historique OUT)
+
+struct FTPRemoteDirectoryOptionsProvider: DynamicOptionsProvider {
+    func results() async throws -> [String] {
+        var collected = FTPFolderHistoryStore.loadFolders()
+        guard let profile = FTPProfileStore.loadLastUsedProfile() ?? FTPProfileStore.loadSavedProfiles().first else {
+            return collected
+        }
+
+        // Pré-vérification rapide (< 1,5 s) pour ne pas bloquer Raccourcis hors Wi-Fi / serveur éteint
+        let probe = await NetworkDiagnostics.testTCPPort(host: profile.host, port: profile.port, timeout: 1.5)
+        guard case .reachable = probe else {
+            return collected
+        }
+
+        if let liveFolders = try? await OUTShortcutHelper.discoverRemoteFolders(
+            profile: profile,
+            baseDirectory: "/",
+            includeSubfolders: true,
+            maxSubfolderScans: 6
+        ) {
+            FTPFolderHistoryStore.recordFolder("/", subdirectories: liveFolders)
+            for path in liveFolders where !collected.contains(path) {
+                collected.append(path)
+            }
+        }
+        return collected
+    }
+
+    func defaultResult() async -> String? {
+        "/"
+    }
+}
+
 // MARK: - Modes de sélection d'entrée
 
 enum OUTUploadInputSource: String, AppEnum {
     case auto
+    case actionOrVariable
+    case directURL
     case latestDownloaded
     case latestVaultFile
     case vaultFile
-    case directURL
 
-    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Source du fichier"
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Source"
 
     static var caseDisplayRepresentations: [OUTUploadInputSource: DisplayRepresentation] = [
         .auto: DisplayRepresentation(
-            title: "Fichier / action précédente (auto)",
-            subtitle: "Choisir dans Fichiers ou recevoir Contenu de l'URL / variable"
+            title: "Fichiers / auto",
+            subtitle: "Choisir dans Fichiers ou recevoir l'action précédente automatiquement"
+        ),
+        .actionOrVariable: DisplayRepresentation(
+            title: "Variable / Texte / Action",
+            subtitle: "Touchez pour brancher le résultat d'une action, une URL ou du texte"
+        ),
+        .directURL: DisplayRepresentation(
+            title: "Contenu d'une URL",
+            subtitle: "Télécharge un lien HTTP/HTTPS puis l'envoie en FTP"
         ),
         .latestDownloaded: DisplayRepresentation(
             title: "Dernier fichier téléchargé",
@@ -168,10 +214,6 @@ enum OUTUploadInputSource: String, AppEnum {
         .vaultFile: DisplayRepresentation(
             title: "Choisir dans le Coffre OUT",
             subtitle: "Sélectionne un fichier déjà présent dans OUT"
-        ),
-        .directURL: DisplayRepresentation(
-            title: "Contenu d'une URL",
-            subtitle: "Récupère un lien HTTP/HTTPS ou fichier local puis l'envoie"
         )
     ]
 }
@@ -225,6 +267,54 @@ private enum OUTShortcutHelper {
             throw OUTShortcutError.missingServerHost
         }
         return resolved
+    }
+
+    static func resolveDestinationDirectory(primary: String, customOverride: String?) -> String {
+        let overrideTrimmed = customOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let chosen = overrideTrimmed.isEmpty ? primary : overrideTrimmed
+        return FTPListingParser.normalizePath(chosen.isEmpty ? "/" : chosen)
+    }
+
+    static func discoverRemoteFolders(
+        profile: FTPServerProfile,
+        baseDirectory: String,
+        includeSubfolders: Bool,
+        maxSubfolderScans: Int
+    ) async throws -> [String] {
+        let rootPath = FTPListingParser.normalizePath(baseDirectory.isEmpty ? "/" : baseDirectory)
+        let client = FTPClient { _, _ in }
+        _ = try await client.connect(profile: profile)
+
+        var discovered: [String] = [rootPath]
+        do {
+            let rootListing = try await client.listDirectory(path: rootPath)
+            let directDirs = rootListing.items.filter(\.isDirectory)
+            for dir in directDirs {
+                let norm = FTPListingParser.normalizePath(dir.fullPath)
+                if !discovered.contains(norm) {
+                    discovered.append(norm)
+                }
+            }
+
+            if includeSubfolders {
+                for dir in directDirs.prefix(maxSubfolderScans) {
+                    if let sub = try? await client.listDirectory(path: dir.fullPath) {
+                        for child in sub.items where child.isDirectory {
+                            let childPath = FTPListingParser.normalizePath(child.fullPath)
+                            if !discovered.contains(childPath) {
+                                discovered.append(childPath)
+                            }
+                        }
+                    }
+                }
+            }
+            await client.disconnect()
+        } catch {
+            await client.disconnect()
+            throw error
+        }
+
+        return discovered
     }
 
     static func sanitizeUploadFilename(_ preferred: String?, fallback: String) -> String {
@@ -304,9 +394,53 @@ private enum OUTShortcutHelper {
         return ResolvedUploadFile(localURL: tempURL, remoteFilename: targetName, shouldCleanup: true)
     }
 
+    static func materializeFromActionText(_ raw: String, customFilename: String?) async throws -> ResolvedUploadFile {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw OUTShortcutError.missingInput
+        }
+
+        // Si le texte / résultat précédent est une URL web ou locale, récupère son contenu directement
+        if (trimmed.lowercased().hasPrefix("https://")
+            || trimmed.lowercased().hasPrefix("http://")
+            || trimmed.lowercased().hasPrefix("file://")),
+           let parsedURL = URL(string: trimmed) {
+            return try await materializeFromURL(parsedURL, customFilename: customFilename)
+        }
+
+        // Sinon, si c'est un chemin local valide du Coffre OUT
+        if let vaultURL = OUTLocalFileStore.resolveFileURL(identifier: trimmed) {
+            let name = sanitizeUploadFilename(customFilename, fallback: vaultURL.lastPathComponent)
+            return ResolvedUploadFile(localURL: vaultURL, remoteFilename: name, shouldCleanup: false)
+        }
+
+        // Sinon, écrit le contenu texte/JSON/HTML dans un fichier prêt à l'envoi
+        let lower = trimmed.lowercased()
+        let defaultExt: String
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),
+           let jsonData = trimmed.data(using: .utf8),
+           (try? JSONSerialization.jsonObject(with: jsonData)) != nil {
+            defaultExt = "json"
+        } else if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") {
+            defaultExt = "html"
+        } else {
+            defaultExt = "txt"
+        }
+
+        let targetName = sanitizeUploadFilename(customFilename, fallback: "raccourci.\(defaultExt)")
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("out-txt-\(UUID().uuidString)-\(targetName)")
+        guard let data = raw.data(using: .utf8) else {
+            throw OUTShortcutError.unreadableFile
+        }
+        try data.write(to: tempURL, options: .atomic)
+        return ResolvedUploadFile(localURL: tempURL, remoteFilename: targetName, shouldCleanup: true)
+    }
+
     static func resolveUploadInput(
         mode: OUTUploadInputSource,
         file: IntentFile?,
+        directInputText: String?,
         vaultFile: OUTVaultFileEntity?,
         sourceURL: URL?,
         customFilename: String?
@@ -329,6 +463,18 @@ private enum OUTShortcutHelper {
         }
 
         switch mode {
+        case .actionOrVariable:
+            if let directInputText, !directInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return try await materializeFromActionText(directInputText, customFilename: customFilename)
+            }
+            if let sourceURL {
+                return try await materializeFromURL(sourceURL, customFilename: customFilename)
+            }
+            if let file {
+                return try materializeTempFile(from: file, customFilename: customFilename)
+            }
+            throw OUTShortcutError.missingInput
+
         case .latestDownloaded:
             return try resolveLatest(preferDownloaded: true)
 
@@ -348,6 +494,9 @@ private enum OUTShortcutHelper {
             if let sourceURL {
                 return try await materializeFromURL(sourceURL, customFilename: customFilename)
             }
+            if let directInputText, !directInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return try await materializeFromActionText(directInputText, customFilename: customFilename)
+            }
             if let file {
                 return try materializeTempFile(from: file, customFilename: customFilename)
             }
@@ -356,6 +505,9 @@ private enum OUTShortcutHelper {
         case .auto:
             if let file {
                 return try materializeTempFile(from: file, customFilename: customFilename)
+            }
+            if let directInputText, !directInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return try await materializeFromActionText(directInputText, customFilename: customFilename)
             }
             if let resolved = try resolveVault(vaultFile) {
                 return resolved
@@ -377,25 +529,31 @@ private enum OUTShortcutHelper {
 struct UploadFileToFTPIntent: AppIntent {
     static var title: LocalizedStringResource = "Envoyer un fichier en FTP"
     static var description = IntentDescription(
-        "Envoie un fichier vers un serveur FTP depuis Fichiers iPhone, le Coffre OUT, le dernier fichier téléchargé, une URL ou l'action précédente (ex. Obtenir le contenu de l'URL).",
+        "Envoie vers un serveur FTP un fichier depuis Fichiers iPhone, une variable / action précédente (Contenu de l'URL, Texte, Photo), le Coffre OUT ou le dernier téléchargement.",
         categoryName: "FTP"
     )
     static var openAppWhenRun: Bool = false
 
     @Parameter(
+        title: "Fichier (Fichiers / action auto)",
+        description: "Sélectionner dans Fichiers iPhone, ou recevoir l'action précédente (ou bascule Source sur Variable / Texte / Action).",
+        supportedTypeIdentifiers: ["public.item", "public.data", "public.content"],
+        inputConnectionBehavior: .connectToPreviousIntentResult
+    )
+    var file: IntentFile?
+
+    @Parameter(
         title: "Source",
-        description: "Mode d'entrée : Fichiers/variable automatique, dernier fichier téléchargé, Coffre OUT ou URL.",
+        description: "Choisis entre Fichiers, Variable / Texte / Action, Contenu d'une URL, Coffre OUT ou Dernier fichier téléchargé.",
         default: .auto
     )
     var inputMode: OUTUploadInputSource
 
     @Parameter(
-        title: "Fichier (Fichiers / action précédente)",
-        description: "Sélectionner dans Fichiers iPhone, ou recevoir « Obtenir le contenu de l'URL » / une variable magique.",
-        supportedTypeIdentifiers: ["public.item", "public.data", "public.content"],
-        inputConnectionBehavior: .connectToPreviousIntentResult
+        title: "Variable / Texte / Lien d'action",
+        description: "Touchez pour choisir directement une variable Raccourcis, du texte/JSON ou coller un lien HTTP/HTTPS."
     )
-    var file: IntentFile?
+    var directInputText: String?
 
     @Parameter(
         title: "Fichier du Coffre OUT",
@@ -410,16 +568,31 @@ struct UploadFileToFTPIntent: AppIntent {
     var sourceURL: URL?
 
     @Parameter(
-        title: "Nom du fichier sur le serveur (optionnel)",
-        description: "Permet de renommer le fichier envoyé (utile après Contenu de l'URL)."
-    )
-    var customFilename: String?
-
-    @Parameter(
         title: "Dossier FTP cible",
-        default: "/"
+        description: "Liste les dossiers du serveur FTP et ceux visités dans OUT (ou relie l'action « Choisir un dossier FTP »).",
+        inputOptions: String.IntentInputOptions(
+            keyboardType: .asciiCapable,
+            capitalizationType: .none,
+            autocorrect: false,
+            smartQuotes: false,
+            smartDashes: false
+        ),
+        inputConnectionBehavior: .connectToPreviousIntentResult,
+        optionsProvider: FTPRemoteDirectoryOptionsProvider()
     )
     var remoteDirectory: String
+
+    @Parameter(
+        title: "Chemin FTP personnalisé (optionnel)",
+        description: "Si rempli, remplace « Dossier FTP cible » (ex. /nouveau_dossier/sous_dossier)."
+    )
+    var customRemoteDirectory: String?
+
+    @Parameter(
+        title: "Nom du fichier sur le serveur (optionnel)",
+        description: "Permet de renommer le fichier envoyé (utile après Contenu de l'URL ou Texte)."
+    )
+    var customFilename: String?
 
     @Parameter(
         title: "Serveur FTP favori",
@@ -427,10 +600,7 @@ struct UploadFileToFTPIntent: AppIntent {
     )
     var server: FTPServerShortcutEntity?
 
-    @Parameter(
-        title: "Hôte (optionnel)",
-        description: "Adresse IP ou nom d'hôte si tu ne passes pas par un favori."
-    )
+    @Parameter(title: "Hôte (optionnel)")
     var host: String?
 
     @Parameter(title: "Port (optionnel)")
@@ -444,8 +614,31 @@ struct UploadFileToFTPIntent: AppIntent {
 
     static var parameterSummary: some ParameterSummary {
         Switch(\.$inputMode) {
+            Case(.actionOrVariable) {
+                Summary("Envoyer \(\.$directInputText) via \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
+                    \.$customFilename
+                    \.$server
+                    \.$host
+                    \.$port
+                    \.$username
+                    \.$password
+                }
+            }
+            Case(.directURL) {
+                Summary("Envoyer \(\.$sourceURL) via \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
+                    \.$customFilename
+                    \.$server
+                    \.$host
+                    \.$port
+                    \.$username
+                    \.$password
+                }
+            }
             Case(.latestDownloaded) {
                 Summary("Envoyer \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
                     \.$customFilename
                     \.$server
                     \.$host
@@ -456,6 +649,7 @@ struct UploadFileToFTPIntent: AppIntent {
             }
             Case(.latestVaultFile) {
                 Summary("Envoyer \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
                     \.$customFilename
                     \.$server
                     \.$host
@@ -465,17 +659,8 @@ struct UploadFileToFTPIntent: AppIntent {
                 }
             }
             Case(.vaultFile) {
-                Summary("Envoyer \(\.$vaultFile) (\(\.$inputMode)) vers \(\.$remoteDirectory)") {
-                    \.$customFilename
-                    \.$server
-                    \.$host
-                    \.$port
-                    \.$username
-                    \.$password
-                }
-            }
-            Case(.directURL) {
-                Summary("Envoyer le contenu de \(\.$sourceURL) (\(\.$inputMode)) vers \(\.$remoteDirectory)") {
+                Summary("Envoyer \(\.$vaultFile) via \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
                     \.$customFilename
                     \.$server
                     \.$host
@@ -485,8 +670,9 @@ struct UploadFileToFTPIntent: AppIntent {
                 }
             }
             DefaultCase {
-                Summary("Envoyer \(\.$file) vers \(\.$remoteDirectory)") {
-                    \.$inputMode
+                Summary("Envoyer \(\.$file) via \(\.$inputMode) vers \(\.$remoteDirectory)") {
+                    \.$customRemoteDirectory
+                    \.$directInputText
                     \.$vaultFile
                     \.$sourceURL
                     \.$customFilename
@@ -512,6 +698,7 @@ struct UploadFileToFTPIntent: AppIntent {
         let prepared = try await OUTShortcutHelper.resolveUploadInput(
             mode: inputMode,
             file: file,
+            directInputText: directInputText,
             vaultFile: vaultFile,
             sourceURL: sourceURL,
             customFilename: customFilename
@@ -522,7 +709,12 @@ struct UploadFileToFTPIntent: AppIntent {
             }
         }
 
-        let targetDir = FTPListingParser.normalizePath(remoteDirectory.isEmpty ? "/" : remoteDirectory)
+        let targetDir = OUTShortcutHelper.resolveDestinationDirectory(
+            primary: remoteDirectory,
+            customOverride: customRemoteDirectory
+        )
+        FTPFolderHistoryStore.recordFolder(targetDir)
+
         let remoteDest = FTPListingParser.joinPath(targetDir, prepared.remoteFilename)
         let totalSize = (try? prepared.localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
 
@@ -549,7 +741,116 @@ struct UploadFileToFTPIntent: AppIntent {
     }
 }
 
-// MARK: - 2. Télécharger depuis FTP
+// MARK: - 2. Choisir un dossier FTP (récupère le chemin exact du serveur)
+
+struct PickFTPFolderIntent: AppIntent {
+    static var title: LocalizedStringResource = "Choisir un dossier FTP"
+    static var description = IntentDescription(
+        "Parcourt les dossiers réels de votre serveur FTP et retourne le chemin exact du dossier choisi (ex. /jeux/3ds) pour le brancher dans « vers ».",
+        categoryName: "FTP"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(
+        title: "Dossier de départ",
+        description: "Racine ou dossier parent à explorer.",
+        inputOptions: String.IntentInputOptions(
+            keyboardType: .asciiCapable,
+            capitalizationType: .none,
+            autocorrect: false,
+            smartQuotes: false,
+            smartDashes: false
+        ),
+        optionsProvider: FTPRemoteDirectoryOptionsProvider()
+    )
+    var baseDirectory: String
+
+    @Parameter(
+        title: "Inclure les sous-dossiers",
+        default: true
+    )
+    var includeSubfolders: Bool
+
+    @Parameter(
+        title: "Dossier choisi",
+        description: "Laissez vide pour afficher le menu interactif des dossiers du serveur."
+    )
+    var selectedFolder: String?
+
+    @Parameter(title: "Serveur favori")
+    var server: FTPServerShortcutEntity?
+
+    @Parameter(title: "Hôte (optionnel)")
+    var host: String?
+
+    @Parameter(title: "Port (optionnel)")
+    var port: Int?
+
+    @Parameter(title: "Utilisateur (optionnel)")
+    var username: String?
+
+    @Parameter(title: "Mot de passe (optionnel)")
+    var password: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Choisir un dossier FTP dans \(\.$baseDirectory)") {
+            \.$includeSubfolders
+            \.$selectedFolder
+            \.$server
+            \.$host
+            \.$port
+            \.$username
+            \.$password
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        if let manual = selectedFolder?.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty {
+            let norm = FTPListingParser.normalizePath(manual)
+            FTPFolderHistoryStore.recordFolder(norm)
+            return .result(value: norm, dialog: IntentDialog("Dossier sélectionné : \(norm)"))
+        }
+
+        let profile = try OUTShortcutHelper.resolveServerProfile(
+            server: server,
+            host: host,
+            port: port,
+            username: username,
+            password: password
+        )
+
+        let discovered = try await OUTShortcutHelper.discoverRemoteFolders(
+            profile: profile,
+            baseDirectory: baseDirectory,
+            includeSubfolders: includeSubfolders,
+            maxSubfolderScans: 12
+        )
+        guard !discovered.isEmpty else {
+            throw OUTShortcutError.noRemoteFoldersFound
+        }
+
+        FTPFolderHistoryStore.recordFolder(baseDirectory, subdirectories: discovered)
+
+        let chosen: String
+        if discovered.count == 1 {
+            chosen = discovered[0]
+        } else {
+            chosen = try await $selectedFolder.requestDisambiguation(
+                among: discovered,
+                dialog: IntentDialog("Choisis le dossier FTP sur \(profile.host)")
+            )
+        }
+
+        let finalPath = FTPListingParser.normalizePath(chosen)
+        FTPFolderHistoryStore.recordFolder(finalPath)
+        return .result(
+            value: finalPath,
+            dialog: IntentDialog("Dossier sélectionné : \(finalPath)")
+        )
+    }
+}
+
+// MARK: - 3. Télécharger depuis FTP
 
 struct DownloadFileFromFTPIntent: AppIntent {
     static var title: LocalizedStringResource = "Télécharger depuis FTP"
@@ -657,7 +958,7 @@ struct DownloadFileFromFTPIntent: AppIntent {
     }
 }
 
-// MARK: - 3. Obtenir un fichier du Coffre OUT (ou dernier téléchargement)
+// MARK: - 4. Obtenir un fichier du Coffre OUT (ou dernier téléchargement)
 
 struct GetOUTVaultFileIntent: AppIntent {
     static var title: LocalizedStringResource = "Obtenir un fichier OUT"
@@ -723,19 +1024,26 @@ struct GetOUTVaultFileIntent: AppIntent {
     }
 }
 
-// MARK: - 4. Lister un dossier FTP
+// MARK: - 5. Lister un dossier FTP
 
 struct ListFTPDirectoryIntent: AppIntent {
     static var title: LocalizedStringResource = "Lister un dossier FTP"
     static var description = IntentDescription(
-        "Retourne la liste des fichiers et dossiers présents dans un répertoire FTP.",
+        "Retourne les fichiers ou les chemins des sous-dossiers présents dans un répertoire FTP.",
         categoryName: "FTP"
     )
     static var openAppWhenRun: Bool = false
 
     @Parameter(
         title: "Dossier FTP",
-        default: "/"
+        inputOptions: String.IntentInputOptions(
+            keyboardType: .asciiCapable,
+            capitalizationType: .none,
+            autocorrect: false,
+            smartQuotes: false,
+            smartDashes: false
+        ),
+        optionsProvider: FTPRemoteDirectoryOptionsProvider()
     )
     var remoteDirectory: String
 
@@ -744,6 +1052,18 @@ struct ListFTPDirectoryIntent: AppIntent {
         default: false
     )
     var filesOnly: Bool
+
+    @Parameter(
+        title: "Dossiers uniquement",
+        default: false
+    )
+    var foldersOnly: Bool
+
+    @Parameter(
+        title: "Chemins complets (/...)",
+        default: false
+    )
+    var fullPaths: Bool
 
     @Parameter(title: "Serveur favori")
     var server: FTPServerShortcutEntity?
@@ -762,7 +1082,9 @@ struct ListFTPDirectoryIntent: AppIntent {
 
     static var parameterSummary: some ParameterSummary {
         Summary("Lister \(\.$remoteDirectory) en FTP") {
+            \.$foldersOnly
             \.$filesOnly
+            \.$fullPaths
             \.$server
             \.$host
             \.$port
@@ -794,19 +1116,31 @@ struct ListFTPDirectoryIntent: AppIntent {
             throw error
         }
 
-        let filtered = listing.items.filter { !filesOnly || !$0.isDirectory }
-        let names = filtered.map { item in
-            item.isDirectory ? "\(item.name)/" : item.name
+        FTPFolderHistoryStore.recordFolder(
+            listing.resolvedPath,
+            subdirectories: listing.items.filter(\.isDirectory).map(\.fullPath)
+        )
+
+        let filtered = listing.items.filter { item in
+            if foldersOnly { return item.isDirectory }
+            if filesOnly { return !item.isDirectory }
+            return true
+        }
+        let results = filtered.map { item in
+            if fullPaths {
+                return FTPListingParser.normalizePath(item.fullPath)
+            }
+            return item.isDirectory ? "\(item.name)/" : item.name
         }
 
         return .result(
-            value: names,
-            dialog: IntentDialog("\(names.count) élément(s) dans \(listing.resolvedPath).")
+            value: results,
+            dialog: IntentDialog("\(results.count) élément(s) dans \(listing.resolvedPath).")
         )
     }
 }
 
-// MARK: - 5. Supprimer un élément FTP
+// MARK: - 6. Supprimer un élément FTP
 
 struct DeleteRemoteFTPItemIntent: AppIntent {
     static var title: LocalizedStringResource = "Supprimer un élément FTP"
@@ -889,7 +1223,7 @@ struct DeleteRemoteFTPItemIntent: AppIntent {
     }
 }
 
-// MARK: - 6. Tester un serveur IP & Port
+// MARK: - 7. Tester un serveur IP & Port
 
 struct TestTCPPortIntent: AppIntent {
     static var title: LocalizedStringResource = "Tester un serveur IP & Port"
@@ -948,7 +1282,7 @@ struct TestTCPPortIntent: AppIntent {
     }
 }
 
-// MARK: - 7. Enregistrer dans Coffre OUT
+// MARK: - 8. Enregistrer dans Coffre OUT
 
 struct SaveToOUTVaultIntent: AppIntent {
     static var title: LocalizedStringResource = "Enregistrer dans Coffre OUT"
@@ -1042,6 +1376,13 @@ struct OUTAppShortcutsProvider: AppShortcutsProvider {
             phrases: [
                 "Envoyer un fichier FTP avec \(.applicationName)",
                 "Envoyer sur FTP via \(.applicationName)"
+            ]
+        )
+        AppShortcut(
+            intent: PickFTPFolderIntent(),
+            phrases: [
+                "Choisir un dossier FTP avec \(.applicationName)",
+                "Dossier FTP dans \(.applicationName)"
             ]
         )
         AppShortcut(
