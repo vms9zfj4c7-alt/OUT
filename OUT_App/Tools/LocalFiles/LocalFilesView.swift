@@ -49,6 +49,7 @@ struct LocalFilesView: View {
                                         ftpViewModel.uploadLocalFileItem(item)
                                     }
                                 )
+                                .listRowInsets(EdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14))
                                 .swipeActions(edge: .trailing) {
                                     Button("Supprimer", role: .destructive) {
                                         itemToDelete = item
@@ -108,18 +109,7 @@ struct LocalFilesView: View {
             .clipped()
             .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentFolderPath)
             .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    if let notice = viewModel.statusNotice {
-                        OUTNoticeToast(message: notice) {
-                            viewModel.statusNotice = nil
-                        }
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-
-                    FTPTransferProgressBanner(transferState: ftpViewModel.transferState) {
-                        ftpViewModel.cancelActiveTransfer()
-                    }
-
+                if viewModel.pathBreadcrumbs.count > 1 {
                     OUTBreadcrumbBar(
                         items: viewModel.pathBreadcrumbs.map {
                             OUTBreadcrumbItem(
@@ -131,18 +121,21 @@ struct LocalFilesView: View {
                     ) { selected in
                         viewModel.navigate(to: URL(fileURLWithPath: selected.id))
                     }
-
-                    Divider()
-                        .opacity(0.6)
                 }
-                .background(.bar)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                let bottomClearance: CGFloat = (ftpViewModel.hasActiveTransfer ? 84 : 0) + ((viewModel.statusNotice ?? ftpViewModel.statusNotice) != nil ? 58 : 0)
+                if bottomClearance > 0 {
+                    Color.clear
+                        .frame(height: bottomClearance)
+                        .allowsHitTesting(false)
+                }
             }
             .searchable(
                 text: $viewModel.searchText,
                 placement: .navigationBarDrawer(displayMode: .automatic),
                 prompt: "Rechercher un fichier local..."
             )
-            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.statusNotice != nil)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Fichiers")
             .navigationBarTitleDisplayMode(.inline)
@@ -321,8 +314,8 @@ private struct LocalFileRowView: View {
                     OUTFileThumbnail(
                         fileExtension: item.fileExtension,
                         isDirectory: item.isDirectory,
-                        size: 40,
-                        cornerRadius: 10
+                        size: 36,
+                        cornerRadius: 9
                     )
 
                     VStack(alignment: .leading, spacing: 3) {

@@ -36,6 +36,8 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var isDeletingRemote: Bool = false
     @Published var isSelectionMode: Bool = false
     @Published var selectedItemIDs: Set<String> = []
+    @Published var pendingDeletionItems: [FTPItem] = []
+    @Published private(set) var hasActiveTransfer: Bool = false
     let transferState = FTPTransferState()
     @Published private(set) var lastDownloadedFile: PreviewFileItem?
     @Published var previewItem: PreviewFileItem?
@@ -117,6 +119,7 @@ final class FTPViewModel: ObservableObject {
     func exitSelectionMode() {
         isSelectionMode = false
         selectedItemIDs.removeAll()
+        pendingDeletionItems = []
     }
 
     func toggleSelection(for item: FTPItem) {
@@ -141,9 +144,21 @@ final class FTPViewModel: ObservableObject {
         guard total > 0 else { return "" }
         let dirs = displayedItems.filter(\.isDirectory).count
         let files = total - dirs
+        let knownBytes = displayedItems.reduce(Int64(0)) { acc, item in
+            acc + (item.isDirectory ? 0 : (item.size ?? 0))
+        }
         var parts: [String] = []
-        if dirs > 0 { parts.append("\(dirs) dossier\(dirs > 1 ? "s" : "")") }
-        if files > 0 { parts.append("\(files) fichier\(files > 1 ? "s" : "")") }
+        if dirs > 0 && files > 0 {
+            parts.append("\(dirs) doss.")
+            parts.append("\(files) fich.")
+        } else if dirs > 0 {
+            parts.append("\(dirs) dossier\(dirs > 1 ? "s" : "")")
+        } else {
+            parts.append("\(files) fichier\(files > 1 ? "s" : "")")
+        }
+        if knownBytes > 0 {
+            parts.append(OUTFormatters.formatSize(knownBytes))
+        }
         return parts.joined(separator: " • ")
     }
 
@@ -309,6 +324,7 @@ final class FTPViewModel: ObservableObject {
         isDeletingRemote = false
         isSelectionMode = false
         selectedItemIDs.removeAll()
+        pendingDeletionItems = []
 
         Task {
             await ftpClient.disconnect()
@@ -340,6 +356,7 @@ final class FTPViewModel: ObservableObject {
         let oldPath = FTPListingParser.normalizePath(currentPath)
         isSelectionMode = false
         selectedItemIDs.removeAll()
+        pendingDeletionItems = []
         navigationTask?.cancel()
         recursiveSearchTask?.cancel()
         isSearchingRecursive = false
@@ -743,6 +760,9 @@ final class FTPViewModel: ObservableObject {
         }
         transferState.task = task
         let isActive = (task != nil)
+        if hasActiveTransfer != isActive {
+            hasActiveTransfer = isActive
+        }
         UIApplication.shared.isIdleTimerDisabled = isActive
         if isActive {
             if backgroundTaskID == .invalid {

@@ -95,6 +95,14 @@ struct OutilsHomeView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("OUT")
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                let bottomClearance: CGFloat = (ftpViewModel.hasActiveTransfer ? 84 : 0) + (ftpViewModel.statusNotice != nil ? 58 : 0)
+                if bottomClearance > 0 {
+                    Color.clear
+                        .frame(height: bottomClearance)
+                        .allowsHitTesting(false)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

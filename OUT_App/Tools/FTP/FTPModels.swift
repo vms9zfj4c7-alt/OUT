@@ -229,10 +229,43 @@ struct FTPTransferTask: Identifiable, Equatable {
         return min(max(Double(bytesTransferred) / Double(totalBytes), 0.0), 1.0)
     }
 
+    var progressPercent: Int? {
+        guard let progress else { return nil }
+        return min(max(Int((progress * 100.0).rounded()), 0), 100)
+    }
+
+    var compactMetricsText: String {
+        if totalBytes == nil && filename.hasPrefix("Préparation") {
+            return "Extraction depuis la photothèque..."
+        }
+        var parts: [String] = []
+        if let totalBytes, totalBytes > 0 {
+            parts.append("\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes))")
+        } else {
+            parts.append("\(direction.label) • \(OUTFormatters.formatSize(bytesTransferred))")
+        }
+
+        let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
+        if !speedStr.isEmpty {
+            parts.append(speedStr)
+            if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
+                let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
+                if etaSec >= 60 {
+                    parts.append("\(etaSec / 60)m \(etaSec % 60)s")
+                } else if etaSec > 0 {
+                    parts.append("\(etaSec)s")
+                }
+            }
+        } else if totalBytes != nil {
+            parts.insert(direction.label, at: 0)
+        }
+        return parts.joined(separator: " • ")
+    }
+
     var progressPrimaryText: String {
         if let totalBytes, totalBytes > 0 {
-            let pct = Int(((Double(bytesTransferred) / Double(totalBytes)) * 100.0).rounded())
-            return "\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(min(max(pct, 0), 100))%)"
+            let pct = progressPercent ?? 0
+            return "\(OUTFormatters.formatSize(bytesTransferred)) / \(OUTFormatters.formatSize(totalBytes)) (\(pct)%)"
         }
         return "\(direction.label) • \(OUTFormatters.formatSize(bytesTransferred))"
     }

@@ -212,6 +212,53 @@ extension View {
     func appleGroupedCard(cornerRadius: CGFloat = 18) -> some View {
         modifier(AppleGroupedCardModifier(cornerRadius: cornerRadius))
     }
+
+    func outGlassFloatingSurface(cornerRadius: CGFloat = 20, tint: Color? = nil) -> some View {
+        modifier(OUTGlassFloatingSurfaceModifier(cornerRadius: cornerRadius, tint: tint))
+    }
+}
+
+/// Surface flottante verre dépoli façon lecteur iOS pour cartes et bannières en bas d'écran.
+struct OUTGlassFloatingSurfaceModifier: ViewModifier {
+    var cornerRadius: CGFloat = 20
+    var tint: Color? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    func body(content: Content) -> some View {
+        let highContrast = (colorContrast == .increased)
+
+        content
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(.regularMaterial)
+                    if let tint {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(tint.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? (highContrast ? 0.28 : 0.16) : 0.65),
+                                Color.primary.opacity(colorScheme == .dark ? (highContrast ? 0.18 : 0.07) : 0.08)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: highContrast ? 1.1 : 0.75
+                    )
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.13),
+                radius: 14,
+                y: 5
+            )
+    }
 }
 
 /// Direction de navigation entre dossiers pour les transitions animées.
@@ -266,7 +313,7 @@ struct OUTBreadcrumbItem: Identifiable, Equatable {
     let isRoot: Bool
 }
 
-/// Fil d'Ariane horizontal avec défilement automatique vers le dossier actif.
+/// Fil d'Ariane horizontal compact avec défilement automatique vers le dossier actif.
 struct OUTBreadcrumbBar: View {
     let items: [OUTBreadcrumbItem]
     let onSelect: (OUTBreadcrumbItem) -> Void
@@ -275,12 +322,12 @@ struct OUTBreadcrumbBar: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                         let isLast = (idx == items.count - 1)
                         if idx > 0 {
                             Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.tertiary)
                         }
                         Button {
@@ -291,14 +338,14 @@ struct OUTBreadcrumbBar: View {
                             HStack(spacing: 4) {
                                 if item.isRoot {
                                     Image(systemName: "externaldrive.fill")
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                 }
                                 Text(item.title)
                                     .lineLimit(1)
                             }
                             .font(.caption.weight(isLast ? .semibold : .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
                             .background(
                                 Capsule()
                                     .fill(isLast ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
@@ -310,7 +357,12 @@ struct OUTBreadcrumbBar: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                .padding(.vertical, 5)
+            }
+            .background(.ultraThinMaterial)
+            .background(Color(.systemGroupedBackground).opacity(0.65))
+            .overlay(alignment: .bottom) {
+                Divider().opacity(0.35)
             }
             .onAppear {
                 scrollToLast(proxy: proxy, animated: false)
@@ -323,12 +375,12 @@ struct OUTBreadcrumbBar: View {
 
     private func scrollToLast(proxy: ScrollViewProxy, animated: Bool) {
         guard let lastID = items.last?.id else { return }
-        if animated {
-            withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
-                proxy.scrollTo(lastID, anchor: .trailing)
-            }
-        } else {
-            DispatchQueue.main.async {
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(lastID, anchor: .trailing)
+                }
+            } else {
                 proxy.scrollTo(lastID, anchor: .trailing)
             }
         }
@@ -403,7 +455,7 @@ struct OUTNoticeAction: Identifiable {
     let action: () -> Void
 }
 
-/// Bannière de confirmation soignée et discrète avec boutons d'action intégrés.
+/// Bannière flottante de confirmation avec surface verre dépoli et actions intégrées.
 struct OUTNoticeToast: View {
     let message: String
     var actions: [OUTNoticeAction] = []
@@ -418,6 +470,7 @@ struct OUTNoticeToast: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .truncationMode(.middle)
             Spacer(minLength: 4)
             ForEach(actions) { act in
                 Button(act.title) {
@@ -427,21 +480,27 @@ struct OUTNoticeToast: View {
                 .font(.caption2.weight(.bold))
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(Color.teal.opacity(0.16))
+                .background(Color.teal.opacity(0.18))
                 .foregroundStyle(.teal)
                 .clipShape(Capsule())
+                .buttonStyle(.plain)
             }
-            Button(action: onDismiss) {
+            Button(action: {
+                AppHaptics.light()
+                onDismiss()
+            }) {
                 Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.secondary)
-                    .padding(4)
+                    .frame(width: 24, height: 24)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Fermer la notification")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .appleGroupedCard(cornerRadius: 14)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
+        .outGlassFloatingSurface(cornerRadius: 16, tint: .teal)
     }
 }

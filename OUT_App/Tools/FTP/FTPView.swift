@@ -7,7 +7,6 @@ struct FTPView: View {
     @ObservedObject var viewModel: FTPViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var localFilesService: LocalFilesService
-    let onOpenLocalFiles: () -> Void
 
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
@@ -20,7 +19,6 @@ struct FTPView: View {
     @State private var newFolderName = ""
     @State private var itemToRename: FTPItem?
     @State private var renameText = ""
-    @State private var itemsToDelete: [FTPItem] = []
     @State private var detailItem: FTPItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -30,17 +28,9 @@ struct FTPView: View {
                 if viewModel.isConnected {
                     connectedExplorerContent
                 } else {
-                    VStack(spacing: 0) {
-                        if let notice = viewModel.statusNotice {
-                            statusNoticeBanner(notice)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        }
-
-                        disconnectedConnectForm
-                    }
+                    disconnectedConnectForm
                 }
             }
-            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.statusNotice != nil)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(viewModel.explorerNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -274,14 +264,14 @@ struct FTPView: View {
                 .alert(
                     "Confirmer la suppression",
                     isPresented: Binding(
-                        get: { !itemsToDelete.isEmpty },
-                        set: { if !$0 { itemsToDelete = [] } }
+                        get: { !viewModel.pendingDeletionItems.isEmpty },
+                        set: { if !$0 { viewModel.pendingDeletionItems = [] } }
                     )
                 ) {
-                    Button("Annuler", role: .cancel) { itemsToDelete = [] }
+                    Button("Annuler", role: .cancel) { viewModel.pendingDeletionItems = [] }
                     Button("Supprimer", role: .destructive) {
-                        let targets = itemsToDelete
-                        itemsToDelete = []
+                        let targets = viewModel.pendingDeletionItems
+                        viewModel.pendingDeletionItems = []
                         viewModel.deleteItems(targets)
                     }
                 } message: {
@@ -315,13 +305,14 @@ struct FTPView: View {
     }
 
     private var deleteConfirmationMessage: String {
-        if itemsToDelete.count == 1, let single = itemsToDelete.first {
+        let targets = viewModel.pendingDeletionItems
+        if targets.count == 1, let single = targets.first {
             if single.isDirectory {
                 return "Supprimer définitivement le dossier « \(single.name) » et tout son contenu sur le serveur FTP ?"
             }
             return "Supprimer définitivement « \(single.name) » sur le serveur FTP ?"
         }
-        return "Supprimer définitivement \(itemsToDelete.count) éléments sur le serveur FTP ?"
+        return "Supprimer définitivement \(targets.count) éléments sur le serveur FTP ?"
     }
 
     // MARK: - Vue non connectée (Apple Grouped Form propre et épuré)
@@ -550,6 +541,14 @@ struct FTPView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            let bottomClearance: CGFloat = (viewModel.hasActiveTransfer ? 84 : 0) + (viewModel.statusNotice != nil ? 58 : 0)
+            if bottomClearance > 0 {
+                Color.clear
+                    .frame(height: bottomClearance)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func portPresetChip(_ port: Int) -> some View {
@@ -638,7 +637,7 @@ struct FTPView: View {
                             .swipeActions(edge: .trailing) {
                                 if !viewModel.isSelectionMode {
                                     Button("Supprimer", role: .destructive) {
-                                        itemsToDelete = [item]
+                                        viewModel.pendingDeletionItems = [item]
                                     }
                                     Button("Renommer") {
                                         renameText = item.name
@@ -647,6 +646,7 @@ struct FTPView: View {
                                     .tint(.orange)
                                 }
                             }
+                            .listRowInsets(EdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14))
                             .contextMenu {
                                 if !viewModel.isSelectionMode {
                                     if item.isDirectory {
@@ -679,7 +679,7 @@ struct FTPView: View {
                                         Label("Renommer", systemImage: "pencil")
                                     }
                                     Button(role: .destructive) {
-                                        itemsToDelete = [item]
+                                        viewModel.pendingDeletionItems = [item]
                                     } label: {
                                         Label("Supprimer sur le serveur", systemImage: "trash")
                                     }
@@ -713,16 +713,7 @@ struct FTPView: View {
         .clipped()
         .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentPath)
         .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if let notice = viewModel.statusNotice {
-                    statusNoticeBanner(notice)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                FTPTransferProgressBanner(transferState: viewModel.transferState) {
-                    viewModel.cancelActiveTransfer()
-                }
-
+            if viewModel.pathBreadcrumbs.count > 1 {
                 OUTBreadcrumbBar(
                     items: viewModel.pathBreadcrumbs.map {
                         OUTBreadcrumbItem(id: $0.path, title: $0.name, isRoot: $0.path == "/")
@@ -730,40 +721,17 @@ struct FTPView: View {
                 ) { selected in
                     viewModel.navigate(to: selected.id)
                 }
-
-                Divider()
-                    .opacity(0.6)
             }
-            .background(.bar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if viewModel.isSelectionMode {
-                HStack(spacing: 12) {
-                    Text(
-                        viewModel.selectedItemIDs.isEmpty
-                            ? "Sélectionnez des fichiers"
-                            : "\(viewModel.selectedItemIDs.count) sélectionné(s)"
-                    )
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        AppHaptics.warning()
-                        itemsToDelete = viewModel.selectedItems
-                    } label: {
-                        Label("Supprimer", systemImage: "trash")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .disabled(viewModel.selectedItemIDs.isEmpty || viewModel.isDeletingRemote)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(.bar)
-                .overlay(alignment: .top) {
-                    Divider().opacity(0.6)
-                }
+            let bottomClearance: CGFloat =
+                (viewModel.hasActiveTransfer ? 84 : 0)
+                + (viewModel.statusNotice != nil ? 58 : 0)
+                + (viewModel.isSelectionMode ? 62 : 0)
+            if bottomClearance > 0 {
+                Color.clear
+                    .frame(height: bottomClearance)
+                    .allowsHitTesting(false)
             }
         }
         .searchable(
@@ -777,86 +745,129 @@ struct FTPView: View {
             }
         }
     }
-
-    // MARK: - Bandeaux retour & progression
-
-    private func statusNoticeBanner(_ notice: String) -> some View {
-        var actions: [OUTNoticeAction] = []
-        if let downloaded = viewModel.lastDownloadedFile, notice.hasPrefix("Récupéré") {
-            actions.append(OUTNoticeAction(title: "Aperçu") { viewModel.previewItem = downloaded })
-            actions.append(OUTNoticeAction(title: "Fichiers") {
-                viewModel.statusNotice = nil
-                onOpenLocalFiles()
-            })
-        }
-        return OUTNoticeToast(message: notice, actions: actions) {
-            viewModel.statusNotice = nil
-        }
-    }
-
 }
 
-struct FTPTransferProgressBanner: View {
+struct FTPTransferFloatingCard: View {
     @ObservedObject var transferState: FTPTransferState
+    var onTapBody: (() -> Void)? = nil
     let onCancel: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let task = transferState.task {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: task.direction == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+            let tint: Color = (task.direction == .upload) ? .blue : .teal
+            let iconName = (task.direction == .upload) ? "arrow.up" : "arrow.down"
 
-                    if let q = task.queueSummary {
-                        Text(q)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.16))
-                            .foregroundStyle(Color.accentColor)
-                            .clipShape(Capsule())
+            VStack(spacing: 8) {
+                HStack(spacing: 11) {
+                    HStack(spacing: 11) {
+                        ZStack {
+                            if let prog = task.progress {
+                                Circle()
+                                    .fill(tint.opacity(0.14))
+                                    .frame(width: 34, height: 34)
+                                Circle()
+                                    .stroke(tint.opacity(0.20), lineWidth: 2.5)
+                                    .frame(width: 34, height: 34)
+                                Circle()
+                                    .trim(from: 0, to: CGFloat(prog))
+                                    .stroke(tint, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                    .frame(width: 34, height: 34)
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(reduceMotion ? nil : .linear(duration: 0.16), value: prog)
+                                Image(systemName: iconName)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(tint)
+                            } else {
+                                Circle()
+                                    .fill(tint.opacity(0.14))
+                                    .frame(width: 34, height: 34)
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(tint)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                if let q = task.queueSummary {
+                                    Text(q)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .monospacedDigit()
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(tint.opacity(0.16))
+                                        .foregroundStyle(tint)
+                                        .clipShape(Capsule())
+                                }
+
+                                Text(task.filename)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Text(task.compactMetricsText)
+                                .font(.caption2.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let pct = task.progressPercent {
+                            Text("\(pct)%")
+                                .font(.caption.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(tint)
+                                .frame(minWidth: 34, alignment: .trailing)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if let onTapBody {
+                            AppHaptics.selection()
+                            onTapBody()
+                        }
                     }
 
-                    Text(task.filename)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer(minLength: 6)
-
-                    Button(action: onCancel) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.body.weight(.semibold))
+                    Button {
+                        AppHaptics.soft()
+                        onCancel()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Color(.tertiarySystemFill))
+                            .clipShape(Circle())
+                            .frame(width: 34, height: 34)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Annuler le transfert")
                 }
 
                 if let prog = task.progress {
-                    ProgressView(value: prog)
-                        .tint(.accentColor)
-                } else {
-                    ProgressView()
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.10))
+                            Capsule()
+                                .fill(tint)
+                                .frame(width: max(4, geo.size.width * CGFloat(prog)))
+                                .animation(reduceMotion ? nil : .linear(duration: 0.16), value: prog)
+                        }
+                    }
+                    .frame(height: 3.5)
                 }
-
-                HStack(spacing: 8) {
-                    Text(task.progressPrimaryText)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(task.progressSecondaryText)
-                        .lineLimit(1)
-                }
-                .font(.caption2.weight(.medium))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 13)
             .padding(.vertical, 10)
-            .appleGroupedCard(cornerRadius: 14)
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
+            .outGlassFloatingSurface(cornerRadius: 20, tint: tint)
         }
     }
 }
@@ -883,8 +894,8 @@ private struct FTPItemRowView: View {
                     OUTFileThumbnail(
                         fileExtension: item.fileExtension,
                         isDirectory: item.isDirectory,
-                        size: 40,
-                        cornerRadius: 10
+                        size: 36,
+                        cornerRadius: 9
                     )
 
                     VStack(alignment: .leading, spacing: 3) {
