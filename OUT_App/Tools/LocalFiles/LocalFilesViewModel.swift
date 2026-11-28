@@ -10,6 +10,8 @@ final class LocalFilesViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var sortOption: FTPSortOption = .name
     @Published private(set) var filteredItems: [LocalFileItem] = []
+    @Published private(set) var currentFolderPath: String
+    @Published private(set) var navigationDirection: OUTNavigationDirection = .forward
     @Published var previewItem: PreviewFileItem?
     @Published var statusNotice: String?
     @Published var errorMessage: String?
@@ -19,6 +21,7 @@ final class LocalFilesViewModel: ObservableObject {
 
     init(service: LocalFilesService) {
         self.service = service
+        self.currentFolderPath = service.currentDirectory.standardizedFileURL.path
 
         Publishers.CombineLatest3(service.$items, $searchText, $sortOption)
             .map { items, rawQuery, sort in
@@ -61,15 +64,24 @@ final class LocalFilesViewModel: ObservableObject {
 
     func refresh() {
         service.refresh()
+        currentFolderPath = service.currentDirectory.standardizedFileURL.path
     }
 
     func navigate(to url: URL) {
+        let oldDepth = service.currentDirectory.standardizedFileURL.pathComponents.count
+        let newDepth = url.standardizedFileURL.pathComponents.count
+        navigationDirection = (newDepth < oldDepth) ? .backward : .forward
+        searchText = ""
         service.navigate(to: url)
+        currentFolderPath = service.currentDirectory.standardizedFileURL.path
     }
 
     func openItem(_ item: LocalFileItem) {
         if item.isDirectory {
+            navigationDirection = .forward
+            searchText = ""
             service.enterDirectory(item)
+            currentFolderPath = service.currentDirectory.standardizedFileURL.path
         } else {
             let fileURLs = filteredItems.filter { !$0.isDirectory }.map(\.url)
             if let idx = fileURLs.firstIndex(of: item.url) {
@@ -81,7 +93,10 @@ final class LocalFilesViewModel: ObservableObject {
     }
 
     func goUp() {
+        navigationDirection = .backward
+        searchText = ""
         service.goUp()
+        currentFolderPath = service.currentDirectory.standardizedFileURL.path
     }
 
     func createFolder(named name: String) {

@@ -208,6 +208,28 @@ extension View {
     }
 }
 
+/// Direction de navigation entre dossiers pour les transitions animées.
+enum OUTNavigationDirection: Equatable {
+    case forward
+    case backward
+
+    func transition(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        switch self {
+        case .forward:
+            return .asymmetric(
+                insertion: .move(edge: .trailing).combined(with: .opacity),
+                removal: .move(edge: .leading).combined(with: .opacity)
+            )
+        case .backward:
+            return .asymmetric(
+                insertion: .move(edge: .leading).combined(with: .opacity),
+                removal: .move(edge: .trailing).combined(with: .opacity)
+            )
+        }
+    }
+}
+
 /// Vignette carrée arrondie homogène (SF Symbol + fond teinté + bordure fine) style Apple Fichiers.
 struct OUTFileThumbnail: View {
     let fileExtension: String
@@ -345,9 +367,9 @@ struct OUTEmptyStateView: View {
                     }
                     .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .padding(.top, 2)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity)

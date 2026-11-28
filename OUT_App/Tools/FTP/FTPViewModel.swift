@@ -25,6 +25,7 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var lastErrorIsLocalNetworkDenied: Bool = false
     @Published private(set) var connectionState: FTPConnectionState = .disconnected
     @Published private(set) var currentPath: String = "/"
+    @Published private(set) var navigationDirection: OUTNavigationDirection = .forward
     @Published private(set) var directoryItems: [FTPItem] = []
     @Published private(set) var recursiveSearchResults: [FTPItem] = []
     @Published private(set) var displayedItems: [FTPItem] = []
@@ -279,12 +280,32 @@ final class FTPViewModel: ObservableObject {
     func navigate(to path: String) {
         guard isConnected else { return }
         let normalized = FTPListingParser.normalizePath(path)
+        let oldPath = FTPListingParser.normalizePath(currentPath)
         navigationTask?.cancel()
         recursiveSearchTask?.cancel()
         isSearchingRecursive = false
         recursiveSearchResults = []
         if searchScope == .recursive {
             searchScope = .currentFolder
+        }
+        if normalized != oldPath {
+            let oldDepth = oldPath.split(separator: "/").count
+            let newDepth = normalized.split(separator: "/").count
+            navigationDirection = (newDepth < oldDepth) ? .backward : .forward
+            searchText = ""
+            currentPath = normalized
+            if case .connected(let h, _) = connectionState {
+                connectionState = .connected(host: h, path: normalized)
+            }
+            if let cached = directoryCache[normalized] {
+                directoryItems = cached
+                isLoadingDirectory = false
+                isRefreshingInBackground = true
+            } else {
+                directoryItems = []
+                isLoadingDirectory = true
+                isRefreshingInBackground = false
+            }
         }
         navigationTask = Task {
             await loadDirectory(path: normalized, forceRefresh: false)
