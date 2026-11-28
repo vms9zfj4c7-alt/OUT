@@ -354,10 +354,12 @@ struct OUTBreadcrumbBar: View {
                         }
                         .buttonStyle(.plain)
                         .id(item.id)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 5)
+                .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: items)
             }
             .background(.ultraThinMaterial)
             .background(Color(.systemGroupedBackground).opacity(0.65))

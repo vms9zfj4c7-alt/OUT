@@ -15,11 +15,13 @@ struct LocalFilesView: View {
     @State private var itemToRename: LocalFileItem?
     @State private var renameText = ""
     @State private var itemToDelete: LocalFileItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { scrollProxy in
-                List {
+            ZStack {
+                ScrollViewReader { scrollProxy in
+                    List {
                     Section {
                         if viewModel.filteredItems.isEmpty {
                             OUTEmptyStateView(
@@ -113,7 +115,20 @@ struct LocalFilesView: View {
                         }
                     }
                 }
+                }
+                .background(Color(.systemGroupedBackground))
+                .id(viewModel.currentFolderPath)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .push(from: viewModel.navigationDirection == .forward ? .trailing : .leading)
+                )
             }
+            .clipped()
+            .animation(
+                AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+                value: viewModel.currentFolderPath
+            )
             .safeAreaInset(edge: .top, spacing: 0) {
                 OUTBreadcrumbBar(
                     items: viewModel.pathBreadcrumbs.map {
@@ -142,17 +157,32 @@ struct LocalFilesView: View {
             .navigationTitle("Fichiers")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text(viewModel.isAtRoot ? "Fichiers" : URL(fileURLWithPath: viewModel.currentFolderPath).lastPathComponent)
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                        .animation(
+                            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+                            value: viewModel.currentFolderPath
+                        )
+                }
+
                 ToolbarItem(placement: .topBarLeading) {
-                    if !viewModel.isAtRoot {
-                        Button {
-                            AppHaptics.light()
-                            viewModel.goUp()
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.body.weight(.semibold))
-                        }
-                        .accessibilityLabel("Dossier parent")
+                    Button {
+                        AppHaptics.light()
+                        viewModel.goUp()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
                     }
+                    .accessibilityLabel("Dossier parent")
+                    .opacity(viewModel.isAtRoot ? 0 : 1)
+                    .scaleEffect(viewModel.isAtRoot ? 0.75 : 1)
+                    .allowsHitTesting(!viewModel.isAtRoot)
+                    .animation(
+                        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+                        value: viewModel.isAtRoot
+                    )
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {

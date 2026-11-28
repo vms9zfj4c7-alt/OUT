@@ -5,19 +5,20 @@ struct OUTFeatureNotesView: View {
     @Environment(\.dismiss) private var dismiss
 
     private struct FeatureEntry: Identifiable {
-        let id = UUID()
         let symbol: String
         let tint: Color
         let title: String
         let detail: String
+
+        var id: String { title }
     }
 
-    private let mainFeatures: [FeatureEntry] = [
+    private static let mainFeatures: [FeatureEntry] = [
         FeatureEntry(
             symbol: "arrow.up.arrow.down.circle.fill",
             tint: .blue,
             title: "Client FTP complet & rapide",
-            detail: "Connexion par IP/Port, favoris, mode passif, création/suppression de dossiers et fichiers, et recherche locale ou récursive."
+            detail: "Connexion par IP/Port, favoris, mode passif, création/suppression de dossiers et fichiers, copie de chemin et recherche locale ou récursive."
         ),
         FeatureEntry(
             symbol: "gauge.with.dots.needle.67percent",
@@ -29,7 +30,7 @@ struct OUTFeatureNotesView: View {
             symbol: "lock.rectangle.on.rectangle.fill",
             tint: .green,
             title: "Écran verrouillé & Dynamic Island (iOS 16.2+)",
-            detail: "Suit la progression, le débit et le temps restant du transfert FTP sans laisser l'application ouverte."
+            detail: "Suit la progression, le débit et le temps restant du transfert FTP sans laisser l'application ouverte, avec test intégré dans Outils."
         ),
         FeatureEntry(
             symbol: "folder.fill",
@@ -45,7 +46,7 @@ struct OUTFeatureNotesView: View {
         )
     ]
 
-    private let shortcutFeatures: [FeatureEntry] = [
+    private static let shortcutFeatures: [FeatureEntry] = [
         FeatureEntry(
             symbol: "arrow.up.doc.fill",
             tint: .orange,
@@ -79,32 +80,44 @@ struct OUTFeatureNotesView: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            ZStack {
+                Text("Fonctionnalités")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+
+                HStack {
+                    Spacer()
+                    Button("Fermer") {
+                        AppHaptics.light()
+                        dismiss()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(Color(.secondarySystemGroupedBackground))
+
+            Divider()
+
             List {
                 Section("Dans l'application OUT") {
-                    ForEach(mainFeatures) { item in
+                    ForEach(Self.mainFeatures) { item in
                         noteRow(item)
                     }
                 }
 
                 Section("Dans l'app Raccourcis d'Apple & Siri") {
-                    ForEach(shortcutFeatures) { item in
+                    ForEach(Self.shortcutFeatures) { item in
                         noteRow(item)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Fonctionnalités")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Fermer") {
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
         }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
     }
 
     private func noteRow(_ item: FeatureEntry) -> some View {

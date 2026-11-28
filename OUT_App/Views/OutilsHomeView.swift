@@ -7,6 +7,7 @@ struct OutilsHomeView: View {
     @ObservedObject var localNetworkManager: LocalNetworkManager
     let onOpenTab: (OUTTab) -> Void
     @State private var showFeatureNotes: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
@@ -61,6 +62,10 @@ struct OutilsHomeView: View {
                         }
                     }
                     .padding(.vertical, 6)
+                    .animation(
+                        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+                        value: "\(ftpViewModel.isConnected)|\(localNetworkManager.authState)"
+                    )
 
                     liveActivityStatusRow
                 } header: {
@@ -208,6 +213,10 @@ struct OutilsHomeView: View {
             }
         }
         .padding(.vertical, 6)
+        .animation(
+            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
+            value: diag
+        )
     }
 
     private var networkSubtitleText: String {
