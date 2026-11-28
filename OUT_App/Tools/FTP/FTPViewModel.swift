@@ -60,6 +60,8 @@ final class FTPViewModel: ObservableObject {
     private var directoryCache: [String: [FTPItem]] = [:]
     private var downloadedPreviewCache: [String: URL] = [:]
     private var transferEstimator = FTPAdaptiveTransferEstimator()
+    private let liveActivityManager = FTPLiveActivityManager()
+    private var isInBatchUpload = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var cancellables: Set<AnyCancellable> = []
 
@@ -314,6 +316,8 @@ final class FTPViewModel: ObservableObject {
         recursiveSearchTask = nil
         activeTransferToken?.cancel()
         activeTransferToken = nil
+        isInBatchUpload = false
+        liveActivityManager.handleTransferEnded(outcome: .cancelled)
         setActiveTransferTask(nil)
         activeProfileInSession = nil
         directoryCache.removeAll()
@@ -537,6 +541,7 @@ final class FTPViewModel: ObservableObject {
                     preferredFilename: item.name
                 )
                 self.downloadedPreviewCache[cacheKey] = savedURL
+                self.liveActivityManager.handleTransferEnded(outcome: .completed(summary: "Récupéré : \(savedURL.lastPathComponent)"))
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
                 let downloadedItem = PreviewFileItem(url: savedURL)
@@ -549,9 +554,14 @@ final class FTPViewModel: ObservableObject {
                 AppHaptics.success()
             } catch {
                 try? FileManager.default.removeItem(at: tempURL)
+                let cancelled = {
+                    if case FTPError.transferCancelled = error { return true }
+                    return false
+                }()
+                self.liveActivityManager.handleTransferEnded(outcome: cancelled ? .cancelled : .failed)
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
-                if case FTPError.transferCancelled = error {
+                if cancelled {
                     self.statusNotice = "Téléchargement annulé."
                 } else {
                     self.reportError(error)
@@ -604,6 +614,7 @@ final class FTPViewModel: ObservableObject {
         activeTransferToken = token
         let destFolder = currentPath
         statusNotice = nil
+        isInBatchUpload = true
 
         Task {
             var uploadedCount = 0
@@ -618,6 +629,7 @@ final class FTPViewModel: ObservableObject {
                         }
                     }
                 }
+                self.isInBatchUpload = false
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
             }
@@ -660,19 +672,27 @@ final class FTPViewModel: ObservableObject {
                 }
 
                 guard uploadedCount > 0 else {
+                    self.liveActivityManager.handleTransferEnded(outcome: .failed)
                     reportError(FTPError.fileAccessFailed("Impossible de lire les médias sélectionnés."))
                     AppHaptics.warning()
                     return
                 }
 
-                self.statusNotice = uploadedCount == 1
+                let finalNotice = uploadedCount == 1
                     ? "Envoyé : \(lastUploadedName)"
                     : "\(uploadedCount) fichiers envoyés sur FTP"
+                self.liveActivityManager.handleTransferEnded(outcome: .completed(summary: finalNotice))
+                self.statusNotice = finalNotice
                 AppHaptics.success()
                 self.directoryCache.removeValue(forKey: destFolder)
                 await self.loadDirectory(path: destFolder, forceRefresh: true)
             } catch {
-                if case FTPError.transferCancelled = error {
+                let cancelled = {
+                    if case FTPError.transferCancelled = error { return true }
+                    return false
+                }()
+                self.liveActivityManager.handleTransferEnded(outcome: cancelled ? .cancelled : .failed)
+                if cancelled {
                     self.statusNotice = uploadedCount > 0 ? "Envoi interrompu (\(uploadedCount)/\(sources.count))." : "Envoi annulé."
                 } else {
                     self.reportError(error)
@@ -770,11 +790,20 @@ final class FTPViewModel: ObservableObject {
         return displayName
     }
 
+    func handleScenePhase(_ phase: ScenePhase) {
+        liveActivityManager.handleScenePhaseChanged(phase)
+    }
+
     private func setActiveTransferTask(_ task: FTPTransferTask?) {
         if task == nil || transferState.task?.id != task?.id {
             transferEstimator.reset(startedAt: task?.startedAt ?? CFAbsoluteTimeGetCurrent())
         }
         transferState.task = task
+        liveActivityManager.handleTaskChanged(
+            task: task,
+            serverLabel: explorerHostLabel,
+            isBatchSession: isInBatchUpload
+        )
         let isActive = (task != nil)
         if hasActiveTransfer != isActive {
             hasActiveTransfer = isActive
@@ -817,6 +846,9 @@ final class FTPViewModel: ObservableObject {
                 self.transferState.task?.estimatedRemainingSeconds = estimate.etaSeconds
                 if let total {
                     self.transferState.task?.totalBytes = total
+                }
+                if let updated = self.transferState.task {
+                    self.liveActivityManager.handleProgressUpdate(task: updated, serverLabel: self.explorerHostLabel)
                 }
             }
         }

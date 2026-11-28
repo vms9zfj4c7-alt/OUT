@@ -6,6 +6,7 @@ struct OUTApp: App {
     @StateObject private var localNetworkManager: LocalNetworkManager
     @StateObject private var ftpViewModel: FTPViewModel
     @StateObject private var localFilesViewModel: LocalFilesViewModel
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let netManager = LocalNetworkManager()
@@ -27,6 +28,9 @@ struct OUTApp: App {
                 localFilesViewModel: localFilesViewModel,
                 localNetworkManager: localNetworkManager
             )
+            .onChange(of: scenePhase) { newPhase in
+                ftpViewModel.handleScenePhase(newPhase)
+            }
         }
     }
 }

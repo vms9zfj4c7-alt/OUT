@@ -9,11 +9,9 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    PRODUCT_BUNDLE_IDENTIFIER: com.out.app
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
-    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   configs:
     Release:
       SWIFT_COMPILATION_MODE: wholemodule
@@ -26,19 +24,28 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.out.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     sources:
       - path: OUT_App
         excludes:
           - "**/*.plist"
+      - path: OUT_Shared
     dependencies:
+      - target: OUTLiveActivity
       - sdk: Network.framework
       - sdk: QuickLook.framework
       - sdk: PhotosUI.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: ActivityKit.framework
+        weak: true
     info:
       path: Config/Info.plist
       properties:
         CFBundleDisplayName: OUT
+        NSSupportsLiveActivities: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
@@ -50,3 +57,27 @@ targets:
         NSBonjourServices:
           - _ftp._tcp
         NSPhotoLibraryUsageDescription: "OUT accède uniquement aux photos ou vidéos que vous choisissez pour les envoyer par FTP ou les enregistrer."
+
+  OUTLiveActivity:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.out.app.LiveActivity
+        SKIP_INSTALL: YES
+    sources:
+      - path: OUT_LiveActivity
+      - path: OUT_Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
+    info:
+      path: Config/LiveActivity-Info.plist
+      properties:
+        CFBundleDisplayName: OUT
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
