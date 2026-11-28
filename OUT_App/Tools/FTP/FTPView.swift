@@ -20,8 +20,6 @@ struct FTPView: View {
     @State private var itemToRename: FTPItem?
     @State private var renameText = ""
     @State private var detailItem: FTPItem?
-    @State private var searchJumpRequestID: Int = 0
-    @FocusState private var isSearchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -52,12 +50,10 @@ struct FTPView: View {
                             AppHaptics.light()
                             viewModel.goUp()
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "chevron.left")
-                                Text("Retour")
-                            }
-                            .font(.subheadline.weight(.medium))
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
                         }
+                        .accessibilityLabel("Dossier parent")
                     }
                 }
 
@@ -75,6 +71,19 @@ struct FTPView: View {
                                 }
                                 .font(.subheadline.weight(.semibold))
                             } else {
+                                Button {
+                                    AppHaptics.selection()
+                                    if viewModel.isSearchPresented && viewModel.searchText.isEmpty {
+                                        viewModel.closeSearch()
+                                    } else {
+                                        viewModel.openSearch()
+                                    }
+                                } label: {
+                                    Image(systemName: "magnifyingglass")
+                                        .foregroundStyle(viewModel.isSearchPresented ? Color.accentColor : .primary)
+                                }
+                                .accessibilityLabel("Rechercher")
+
                                 Menu {
                                     Button {
                                         DispatchQueue.main.async {
@@ -102,12 +111,6 @@ struct FTPView: View {
                                 }
 
                                 Menu {
-                                    Button {
-                                        AppHaptics.selection()
-                                        searchJumpRequestID += 1
-                                    } label: {
-                                        Label("Rechercher", systemImage: "magnifyingglass")
-                                    }
                                     if !viewModel.displayedItems.isEmpty {
                                         Button {
                                             AppHaptics.selection()
@@ -577,58 +580,39 @@ struct FTPView: View {
     // MARK: - Vue connectée (Explorateur Apple Fichiers)
 
     private var connectedExplorerContent: some View {
-        ZStack {
-            ScrollViewReader { scrollProxy in
-                List {
-                    Section {
-                        OUTInlineSearchBar(
-                            text: $viewModel.searchText,
-                            prompt: "Rechercher sur le serveur FTP...",
-                            isFocused: $isSearchFocused
-                        ) {
-                            Picker("Portée de recherche", selection: $viewModel.searchScope) {
-                                ForEach(FTPSearchScope.allCases) { scope in
-                                    Text(scope.title).tag(scope)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        .id("out_ftp_search_bar")
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                    }
-
+        ScrollViewReader { scrollProxy in
+            List {
+                Section {
                     if viewModel.displayedItems.isEmpty && (viewModel.isLoadingDirectory || viewModel.isSearchingRecursive) {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du dossier...")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 44)
-                    .listRowBackground(Color.clear)
-                } else if viewModel.displayedItems.isEmpty {
-                    let isSearching = !viewModel.searchText.isEmpty
-                    OUTEmptyStateView(
-                        symbol: isSearching ? "magnifyingglass" : "folder",
-                        symbolColor: isSearching ? .secondary : .accentColor,
-                        title: isSearching ? "Aucun résultat" : "Dossier vide",
-                        subtitle: isSearching
-                            ? "Aucun fichier ne correspond à « \(viewModel.searchText) »."
-                            : "Ce dossier ne contient aucun fichier pour le moment.",
-                        actionTitle: isSearching && viewModel.searchScope == .currentFolder
-                            ? "Chercher dans les sous-dossiers"
-                            : (!isSearching ? "Envoyer un fichier" : nil),
-                        actionSymbol: isSearching ? "magnifyingglass" : "arrow.up.doc",
-                        onAction: isSearching && viewModel.searchScope == .currentFolder
-                            ? { viewModel.searchScope = .recursive }
-                            : (!isSearching ? { showFileImporter = true } : nil)
-                    )
-                    .listRowBackground(Color.clear)
-                } else {
-                    Section {
+                        HStack(spacing: 10) {
+                            Spacer()
+                            ProgressView()
+                            Text(viewModel.isSearchingRecursive ? "Recherche dans les sous-dossiers..." : "Chargement du dossier...")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.vertical, 36)
+                        .listRowBackground(Color.clear)
+                    } else if viewModel.displayedItems.isEmpty {
+                        let isSearching = !viewModel.searchText.isEmpty
+                        OUTEmptyStateView(
+                            symbol: isSearching ? "magnifyingglass" : "folder",
+                            symbolColor: isSearching ? .secondary : .accentColor,
+                            title: isSearching ? "Aucun résultat" : "Dossier vide",
+                            subtitle: isSearching
+                                ? "Aucun fichier ne correspond à « \(viewModel.searchText) »."
+                                : "Ce dossier ne contient aucun fichier pour le moment.",
+                            actionTitle: isSearching && viewModel.searchScope == .currentFolder
+                                ? "Chercher dans les sous-dossiers"
+                                : (!isSearching ? "Envoyer un fichier" : nil),
+                            actionSymbol: isSearching ? "magnifyingglass" : "arrow.up.doc",
+                            onAction: isSearching && viewModel.searchScope == .currentFolder
+                                ? { viewModel.searchScope = .recursive }
+                                : (!isSearching ? { showFileImporter = true } : nil)
+                        )
+                        .listRowBackground(Color.clear)
+                    } else {
                         ForEach(viewModel.displayedItems) { item in
                             FTPItemRowView(
                                 item: item,
@@ -714,20 +698,21 @@ struct FTPView: View {
                                 }
                             }
                         }
-                    } header: {
-                        HStack(spacing: 8) {
-                            Text(viewModel.explorerHostLabel)
-                            Spacer()
-                            if !viewModel.folderSummaryText.isEmpty {
-                                Text(viewModel.folderSummaryText)
-                            }
+                    }
+                } header: {
+                    HStack(spacing: 8) {
+                        Text(viewModel.explorerHostLabel)
+                        Spacer()
+                        if !viewModel.folderSummaryText.isEmpty {
+                            Text(viewModel.folderSummaryText)
                         }
-                        .textCase(nil)
-                        .font(.caption.weight(.medium))
-                    } footer: {
-                        if viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty && !viewModel.displayedItems.isEmpty {
-                            Text("Résultats incluant les sous-dossiers")
-                        }
+                    }
+                    .textCase(nil)
+                    .font(.caption.weight(.medium))
+                    .id("out_ftp_list_top")
+                } footer: {
+                    if viewModel.searchScope == .recursive && !viewModel.searchText.isEmpty && !viewModel.displayedItems.isEmpty {
+                        Text("Résultats incluant les sous-dossiers")
                     }
                 }
             }
@@ -736,32 +721,23 @@ struct FTPView: View {
             .refreshable {
                 viewModel.refreshCurrentDirectory()
             }
-            .onChange(of: searchJumpRequestID) { _ in
-                withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
-                    scrollProxy.scrollTo("out_ftp_search_bar", anchor: .top)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    isSearchFocused = true
-                }
-            }
             .onChange(of: viewModel.currentPath) { _ in
-                isSearchFocused = false
-            }
-            }
-            .id(viewModel.currentPath)
-            .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
-        }
-        .clipped()
-        .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentPath)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if viewModel.pathBreadcrumbs.count > 1 {
-                OUTBreadcrumbBar(
-                    items: viewModel.pathBreadcrumbs.map {
-                        OUTBreadcrumbItem(id: $0.path, title: $0.name, isRoot: $0.path == "/")
+                DispatchQueue.main.async {
+                    if let firstID = viewModel.displayedItems.first?.id {
+                        scrollProxy.scrollTo(firstID, anchor: .top)
+                    } else {
+                        scrollProxy.scrollTo("out_ftp_list_top", anchor: .top)
                     }
-                ) { selected in
-                    viewModel.navigate(to: selected.id)
                 }
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            OUTBreadcrumbBar(
+                items: viewModel.pathBreadcrumbs.map {
+                    OUTBreadcrumbItem(id: $0.path, title: $0.name, isRoot: $0.path == "/")
+                }
+            ) { selected in
+                viewModel.navigate(to: selected.id)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -769,6 +745,7 @@ struct FTPView: View {
                 (viewModel.hasActiveTransfer ? 84 : 0)
                 + (viewModel.statusNotice != nil ? 58 : 0)
                 + (viewModel.isSelectionMode ? 62 : 0)
+                + (viewModel.isSearchPresented ? 112 : 0)
             if bottomClearance > 0 {
                 Color.clear
                     .frame(height: bottomClearance)

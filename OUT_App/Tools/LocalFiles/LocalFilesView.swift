@@ -15,28 +15,12 @@ struct LocalFilesView: View {
     @State private var itemToRename: LocalFileItem?
     @State private var renameText = ""
     @State private var itemToDelete: LocalFileItem?
-    @State private var searchJumpRequestID: Int = 0
-    @FocusState private var isSearchFocused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                ScrollViewReader { scrollProxy in
-                    List {
-                        Section {
-                            OUTInlineSearchBar(
-                                text: $viewModel.searchText,
-                                prompt: "Rechercher un fichier local...",
-                                isFocused: $isSearchFocused
-                            )
-                            .id("out_local_search_bar")
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                        }
-
-                        Section {
+            ScrollViewReader { scrollProxy in
+                List {
+                    Section {
                         if viewModel.filteredItems.isEmpty {
                             OUTEmptyStateView(
                                 symbol: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass",
@@ -112,6 +96,7 @@ struct LocalFilesView: View {
                         }
                         .textCase(nil)
                         .font(.caption.weight(.medium))
+                        .id("out_local_list_top")
                     }
                 }
                 .listStyle(.insetGrouped)
@@ -119,40 +104,34 @@ struct LocalFilesView: View {
                 .refreshable {
                     viewModel.refresh()
                 }
-                .onChange(of: searchJumpRequestID) { _ in
-                    withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
-                        scrollProxy.scrollTo("out_local_search_bar", anchor: .top)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        isSearchFocused = true
-                    }
-                }
                 .onChange(of: viewModel.currentFolderPath) { _ in
-                    isSearchFocused = false
-                }
-                }
-                .id(viewModel.currentFolderPath)
-                .transition(viewModel.navigationDirection.transition(reduceMotion: reduceMotion))
-            }
-            .clipped()
-            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.currentFolderPath)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if viewModel.pathBreadcrumbs.count > 1 {
-                    OUTBreadcrumbBar(
-                        items: viewModel.pathBreadcrumbs.map {
-                            OUTBreadcrumbItem(
-                                id: $0.url.path,
-                                title: $0.name,
-                                isRoot: $0.url == viewModel.service.rootDirectory
-                            )
+                    DispatchQueue.main.async {
+                        if let firstID = viewModel.filteredItems.first?.id {
+                            scrollProxy.scrollTo(firstID, anchor: .top)
+                        } else {
+                            scrollProxy.scrollTo("out_local_list_top", anchor: .top)
                         }
-                    ) { selected in
-                        viewModel.navigate(to: URL(fileURLWithPath: selected.id))
                     }
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                OUTBreadcrumbBar(
+                    items: viewModel.pathBreadcrumbs.map {
+                        OUTBreadcrumbItem(
+                            id: $0.url.path,
+                            title: $0.name,
+                            isRoot: $0.url == viewModel.service.rootDirectory
+                        )
+                    }
+                ) { selected in
+                    viewModel.navigate(to: URL(fileURLWithPath: selected.id))
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                let bottomClearance: CGFloat = (ftpViewModel.hasActiveTransfer ? 84 : 0) + ((viewModel.statusNotice ?? ftpViewModel.statusNotice) != nil ? 58 : 0)
+                let bottomClearance: CGFloat =
+                    (ftpViewModel.hasActiveTransfer ? 84 : 0)
+                    + ((viewModel.statusNotice ?? ftpViewModel.statusNotice) != nil ? 58 : 0)
+                    + (viewModel.isSearchPresented ? 72 : 0)
                 if bottomClearance > 0 {
                     Color.clear
                         .frame(height: bottomClearance)
@@ -169,17 +148,28 @@ struct LocalFilesView: View {
                             AppHaptics.light()
                             viewModel.goUp()
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "chevron.left")
-                                Text("Retour")
-                            }
-                            .font(.subheadline.weight(.medium))
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
                         }
+                        .accessibilityLabel("Dossier parent")
                     }
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
+                        Button {
+                            AppHaptics.selection()
+                            if viewModel.isSearchPresented && viewModel.searchText.isEmpty {
+                                viewModel.closeSearch()
+                            } else {
+                                viewModel.openSearch()
+                            }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(viewModel.isSearchPresented ? Color.accentColor : .primary)
+                        }
+                        .accessibilityLabel("Rechercher")
+
                         Menu {
                             Button {
                                 DispatchQueue.main.async {
@@ -207,12 +197,6 @@ struct LocalFilesView: View {
                         }
 
                         Menu {
-                            Button {
-                                AppHaptics.selection()
-                                searchJumpRequestID += 1
-                            } label: {
-                                Label("Rechercher", systemImage: "magnifyingglass")
-                            }
                             Picker("Trier par", selection: $viewModel.sortOption) {
                                 ForEach(FTPSortOption.allCases) { opt in
                                     Text(opt.title).tag(opt)

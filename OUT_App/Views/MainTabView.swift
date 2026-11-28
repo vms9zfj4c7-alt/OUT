@@ -6,6 +6,7 @@ struct MainTabView: View {
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
+    @FocusState private var isSearchFocused: Bool
 
     private var selectedTabBinding: Binding<OUTTab> {
         Binding(
@@ -27,6 +28,7 @@ struct MainTabView: View {
                     tab: .tools,
                     ftpViewModel: ftpViewModel,
                     localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
                     onOpenTab: switchTab(to:)
                 )
             )
@@ -45,6 +47,7 @@ struct MainTabView: View {
                     tab: .ftp,
                     ftpViewModel: ftpViewModel,
                     localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
                     onOpenTab: switchTab(to:)
                 )
             )
@@ -62,6 +65,7 @@ struct MainTabView: View {
                     tab: .files,
                     ftpViewModel: ftpViewModel,
                     localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
                     onOpenTab: switchTab(to:)
                 )
             )
@@ -70,23 +74,28 @@ struct MainTabView: View {
             }
             .tag(OUTTab.files)
         }
+        .onChange(of: selectedTabRaw) { _ in
+            isSearchFocused = false
+        }
         .onAppear {
             localNetworkManager.requestPermissionIfNeeded()
         }
     }
 
     private func switchTab(to target: OUTTab) {
+        isSearchFocused = false
         withAnimation(AppleMotion.fluidSpring) {
             selectedTabRaw = target.rawValue
         }
     }
 }
 
-/// Superpose de manière fluide le dock flottant (transferts, toasts, actions de sélection) au-dessus de la TabBar.
+/// Superpose de manière fluide le dock flottant (recherche, transferts, toasts, actions de sélection) au-dessus de la TabBar ou du clavier.
 private struct OUTBottomDockModifier: ViewModifier {
     let tab: OUTTab
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
+    @FocusState.Binding var isSearchFocused: Bool
     let onOpenTab: (OUTTab) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -94,23 +103,30 @@ private struct OUTBottomDockModifier: ViewModifier {
         let localNotice = (tab == .files) ? localFilesViewModel.statusNotice : nil
         let ftpNotice = (localNotice == nil) ? ftpViewModel.statusNotice : nil
         let showSelectionBar = (tab == .ftp && ftpViewModel.isSelectionMode)
-        let hasNotice = (localNotice != nil || ftpNotice != nil)
-        let hasAny = (ftpViewModel.hasActiveTransfer || hasNotice || showSelectionBar)
+        let showFTPSearch = (tab == .ftp && ftpViewModel.isConnected && !ftpViewModel.isSelectionMode && ftpViewModel.isSearchPresented)
+        let showLocalSearch = (tab == .files && localFilesViewModel.isSearchPresented)
+        let showSearchBar = showFTPSearch || showLocalSearch
+        let suppressSecondaryForKeyboard = showSearchBar && isSearchFocused
+        let hasNotice = !suppressSecondaryForKeyboard && (localNotice != nil || ftpNotice != nil)
+        let showTransferCard = !suppressSecondaryForKeyboard && ftpViewModel.hasActiveTransfer
+        let hasAny = (showSearchBar || showTransferCard || hasNotice || showSelectionBar)
 
         content
             .overlay(alignment: .bottom) {
                 VStack(spacing: 8) {
-                    if let localNotice {
-                        OUTNoticeToast(message: localNotice) {
-                            localFilesViewModel.statusNotice = nil
-                        }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if let ftpNotice {
-                        ftpToastView(message: ftpNotice)
+                    if !suppressSecondaryForKeyboard {
+                        if let localNotice {
+                            OUTNoticeToast(message: localNotice) {
+                                localFilesViewModel.statusNotice = nil
+                            }
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else if let ftpNotice {
+                            ftpToastView(message: ftpNotice)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
 
-                    if ftpViewModel.hasActiveTransfer {
+                    if showTransferCard {
                         FTPTransferFloatingCard(
                             transferState: ftpViewModel.transferState,
                             onTapBody: tab == .ftp ? nil : { onOpenTab(.ftp) },
@@ -123,14 +139,69 @@ private struct OUTBottomDockModifier: ViewModifier {
                         floatingSelectionActionPill
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+
+                    if showFTPSearch {
+                        OUTFloatingSearchPill(
+                            text: $ftpViewModel.searchText,
+                            prompt: "Rechercher sur FTP...",
+                            isFocused: $isSearchFocused,
+                            onClose: {
+                                isSearchFocused = false
+                                ftpViewModel.closeSearch()
+                            }
+                        ) {
+                            Picker("Portée de recherche", selection: $ftpViewModel.searchScope) {
+                                ForEach(FTPSearchScope.allCases) { scope in
+                                    Text(scope.title).tag(scope)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if showLocalSearch {
+                        OUTFloatingSearchPill(
+                            text: $localFilesViewModel.searchText,
+                            prompt: "Rechercher un fichier...",
+                            isFocused: $isSearchFocused,
+                            onClose: {
+                                isSearchFocused = false
+                                localFilesViewModel.closeSearch()
+                            }
+                        ) {
+                            EmptyView()
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, hasAny ? 8 : 0)
                 .animation(
                     AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                    value: "\(ftpViewModel.hasActiveTransfer)|\(hasNotice)|\(showSelectionBar)"
+                    value: "\(showTransferCard)|\(hasNotice)|\(showSelectionBar)|\(showSearchBar)"
                 )
-                .ignoresSafeArea(.keyboard, edges: .bottom)
+                .ignoresSafeArea(showSearchBar ? [] : .keyboard, edges: .bottom)
+            }
+            .onChange(of: ftpViewModel.searchFocusTrigger) { _ in
+                guard tab == .ftp, ftpViewModel.isSearchPresented else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    isSearchFocused = true
+                }
+            }
+            .onChange(of: localFilesViewModel.searchFocusTrigger) { _ in
+                guard tab == .files, localFilesViewModel.isSearchPresented else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    isSearchFocused = true
+                }
+            }
+            .onChange(of: ftpViewModel.isSearchPresented) { isPresented in
+                if tab == .ftp && !isPresented {
+                    isSearchFocused = false
+                }
+            }
+            .onChange(of: localFilesViewModel.isSearchPresented) { isPresented in
+                if tab == .files && !isPresented {
+                    isSearchFocused = false
+                }
             }
     }
 
@@ -192,5 +263,74 @@ private struct OUTBottomDockModifier: ViewModifier {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .outGlassFloatingSurface(cornerRadius: 18)
+    }
+}
+
+/// Barre de recherche flottante verre dépoli (positionnée au-dessus du clavier lors de la saisie).
+private struct OUTFloatingSearchPill<ScopeContent: View>: View {
+    @Binding var text: String
+    let prompt: String
+    @FocusState.Binding var isFocused: Bool
+    let onClose: () -> Void
+    @ViewBuilder let scopeContent: () -> ScopeContent
+
+    var body: some View {
+        VStack(spacing: 8) {
+            scopeContent()
+
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+
+                    TextField(prompt, text: $text)
+                        .font(.subheadline)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .focused($isFocused)
+                        .onSubmit {
+                            isFocused = false
+                        }
+
+                    if !text.isEmpty {
+                        Button {
+                            AppHaptics.selection()
+                            text = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Effacer le texte")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(Color(.tertiarySystemFill))
+                )
+
+                Button {
+                    AppHaptics.light()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Fermer la recherche")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .outGlassFloatingSurface(cornerRadius: 22, tint: Color.accentColor)
     }
 }

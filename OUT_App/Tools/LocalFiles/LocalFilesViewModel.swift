@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 @MainActor
 final class LocalFilesViewModel: ObservableObject {
     @Published var searchText: String = ""
+    @Published var isSearchPresented: Bool = false
+    @Published private(set) var searchFocusTrigger: Int = 0
     @Published var sortOption: FTPSortOption = .name
     @Published private(set) var filteredItems: [LocalFileItem] = []
     @Published private(set) var currentFolderPath: String
@@ -62,6 +64,18 @@ final class LocalFilesViewModel: ObservableObject {
         OUTFormatters.formatSize(service.totalBytesInFolder)
     }
 
+    func openSearch() {
+        if !isSearchPresented {
+            isSearchPresented = true
+        }
+        searchFocusTrigger &+= 1
+    }
+
+    func closeSearch() {
+        searchText = ""
+        isSearchPresented = false
+    }
+
     func refresh() {
         service.refresh()
         currentFolderPath = service.currentDirectory.standardizedFileURL.path
@@ -71,7 +85,7 @@ final class LocalFilesViewModel: ObservableObject {
         let oldDepth = service.currentDirectory.standardizedFileURL.pathComponents.count
         let newDepth = url.standardizedFileURL.pathComponents.count
         navigationDirection = (newDepth < oldDepth) ? .backward : .forward
-        searchText = ""
+        closeSearch()
         service.navigate(to: url)
         currentFolderPath = service.currentDirectory.standardizedFileURL.path
     }
@@ -79,7 +93,7 @@ final class LocalFilesViewModel: ObservableObject {
     func openItem(_ item: LocalFileItem) {
         if item.isDirectory {
             navigationDirection = .forward
-            searchText = ""
+            closeSearch()
             service.enterDirectory(item)
             currentFolderPath = service.currentDirectory.standardizedFileURL.path
         } else {
@@ -94,7 +108,7 @@ final class LocalFilesViewModel: ObservableObject {
 
     func goUp() {
         navigationDirection = .backward
-        searchText = ""
+        closeSearch()
         service.goUp()
         currentFolderPath = service.currentDirectory.standardizedFileURL.path
     }

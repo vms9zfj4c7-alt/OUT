@@ -20,6 +20,8 @@ final class FTPViewModel: ObservableObject {
     // Exploration & recherche
     @Published var searchText: String = ""
     @Published var searchScope: FTPSearchScope = .currentFolder
+    @Published var isSearchPresented: Bool = false
+    @Published private(set) var searchFocusTrigger: Int = 0
     @Published var sortOption: FTPSortOption = .name
 
     @Published private(set) var networkSnapshot: NetworkDiagnostics.LocalNetworkSnapshot
@@ -323,6 +325,7 @@ final class FTPViewModel: ObservableObject {
         isSelectionMode = false
         selectedItemIDs.removeAll()
         pendingDeletionItems = []
+        closeSearch()
 
         Task {
             await ftpClient.disconnect()
@@ -336,6 +339,25 @@ final class FTPViewModel: ObservableObject {
     }
 
     // MARK: - Navigation & Recherche
+
+    func openSearch() {
+        guard isConnected else { return }
+        if !isSearchPresented {
+            isSearchPresented = true
+        }
+        searchFocusTrigger &+= 1
+    }
+
+    func closeSearch() {
+        recursiveSearchTask?.cancel()
+        isSearchingRecursive = false
+        recursiveSearchResults = []
+        searchText = ""
+        if searchScope == .recursive {
+            searchScope = .currentFolder
+        }
+        isSearchPresented = false
+    }
 
     func openItem(_ item: FTPItem) {
         if item.isDirectory {
@@ -355,18 +377,12 @@ final class FTPViewModel: ObservableObject {
         isSelectionMode = false
         selectedItemIDs.removeAll()
         pendingDeletionItems = []
+        closeSearch()
         navigationTask?.cancel()
-        recursiveSearchTask?.cancel()
-        isSearchingRecursive = false
-        recursiveSearchResults = []
-        if searchScope == .recursive {
-            searchScope = .currentFolder
-        }
         if normalized != oldPath {
             let oldDepth = oldPath.split(separator: "/").count
             let newDepth = normalized.split(separator: "/").count
             navigationDirection = (newDepth < oldDepth) ? .backward : .forward
-            searchText = ""
             currentPath = normalized
             if case .connected(let h, _) = connectionState {
                 connectionState = .connected(host: h, path: normalized)
@@ -425,11 +441,15 @@ final class FTPViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             directoryCache[result.resolvedPath] = result.items
-            currentPath = result.resolvedPath
-            if case .connected(let h, _) = connectionState {
+            if currentPath != result.resolvedPath {
+                currentPath = result.resolvedPath
+            }
+            if case .connected(let h, let existingPath) = connectionState, existingPath != result.resolvedPath {
                 connectionState = .connected(host: h, path: result.resolvedPath)
             }
-            directoryItems = result.items
+            if directoryItems != result.items {
+                directoryItems = result.items
+            }
         } catch {
             guard !Task.isCancelled else { return }
             reportError(error)
