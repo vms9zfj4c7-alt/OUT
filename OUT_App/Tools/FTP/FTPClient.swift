@@ -430,102 +430,136 @@ private final class FTPDataSocket: @unchecked Sendable {
 
         _ = Darwin.fcntl(fileFD, F_RDAHEAD, 1)
 
-        let chunkCapacity = 524_288
-        let bufferCount = 3
-        let buffers = (0..<bufferCount).map { _ in UnsafeMutablePointer<UInt8>.allocate(capacity: chunkCapacity) }
-        defer {
-            for ptr in buffers {
-                ptr.deallocate()
-            }
-        }
-
-        let ioState = FTPIOTransferState(bufferCount: bufferCount)
-        let readGroup = DispatchGroup()
-        let readQueue = DispatchQueue(label: "com.out.app.ftp.sock.read.\(UUID().uuidString)", qos: .userInitiated)
-
-        readGroup.enter()
-        readQueue.async {
-            defer { readGroup.leave() }
-            while let idx = ioState.acquireFreeBuffer() {
-                if cancellationToken.isCancelled || self.isAborted() {
-                    ioState.releaseBuffer(idx)
-                    ioState.fail(FTPError.transferCancelled)
-                    return
-                }
-                let ptr = buffers[idx]
-                var n = 0
-                while true {
-                    n = Darwin.read(fileFD, ptr, chunkCapacity)
-                    if n < 0 && errno == EINTR {
-                        continue
-                    }
-                    break
-                }
-                if n < 0 {
-                    ioState.releaseBuffer(idx)
-                    ioState.fail(FTPError.fileAccessFailed(String(cString: strerror(errno))))
-                    return
-                }
-                if n == 0 {
-                    ioState.releaseBuffer(idx)
-                    ioState.markEOF()
-                    return
-                }
-                ioState.enqueueReady(bufferIndex: idx, byteCount: n)
-            }
-        }
-
-        defer {
-            ioState.stop()
-            readGroup.wait()
-        }
+        var st = stat()
+        let isRegular = (Darwin.fstat(fileFD, &st) == 0) && ((st.st_mode & S_IFMT) == S_IFREG)
+        let fileLength = Int64(st.st_size)
 
         var sentBytes: Int64 = 0
         var lastEmit = CFAbsoluteTimeGetCurrent()
         var lastActivity = lastEmit
         onProgress(0, totalBytes)
 
-        while let chunk = try ioState.nextReadyChunk() {
-            let bufPtr = buffers[chunk.bufferIndex]
-            var offset = 0
-            while offset < chunk.byteCount {
+        var fileOffset: Int64 = 0
+        let sendSliceLimit = 1_048_576
+
+        // Voie zéro-copie par projection mémoire (fenêtres glissantes de 8 Mo) pour gros fichiers locaux APFS.
+        if isRegular && fileLength >= 262_144 {
+            let windowSize: Int64 = 8_388_608
+            while fileOffset < fileLength {
                 if cancellationToken.isCancelled || isAborted() {
-                    ioState.releaseBuffer(chunk.bufferIndex)
                     throw FTPError.transferCancelled
                 }
 
-                let sent = Darwin.send(fd, bufPtr.advanced(by: offset), chunk.byteCount - offset, 0)
-                if sent > 0 {
-                    offset += sent
-                    sentBytes += Int64(sent)
-                    let now = CFAbsoluteTimeGetCurrent()
-                    lastActivity = now
-                    if (now - lastEmit) >= 0.20 {
-                        lastEmit = now
-                        onProgress(sentBytes, totalBytes)
-                    }
-                } else if sent < 0 && errno == EINTR {
-                    continue
-                } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    do {
-                        try waitSocketReady(fd: fd, event: Int16(POLLOUT), cancellationToken: cancellationToken, lastActivity: lastActivity)
-                    } catch {
-                        ioState.releaseBuffer(chunk.bufferIndex)
-                        throw error
-                    }
-                } else {
-                    ioState.releaseBuffer(chunk.bufferIndex)
+                let mapLen = Int(min(windowSize, fileLength - fileOffset))
+                let rawMap = Darwin.mmap(nil, mapLen, PROT_READ, MAP_PRIVATE | MAP_FILE, fileFD, off_t(fileOffset))
+                if rawMap == MAP_FAILED {
+                    _ = Darwin.lseek(fileFD, off_t(fileOffset), SEEK_SET)
+                    break
+                }
+                defer { _ = Darwin.munmap(rawMap, mapLen) }
+
+                guard let basePtr = rawMap else {
+                    _ = Darwin.lseek(fileFD, off_t(fileOffset), SEEK_SET)
+                    break
+                }
+
+                _ = Darwin.madvise(basePtr, mapLen, MADV_SEQUENTIAL)
+                _ = Darwin.madvise(basePtr, min(mapLen, 2_097_152), MADV_WILLNEED)
+
+                let bytePtr = basePtr.assumingMemoryBound(to: UInt8.self)
+                var windowOffset = 0
+                var nextPrefetchOffset = 2_097_152
+
+                while windowOffset < mapLen {
                     if cancellationToken.isCancelled || isAborted() {
                         throw FTPError.transferCancelled
                     }
-                    let msg = sent == 0 ? "Connexion interrompue" : String(cString: strerror(errno))
-                    throw FTPError.connectionFailed(msg)
+
+                    if windowOffset >= nextPrefetchOffset - 1_048_576 && nextPrefetchOffset < mapLen {
+                        let aheadLen = min(2_097_152, mapLen - nextPrefetchOffset)
+                        _ = Darwin.madvise(basePtr.advanced(by: nextPrefetchOffset), aheadLen, MADV_WILLNEED)
+                        nextPrefetchOffset += aheadLen
+                    }
+
+                    let toSend = min(sendSliceLimit, mapLen - windowOffset)
+                    let sent = Darwin.send(fd, bytePtr.advanced(by: windowOffset), toSend, 0)
+                    if sent > 0 {
+                        windowOffset += sent
+                        sentBytes += Int64(sent)
+                        let now = CFAbsoluteTimeGetCurrent()
+                        lastActivity = now
+                        if (now - lastEmit) >= 0.20 {
+                            lastEmit = now
+                            onProgress(sentBytes, totalBytes)
+                        }
+                    } else if sent < 0 && errno == EINTR {
+                        continue
+                    } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        try waitSocketReady(fd: fd, event: Int16(POLLOUT), cancellationToken: cancellationToken, lastActivity: lastActivity)
+                    } else {
+                        if cancellationToken.isCancelled || isAborted() {
+                            throw FTPError.transferCancelled
+                        }
+                        let msg = sent == 0 ? "Connexion interrompue" : String(cString: strerror(errno))
+                        throw FTPError.connectionFailed(msg)
+                    }
                 }
+
+                fileOffset += Int64(mapLen)
             }
-            ioState.releaseBuffer(chunk.bufferIndex)
         }
 
-        try ioState.checkFailure()
+        // Repli lecture directe (petits fichiers < 256 Ko ou mmap indisponible).
+        if !isRegular || fileLength < 262_144 || fileOffset < fileLength {
+            let capacity = 262_144
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { buffer.deallocate() }
+
+            while true {
+                if cancellationToken.isCancelled || isAborted() {
+                    throw FTPError.transferCancelled
+                }
+
+                let bytesRead = Darwin.read(fileFD, buffer, capacity)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FTPError.fileAccessFailed(String(cString: strerror(errno)))
+                }
+                if bytesRead == 0 {
+                    break
+                }
+
+                var offset = 0
+                while offset < bytesRead {
+                    if cancellationToken.isCancelled || isAborted() {
+                        throw FTPError.transferCancelled
+                    }
+
+                    let sent = Darwin.send(fd, buffer.advanced(by: offset), bytesRead - offset, 0)
+                    if sent > 0 {
+                        offset += sent
+                        sentBytes += Int64(sent)
+                        let now = CFAbsoluteTimeGetCurrent()
+                        lastActivity = now
+                        if (now - lastEmit) >= 0.20 {
+                            lastEmit = now
+                            onProgress(sentBytes, totalBytes)
+                        }
+                    } else if sent < 0 && errno == EINTR {
+                        continue
+                    } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        try waitSocketReady(fd: fd, event: Int16(POLLOUT), cancellationToken: cancellationToken, lastActivity: lastActivity)
+                    } else {
+                        if cancellationToken.isCancelled || isAborted() {
+                            throw FTPError.transferCancelled
+                        }
+                        let msg = sent == 0 ? "Connexion interrompue" : String(cString: strerror(errno))
+                        throw FTPError.connectionFailed(msg)
+                    }
+                }
+            }
+        }
+
         onProgress(sentBytes, totalBytes)
         detachAndClose(gracefulWriteShutdown: true, cancellationToken: cancellationToken)
     }
@@ -545,7 +579,21 @@ private final class FTPDataSocket: @unchecked Sendable {
         }
         defer { _ = Darwin.close(outFD) }
 
-        let chunkCapacity = 524_288
+        if let expected = totalSize, expected > 0 {
+            var store = fstore_t(
+                fst_flags: UInt32(F_ALLOCATECONTIG),
+                fst_posmode: F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: off_t(expected),
+                fst_bytesalloc: 0
+            )
+            if Darwin.fcntl(outFD, F_PREALLOCATE, &store) == -1 {
+                store.fst_flags = UInt32(F_ALLOCATEALL)
+                _ = Darwin.fcntl(outFD, F_PREALLOCATE, &store)
+            }
+        }
+
+        let chunkCapacity = 1_048_576
         let bufferCount = 3
         let buffers = (0..<bufferCount).map { _ in UnsafeMutablePointer<UInt8>.allocate(capacity: chunkCapacity) }
         defer {
@@ -747,7 +795,7 @@ private final class FTPIOTransferState: @unchecked Sendable {
     func enqueueReady(bufferIndex: Int, byteCount: Int) {
         condition.lock()
         readyQueue.append(Chunk(bufferIndex: bufferIndex, byteCount: byteCount))
-        condition.broadcast()
+        condition.signal()
         condition.unlock()
     }
 
@@ -792,7 +840,7 @@ private final class FTPIOTransferState: @unchecked Sendable {
     func releaseBuffer(_ index: Int) {
         condition.lock()
         freeIndices.append(index)
-        condition.broadcast()
+        condition.signal()
         condition.unlock()
     }
 

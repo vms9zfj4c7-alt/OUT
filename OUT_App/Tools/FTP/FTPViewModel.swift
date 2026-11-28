@@ -533,7 +533,16 @@ final class FTPViewModel: ObservableObject {
         Task {
             var uploadedCount = 0
             var lastUploadedName = ""
+            var prefetchedPhoto: (index: Int, task: Task<(url: URL, filename: String)?, Never>)?
             defer {
+                if let pending = prefetchedPhoto {
+                    pending.task.cancel()
+                    Task {
+                        if let resolved = await pending.task.value {
+                            try? FileManager.default.removeItem(at: resolved.url)
+                        }
+                    }
+                }
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
             }
@@ -541,12 +550,33 @@ final class FTPViewModel: ObservableObject {
             do {
                 for (index, source) in sources.enumerated() {
                     if token.isCancelled { throw FTPError.transferCancelled }
+
+                    let currentPrefetch: Task<(url: URL, filename: String)?, Never>?
+                    if let pending = prefetchedPhoto, pending.index == index {
+                        currentPrefetch = pending.task
+                        prefetchedPhoto = nil
+                    } else {
+                        currentPrefetch = nil
+                    }
+
+                    // Anticipe la préparation du média suivant pendant le transfert réseau courant
+                    if index + 1 < sources.count,
+                       case .photoItem(let nextItem, let nextIndex) = sources[index + 1] {
+                        prefetchedPhoto = (
+                            index: index + 1,
+                            task: Task {
+                                await PickedMediaFile.resolve(item: nextItem, index: nextIndex)
+                            }
+                        )
+                    }
+
                     let summary = sources.count > 1 ? "\(index + 1)/\(sources.count)" : nil
                     if let uploadedName = try await uploadSingleSource(
                         source,
                         destFolder: destFolder,
                         summary: summary,
                         totalSources: sources.count,
+                        prefetchedPhotoTask: currentPrefetch,
                         token: token
                     ) {
                         uploadedCount += 1
@@ -582,6 +612,7 @@ final class FTPViewModel: ObservableObject {
         destFolder: String,
         summary: String?,
         totalSources: Int,
+        prefetchedPhotoTask: Task<(url: URL, filename: String)?, Never>? = nil,
         token: FTPTransferCancellationToken
     ) async throws -> String? {
         let localURL: URL
@@ -608,7 +639,13 @@ final class FTPViewModel: ObservableObject {
                 startedAt: prepStart,
                 bytesPerSecond: 0
             ))
-            guard let resolved = await PickedMediaFile.resolve(item: item, index: index) else {
+            let resolved: (url: URL, filename: String)?
+            if let prefetchedPhotoTask {
+                resolved = await prefetchedPhotoTask.value
+            } else {
+                resolved = await PickedMediaFile.resolve(item: item, index: index)
+            }
+            guard let resolved else {
                 if totalSources == 1 {
                     throw FTPError.fileAccessFailed("Impossible de lire le média sélectionné.")
                 }
