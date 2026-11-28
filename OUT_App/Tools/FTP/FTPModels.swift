@@ -201,7 +201,7 @@ final class FTPTransferState: ObservableObject {
     @Published var task: FTPTransferTask?
 }
 
-/// Transfert FTP en cours (envoi ou récupération) avec vitesse instantanée.
+/// Transfert FTP en cours (envoi ou récupération) avec vitesse et ETA adaptatives.
 struct FTPTransferTask: Identifiable, Equatable {
     enum Direction: Equatable {
         case upload
@@ -223,6 +223,7 @@ struct FTPTransferTask: Identifiable, Equatable {
     var queueSummary: String?
     let startedAt: CFAbsoluteTime
     var bytesPerSecond: Double
+    var estimatedRemainingSeconds: Int? = nil
 
     var progress: Double? {
         guard let totalBytes, totalBytes > 0 else { return nil }
@@ -232,6 +233,15 @@ struct FTPTransferTask: Identifiable, Equatable {
     var progressPercent: Int? {
         guard let progress else { return nil }
         return min(max(Int((progress * 100.0).rounded()), 0), 100)
+    }
+
+    var formattedRemainingTime: String? {
+        guard let etaSec = estimatedRemainingSeconds,
+              let totalBytes,
+              totalBytes > bytesTransferred else {
+            return nil
+        }
+        return Self.formatETA(seconds: etaSec)
     }
 
     var compactMetricsText: String {
@@ -248,13 +258,8 @@ struct FTPTransferTask: Identifiable, Equatable {
         let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
         if !speedStr.isEmpty {
             parts.append(speedStr)
-            if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
-                let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
-                if etaSec >= 60 {
-                    parts.append("\(etaSec / 60)m \(etaSec % 60)s")
-                } else if etaSec > 0 {
-                    parts.append("\(etaSec)s")
-                }
+            if let eta = formattedRemainingTime {
+                parts.append(eta)
             }
         } else if totalBytes != nil {
             parts.insert(direction.label, at: 0)
@@ -273,13 +278,8 @@ struct FTPTransferTask: Identifiable, Equatable {
     var progressSecondaryText: String {
         let speedStr = OUTFormatters.formatSpeed(bytesPerSecond)
         guard !speedStr.isEmpty else { return direction.label }
-        if let totalBytes, totalBytes > bytesTransferred, bytesPerSecond > 1024 {
-            let etaSec = Int((Double(totalBytes - bytesTransferred) / bytesPerSecond).rounded())
-            if etaSec >= 60 {
-                return "\(speedStr) • ~\(etaSec / 60)m \(etaSec % 60)s"
-            } else if etaSec > 0 {
-                return "\(speedStr) • ~\(etaSec)s"
-            }
+        if let eta = formattedRemainingTime {
+            return "\(speedStr) • \(eta)"
         }
         return speedStr
     }
@@ -287,6 +287,300 @@ struct FTPTransferTask: Identifiable, Equatable {
     var statusLine: String {
         let secondary = progressSecondaryText
         return secondary == direction.label ? progressPrimaryText : "\(progressPrimaryText) • \(secondary)"
+    }
+
+    private static func formatETA(seconds: Int) -> String {
+        if seconds <= 2 {
+            return "Quelques secondes"
+        }
+        if seconds < 20 {
+            return "\(seconds)s"
+        }
+        if seconds < 60 {
+            return "~\(seconds)s"
+        }
+        if seconds < 3600 {
+            let mins = seconds / 60
+            let rem = seconds % 60
+            return rem == 0 ? "~\(mins) min" : "~\(mins)m \(rem)s"
+        }
+        let hrs = seconds / 3600
+        let mins = (seconds % 3600) / 60
+        return mins == 0 ? "~\(hrs)h" : "~\(hrs)h \(mins)m"
+    }
+}
+
+/// Estimateur adaptatif de débit et de temps restant (ETA) : filtre le bruit Wi-Fi tout en s'adaptant aux vrais changements de régime.
+struct FTPAdaptiveTransferEstimator {
+    private struct Sample {
+        let time: CFAbsoluteTime
+        let bytes: Int64
+    }
+
+    private var samples: [Sample] = []
+    private var transferStartTime: CFAbsoluteTime = 0
+    private var lastSampleTime: CFAbsoluteTime = 0
+    private var lastSampleBytes: Int64 = 0
+    private var lastTickTime: CFAbsoluteTime = 0
+
+    private var fastRate: Double = 0
+    private var slowRate: Double = 0
+    private var hasMeasuredWindow: Bool = false
+    private var displayedRate: Double = 0
+    private var lastRateDisplayUpdate: CFAbsoluteTime = 0
+
+    private var volatilityScore: Double = 0
+    private var regimeDirection: Int = 0
+    private var regimeStartTime: CFAbsoluteTime = 0
+    private var lastRegimeShiftEndTime: CFAbsoluteTime = 0
+
+    private var smoothedETASeconds: Double?
+    private var displayedETASeconds: Int?
+    private var lastETAStep: Int = 0
+    private var lastETADisplayUpdate: CFAbsoluteTime = 0
+
+    mutating func reset(startedAt: CFAbsoluteTime) {
+        samples.removeAll(keepingCapacity: true)
+        transferStartTime = startedAt
+        lastSampleTime = startedAt
+        lastSampleBytes = 0
+        lastTickTime = startedAt
+        fastRate = 0
+        slowRate = 0
+        hasMeasuredWindow = false
+        displayedRate = 0
+        lastRateDisplayUpdate = 0
+        volatilityScore = 0
+        regimeDirection = 0
+        regimeStartTime = 0
+        lastRegimeShiftEndTime = 0
+        smoothedETASeconds = nil
+        displayedETASeconds = nil
+        lastETAStep = 0
+        lastETADisplayUpdate = 0
+    }
+
+    mutating func update(transferred: Int64, totalBytes: Int64?, now: CFAbsoluteTime) -> (bytesPerSecond: Double, etaSeconds: Int?) {
+        guard transferred > 0 else {
+            return (displayedRate, displayedETASeconds)
+        }
+
+        // Ancre la fenêtre réseau sur le premier jalon réel pour neutraliser le pic initial de remplissage buffer OS
+        if samples.isEmpty {
+            samples.append(Sample(time: now, bytes: transferred))
+            lastSampleTime = now
+            lastSampleBytes = transferred
+            lastTickTime = now
+            return (displayedRate, displayedETASeconds)
+        }
+
+        let tickDt = max(0.0, now - lastTickTime)
+        lastTickTime = now
+        if let curETA = smoothedETASeconds {
+            smoothedETASeconds = max(0.0, curETA - tickDt)
+        }
+
+        let elapsedSinceStart = max(0.20, now - transferStartTime)
+        let dt = now - lastSampleTime
+        var isRegimeShifting = false
+
+        if dt >= 0.45 && transferred >= lastSampleBytes {
+            let dBytes = transferred - lastSampleBytes
+            let instantRate = Double(dBytes) / dt
+
+            samples.append(Sample(time: now, bytes: transferred))
+            let windowCutoff = now - 14.0
+            while samples.count > 2, let first = samples.first, first.time < windowCutoff {
+                samples.removeFirst()
+            }
+
+            let windowRate: Double
+            if let oldest = samples.first, (now - oldest.time) >= 0.45 {
+                windowRate = Double(max(0, transferred - oldest.bytes)) / (now - oldest.time)
+            } else {
+                windowRate = instantRate
+            }
+
+            if !hasMeasuredWindow {
+                hasMeasuredWindow = true
+                fastRate = windowRate
+                slowRate = windowRate
+            } else if elapsedSinceStart < 2.2 && smoothedETASeconds == nil {
+                // Calibre le débit de base sur la moyenne glissante complète des 2 premières secondes
+                fastRate += (1.0 - exp(-dt / 1.5)) * (instantRate - fastRate)
+                slowRate = windowRate
+            } else {
+                let fastAlpha = 1.0 - exp(-dt / 3.0)
+                fastRate += fastAlpha * (instantRate - fastRate)
+
+                let instantDeviation = abs(windowRate - slowRate) / max(slowRate, 1024.0)
+                let volAlpha = 1.0 - exp(-dt / 6.0)
+                volatilityScore = min(2.0, max(0.0, volatilityScore + volAlpha * (instantDeviation - volatilityScore)))
+
+                let ratio = fastRate / max(slowRate, 1024.0)
+                let dir: Int
+                if ratio >= 1.24 {
+                    dir = 1
+                } else if ratio <= 0.78 {
+                    dir = -1
+                } else {
+                    dir = 0
+                }
+
+                if dir != 0 {
+                    if dir == regimeDirection {
+                        isRegimeShifting = (now - regimeStartTime) >= 3.2
+                    } else {
+                        regimeDirection = dir
+                        regimeStartTime = now
+                    }
+                } else {
+                    regimeDirection = 0
+                    regimeStartTime = 0
+                }
+
+                if isRegimeShifting {
+                    let adaptAlpha = 1.0 - exp(-dt / 2.4)
+                    slowRate += adaptAlpha * (fastRate - slowRate)
+                    lastRegimeShiftEndTime = now
+                    if abs(fastRate - slowRate) / max(slowRate, 1024.0) < 0.10 {
+                        regimeDirection = 0
+                        regimeStartTime = 0
+                    }
+                } else {
+                    let tau = (volatilityScore > 0.25) ? 18.0 : 12.0
+                    let slowAlpha = 1.0 - exp(-dt / tau)
+                    slowRate += slowAlpha * (windowRate - slowRate)
+                }
+            }
+
+            if displayedRate <= 0 {
+                displayedRate = slowRate
+                lastRateDisplayUpdate = now
+            } else if isRegimeShifting || (now - lastRateDisplayUpdate) >= 0.85 {
+                let targetDisp = isRegimeShifting ? (fastRate * 0.45 + slowRate * 0.55) : (fastRate * 0.25 + slowRate * 0.75)
+                let relDisp = abs(targetDisp - displayedRate) / max(displayedRate, 1024.0)
+                if isRegimeShifting || relDisp >= 0.04 {
+                    displayedRate = targetDisp
+                    lastRateDisplayUpdate = now
+                }
+            }
+
+            lastSampleTime = now
+            lastSampleBytes = transferred
+        } else if !hasMeasuredWindow && elapsedSinceStart >= 0.55 {
+            let earlyRate = Double(transferred) / max(0.35, elapsedSinceStart)
+            displayedRate = earlyRate
+            lastRateDisplayUpdate = now
+        }
+
+        // Calcul intelligent de l'ETA : attend ~2,2s d'échantillons pour analyser la vitesse réelle avant d'afficher l'ETA
+        if let totalBytes {
+            if transferred >= totalBytes {
+                smoothedETASeconds = 0
+                displayedETASeconds = 0
+            } else if elapsedSinceStart >= 2.2 && hasMeasuredWindow && samples.count >= 4 {
+                let firstAnchor = samples.first!
+                let activeWindowDt = now - firstAnchor.time
+                let activeWindowRate = activeWindowDt >= 0.45
+                    ? Double(max(0, transferred - firstAnchor.bytes)) / activeWindowDt
+                    : slowRate
+                let inPostShiftWindow = lastRegimeShiftEndTime > 0 && (now - lastRegimeShiftEndTime) < 15.0
+                let baselineRate: Double
+                if isRegimeShifting || inPostShiftWindow {
+                    baselineRate = slowRate
+                } else {
+                    baselineRate = slowRate * 0.65 + activeWindowRate * 0.35
+                }
+
+                if baselineRate > 512.0 {
+                    let remaining = Double(totalBytes - transferred)
+                    let rawTarget = min(remaining / baselineRate, 359_999.0)
+
+                    if let cur = smoothedETASeconds {
+                        let diff = rawTarget - cur
+                        let relDiff = abs(diff) / max(cur, 1.0)
+                        let etaAlpha: Double
+                        if rawTarget < 15.0 {
+                            etaAlpha = 0.42
+                        } else if isRegimeShifting {
+                            etaAlpha = 0.34
+                        } else if relDiff < 0.06 {
+                            etaAlpha = 0.05
+                        } else if diff > 0 {
+                            // Évite de faire grimper le temps restant brutalement sur un micro-ralentissement Wi-Fi
+                            etaAlpha = (volatilityScore > 0.25) ? 0.08 : 0.14
+                        } else {
+                            etaAlpha = 0.18
+                        }
+                        smoothedETASeconds = max(0.0, cur + etaAlpha * diff)
+                    } else {
+                        smoothedETASeconds = rawTarget
+                    }
+
+                    if let smoothSec = smoothedETASeconds {
+                        updateDisplayedETA(smoothSec: smoothSec, now: now, isRegimeShifting: isRegimeShifting)
+                    }
+                }
+            }
+        }
+
+        return (displayedRate, displayedETASeconds)
+    }
+
+    private mutating func updateDisplayedETA(smoothSec: Double, now: CFAbsoluteTime, isRegimeShifting: Bool) {
+        let step: Int
+        if smoothSec >= 3600 {
+            step = 300
+        } else if smoothSec >= 900 {
+            step = 60
+        } else if smoothSec >= 180 {
+            step = 30
+        } else if smoothSec >= 60 {
+            step = 10
+        } else if smoothSec >= 20 {
+            step = 5
+        } else {
+            step = 1
+        }
+
+        let candidate = max(0, Int((smoothSec / Double(step)).rounded()) * step)
+        guard let prev = displayedETASeconds else {
+            displayedETASeconds = candidate
+            lastETAStep = step
+            lastETADisplayUpdate = now
+            return
+        }
+
+        let minCadence: CFAbsoluteTime = (smoothSec >= 60) ? 1.5 : 0.85
+        guard isRegimeShifting || step == 1 || (now - lastETADisplayUpdate) >= minCadence else {
+            return
+        }
+
+        if step != lastETAStep {
+            displayedETASeconds = candidate
+            lastETAStep = step
+            lastETADisplayUpdate = now
+            return
+        }
+
+        if step == 1 {
+            // Compte à rebours fluide sous les 20s sans rebond de +1..2s
+            if isRegimeShifting || candidate < prev || (smoothSec - Double(prev)) >= 2.5 {
+                displayedETASeconds = candidate
+                lastETADisplayUpdate = now
+            }
+            return
+        }
+
+        // Hystérésis 68 % sur le palier courant pour empêcher tout va-et-vient autour de la frontière
+        if abs(smoothSec - Double(prev)) >= Double(step) * 0.68 {
+            if !isRegimeShifting && candidate > prev && (smoothSec - Double(prev)) < Double(step) * 0.90 {
+                return
+            }
+            displayedETASeconds = candidate
+            lastETADisplayUpdate = now
+        }
     }
 }
 

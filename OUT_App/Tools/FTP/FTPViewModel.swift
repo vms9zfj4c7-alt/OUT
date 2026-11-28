@@ -57,9 +57,7 @@ final class FTPViewModel: ObservableObject {
     private var activeProfileInSession: FTPServerProfile?
     private var directoryCache: [String: [FTPItem]] = [:]
     private var downloadedPreviewCache: [String: URL] = [:]
-    private var speedWindowBytes: Int64 = 0
-    private var speedWindowTime: CFAbsoluteTime = 0
-    private var smoothedTransferSpeed: Double = 0
+    private var transferEstimator = FTPAdaptiveTransferEstimator()
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var cancellables: Set<AnyCancellable> = []
 
@@ -754,9 +752,7 @@ final class FTPViewModel: ObservableObject {
 
     private func setActiveTransferTask(_ task: FTPTransferTask?) {
         if task == nil || transferState.task?.id != task?.id {
-            speedWindowBytes = 0
-            speedWindowTime = task?.startedAt ?? 0
-            smoothedTransferSpeed = 0
+            transferEstimator.reset(startedAt: task?.startedAt ?? CFAbsoluteTimeGetCurrent())
         }
         transferState.task = task
         let isActive = (task != nil)
@@ -786,29 +782,19 @@ final class FTPViewModel: ObservableObject {
                 guard let self, self.transferState.task?.id == taskID else { return }
                 let now = CFAbsoluteTimeGetCurrent()
                 if transferred == 0 {
-                    self.speedWindowBytes = 0
-                    self.speedWindowTime = now
+                    self.transferEstimator.reset(startedAt: now)
                     return
                 }
-                if self.speedWindowTime <= 0 {
-                    self.speedWindowTime = startedAt
-                }
-                let dt = now - self.speedWindowTime
-                if dt >= 0.45 && transferred >= self.speedWindowBytes {
-                    let instant = Double(transferred - self.speedWindowBytes) / dt
-                    if self.smoothedTransferSpeed > 0 {
-                        self.smoothedTransferSpeed = self.smoothedTransferSpeed * 0.6 + instant * 0.4
-                    } else {
-                        self.smoothedTransferSpeed = instant
-                    }
-                    self.speedWindowBytes = transferred
-                    self.speedWindowTime = now
-                } else if self.smoothedTransferSpeed <= 0 {
-                    self.smoothedTransferSpeed = Double(transferred) / max(0.08, now - self.speedWindowTime)
-                }
+                let effectiveTotal = total ?? self.transferState.task?.totalBytes
+                let estimate = self.transferEstimator.update(
+                    transferred: transferred,
+                    totalBytes: effectiveTotal,
+                    now: now
+                )
 
                 self.transferState.task?.bytesTransferred = transferred
-                self.transferState.task?.bytesPerSecond = self.smoothedTransferSpeed
+                self.transferState.task?.bytesPerSecond = estimate.bytesPerSecond
+                self.transferState.task?.estimatedRemainingSeconds = estimate.etaSeconds
                 if let total {
                     self.transferState.task?.totalBytes = total
                 }
