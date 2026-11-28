@@ -6,6 +6,7 @@ struct OutilsHomeView: View {
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     let onOpenTab: (OUTTab) -> Void
+    @State private var showFeatureNotes: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -91,6 +92,28 @@ struct OutilsHomeView: View {
                         }
                     }
                 }
+
+                Section {
+                    Button {
+                        AppHaptics.selection()
+                        showFeatureNotes = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "note.text")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text("Notes des fonctionnalités")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("OUT")
@@ -104,15 +127,26 @@ struct OutilsHomeView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        AppHaptics.light()
-                        localNetworkManager.requestPermissionIfNeeded(force: true)
-                        localFilesViewModel.refresh()
-                        ftpViewModel.refreshLiveActivityStatus()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                    HStack(spacing: 14) {
+                        Button {
+                            AppHaptics.selection()
+                            showFeatureNotes = true
+                        } label: {
+                            Image(systemName: "note.text")
+                        }
+                        Button {
+                            AppHaptics.light()
+                            localNetworkManager.requestPermissionIfNeeded(force: true)
+                            localFilesViewModel.refresh()
+                            ftpViewModel.refreshLiveActivityStatus()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                 }
+            }
+            .sheet(isPresented: $showFeatureNotes) {
+                OUTFeatureNotesView()
             }
             .onAppear {
                 localNetworkManager.refreshSnapshot()
@@ -200,8 +234,6 @@ struct OutilsHomeView: View {
                 initialHost: ftpViewModel.host,
                 initialPort: ftpViewModel.portText
             )
-        case .shortcuts:
-            OUTShortcutsView(ftpViewModel: ftpViewModel)
         default:
             EmptyView()
         }
@@ -215,8 +247,6 @@ struct OutilsHomeView: View {
             return "\(localFilesViewModel.service.items.count) fichier(s)"
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
-        case .shortcuts:
-            return "7 actions"
         }
     }
 }

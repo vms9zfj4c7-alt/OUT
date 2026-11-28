@@ -12,7 +12,6 @@ enum OUTToolID: String, CaseIterable, Identifiable {
     case ftpClient
     case localFiles
     case networkProbe
-    case shortcuts
 
     var id: String { rawValue }
 }
@@ -52,14 +51,6 @@ enum ToolRegistry {
             title: "Testeur IP & Port",
             subtitle: "Vérifier l'IP Wi-Fi de l'iPhone et tester si un port serveur répond",
             accentColor: .indigo,
-            targetTab: nil
-        ),
-        OUTToolDescriptor(
-            id: .shortcuts,
-            symbolName: "bolt.square.fill",
-            title: "Raccourcis iPhone",
-            subtitle: "Automatiser envoi (Fichiers, URL, dernier fichier), téléchargement, listing FTP et test IP",
-            accentColor: .orange,
             targetTab: nil
         )
     ]
