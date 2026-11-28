@@ -202,9 +202,8 @@ private final class FTPDataSocket: @unchecked Sendable {
         candidates: [(host: String, port: UInt16)],
         cancellationToken: FTPTransferCancellationToken
     ) async throws -> FTPDataSocket {
-        let queue = DispatchQueue(label: "com.out.app.ftp.sock.connect.\(UUID().uuidString)", qos: .userInitiated)
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
                 var lastError: Error = FTPError.connectionTimeout
                 for (index, target) in candidates.enumerated() {
                     if cancellationToken.isCancelled {
@@ -349,17 +348,25 @@ private final class FTPDataSocket: @unchecked Sendable {
         var serviceType = Int32(NET_SERVICE_TYPE_RD)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
 
-        for target in [Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
+        for target in [Int32(8_388_608), Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
             var val = target
             if Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
             }
         }
-        for target in [Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
+        for target in [Int32(8_388_608), Int32(4_194_304), Int32(2_097_152), Int32(1_048_576), Int32(524_288), Int32(262_144)] {
             var val = target
             if Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
             }
+        }
+
+        // Évite les réveils poll(POLLOUT) micro-fragmentés de 2 Ko lorsque le tampon d'envoi sature en Wi-Fi
+        var actualSndBuf: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        if Darwin.getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &actualSndBuf, &len) == 0, actualSndBuf >= 131_072 {
+            var lowat = min(Int32(131_072), max(Int32(16_384), actualSndBuf / 8))
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &lowat, socklen_t(MemoryLayout<Int32>.size))
         }
     }
 
@@ -369,9 +376,8 @@ private final class FTPDataSocket: @unchecked Sendable {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        let queue = DispatchQueue(label: "com.out.app.ftp.sock.ul.\(UUID().uuidString)", qos: .userInitiated)
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try self.uploadSync(
                         from: localURL,
@@ -394,9 +400,8 @@ private final class FTPDataSocket: @unchecked Sendable {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        let queue = DispatchQueue(label: "com.out.app.ftp.sock.dl.\(UUID().uuidString)", qos: .userInitiated)
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try self.downloadSync(
                         to: destinationTempURL,
@@ -405,6 +410,46 @@ private final class FTPDataSocket: @unchecked Sendable {
                         onProgress: onProgress
                     )
                     continuation.resume(returning: ())
+                } catch {
+                    self.detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func readAllData(cancellationToken: FTPTransferCancellationToken) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let fd = self.currentFD()
+                    guard fd >= 0 else { throw FTPError.connectionFailed("Canal de données fermé") }
+                    let cap = 262_144
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+                    defer { buf.deallocate() }
+                    var result = Data()
+                    var lastActivity = CFAbsoluteTimeGetCurrent()
+
+                    while true {
+                        if cancellationToken.isCancelled || self.isAborted() {
+                            throw FTPError.transferCancelled
+                        }
+                        let n = Darwin.recv(fd, buf, cap, 0)
+                        if n > 0 {
+                            result.append(buf, count: n)
+                            lastActivity = CFAbsoluteTimeGetCurrent()
+                        } else if n == 0 {
+                            break
+                        } else if errno == EINTR {
+                            continue
+                        } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                            try self.waitSocketReady(fd: fd, event: Int16(POLLIN), cancellationToken: cancellationToken, lastActivity: lastActivity)
+                        } else {
+                            throw FTPError.connectionFailed(String(cString: strerror(errno)))
+                        }
+                    }
+                    self.detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
+                    continuation.resume(returning: result)
                 } catch {
                     self.detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
                     continuation.resume(throwing: error)
@@ -440,11 +485,12 @@ private final class FTPDataSocket: @unchecked Sendable {
         onProgress(0, totalBytes)
 
         var fileOffset: Int64 = 0
-        let sendSliceLimit = 1_048_576
+        let sendSliceLimit = 2_097_152
 
-        // Voie zéro-copie par projection mémoire (fenêtres glissantes de 8 Mo) pour gros fichiers locaux APFS.
+        // Voie zéro-copie par projection mémoire (fenêtres glissantes de 32 Mo) pour gros fichiers locaux APFS.
         if isRegular && fileLength >= 262_144 {
-            let windowSize: Int64 = 8_388_608
+            let windowSize: Int64 = 33_554_432
+            let prefetchStep = 4_194_304
             while fileOffset < fileLength {
                 if cancellationToken.isCancelled || isAborted() {
                     throw FTPError.transferCancelled
@@ -464,19 +510,19 @@ private final class FTPDataSocket: @unchecked Sendable {
                 }
 
                 _ = Darwin.madvise(basePtr, mapLen, MADV_SEQUENTIAL)
-                _ = Darwin.madvise(basePtr, min(mapLen, 2_097_152), MADV_WILLNEED)
+                _ = Darwin.madvise(basePtr, min(mapLen, prefetchStep), MADV_WILLNEED)
 
                 let bytePtr = basePtr.assumingMemoryBound(to: UInt8.self)
                 var windowOffset = 0
-                var nextPrefetchOffset = 2_097_152
+                var nextPrefetchOffset = prefetchStep
 
                 while windowOffset < mapLen {
                     if cancellationToken.isCancelled || isAborted() {
                         throw FTPError.transferCancelled
                     }
 
-                    if windowOffset >= nextPrefetchOffset - 1_048_576 && nextPrefetchOffset < mapLen {
-                        let aheadLen = min(2_097_152, mapLen - nextPrefetchOffset)
+                    if windowOffset >= nextPrefetchOffset - 2_097_152 && nextPrefetchOffset < mapLen {
+                        let aheadLen = min(prefetchStep, mapLen - nextPrefetchOffset)
                         _ = Darwin.madvise(basePtr.advanced(by: nextPrefetchOffset), aheadLen, MADV_WILLNEED)
                         nextPrefetchOffset += aheadLen
                     }
@@ -488,7 +534,7 @@ private final class FTPDataSocket: @unchecked Sendable {
                         sentBytes += Int64(sent)
                         let now = CFAbsoluteTimeGetCurrent()
                         lastActivity = now
-                        if (now - lastEmit) >= 0.20 {
+                        if (now - lastEmit) >= 0.25 {
                             lastEmit = now
                             onProgress(sentBytes, totalBytes)
                         }
@@ -511,7 +557,7 @@ private final class FTPDataSocket: @unchecked Sendable {
 
         // Repli lecture directe (petits fichiers < 256 Ko ou mmap indisponible).
         if !isRegular || fileLength < 262_144 || fileOffset < fileLength {
-            let capacity = 262_144
+            let capacity = 1_048_576
             let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
             defer { buffer.deallocate() }
 
@@ -541,7 +587,7 @@ private final class FTPDataSocket: @unchecked Sendable {
                         sentBytes += Int64(sent)
                         let now = CFAbsoluteTimeGetCurrent()
                         lastActivity = now
-                        if (now - lastEmit) >= 0.20 {
+                        if (now - lastEmit) >= 0.25 {
                             lastEmit = now
                             onProgress(sentBytes, totalBytes)
                         }
@@ -668,7 +714,7 @@ private final class FTPDataSocket: @unchecked Sendable {
                     currentIdx = nil
                 }
 
-                if (now - lastEmit) >= 0.20 {
+                if (now - lastEmit) >= 0.25 {
                     lastEmit = now
                     onProgress(receivedBytes, totalSize)
                 }
@@ -863,7 +909,7 @@ private final class FTPUploadPipeline: @unchecked Sendable {
     private let onProgress: @Sendable (Int64, Int64?) -> Void
     private let continuation: OneShotContinuation<Void>
 
-    private let chunkSize = 262_144
+    private let chunkSize = 524_288
     private let maxInFlight = 8
     private var inFlight = 0
     private var reachedEOF = false
@@ -985,8 +1031,8 @@ private final class FTPDownloadPipeline: @unchecked Sendable {
     private let onProgress: @Sendable (Int64, Int64?) -> Void
     private let continuation: OneShotContinuation<Void>
 
-    private let readLength = 1_048_576
-    private let flushThreshold = 1_048_576
+    private let readLength = 2_097_152
+    private let flushThreshold = 2_097_152
     private var writeBuffer: Data
     private var receivedBytes: Int64 = 0
     private var lastEmit = CFAbsoluteTimeGetCurrent()
@@ -1113,7 +1159,7 @@ actor FTPClient {
         guard !cleanHost.isEmpty else { throw FTPError.invalidHost }
         guard profile.port > 0 else { throw FTPError.invalidPort }
 
-        await log(.info, "Connexion vers \(cleanHost):\(profile.port)...")
+        log(.info, "Connexion vers \(cleanHost):\(profile.port)...")
 
         let conn = try await openTCPConnection(host: cleanHost, port: profile.port, timeout: 14.0, isDataChannel: false)
         self.controlConnection = conn
@@ -1165,7 +1211,7 @@ actor FTPClient {
             currentRemotePath = requestedInitial.isEmpty ? "/" : FTPListingParser.normalizePath(requestedInitial)
         }
 
-        await log(.info, "Session FTP ouverte dans \(currentRemotePath)")
+        log(.info, "Session FTP ouverte dans \(currentRemotePath)")
         return currentRemotePath
     }
 
@@ -1559,6 +1605,37 @@ actor FTPClient {
     // MARK: - Méthodes internes protocole & sockets
 
     private func fetchDirectoryListing(command: String) async throws -> String {
+        let rawData = try await fetchRawListingData(command: command)
+        if let utf8 = String(data: rawData, encoding: .utf8) {
+            return utf8
+        }
+        return String(data: rawData, encoding: .isoLatin1) ?? String(decoding: rawData, as: UTF8.self)
+    }
+
+    private func fetchRawListingData(command: String) async throws -> Data {
+        let candidates = try await resolvePassiveEndpoints()
+        let listingToken = FTPTransferCancellationToken()
+
+        if let fastSocket = try? await FTPDataSocket.connectFirst(candidates: candidates, cancellationToken: listingToken) {
+            fastSocket.attach(to: listingToken)
+            defer {
+                fastSocket.detachAndClose(gracefulWriteShutdown: false, cancellationToken: listingToken)
+            }
+
+            let collectTask = Task<Data, Error> {
+                try await fastSocket.readAllData(cancellationToken: listingToken)
+            }
+
+            do {
+                return try await executeListingTransfer(command: command, collectTask: collectTask)
+            } catch {
+                fastSocket.abort(cancellationToken: listingToken)
+                collectTask.cancel()
+                _ = try? await collectTask.value
+                throw error
+            }
+        }
+
         let dataConn = try await openPassiveDataConnection()
         defer { dataConn.cancel() }
 
@@ -1567,32 +1644,29 @@ actor FTPClient {
         }
 
         do {
-            let initReply = try await sendCommand(command)
-            guard initReply.isPositivePreliminary || initReply.isPositiveCompletion else {
-                dataConn.cancel()
-                _ = try? await collectTask.value
-                throw FTPError.serverError(initReply.code, initReply.message)
-            }
-
-            let rawData = try await collectTask.value
-
-            if initReply.isPositivePreliminary {
-                let doneReply = try await readReply()
-                guard doneReply.isPositiveCompletion else {
-                    throw FTPError.serverError(doneReply.code, doneReply.message)
-                }
-            }
-
-            if let utf8 = String(data: rawData, encoding: .utf8) {
-                return utf8
-            }
-            return String(data: rawData, encoding: .isoLatin1) ?? String(decoding: rawData, as: UTF8.self)
+            return try await executeListingTransfer(command: command, collectTask: collectTask)
         } catch {
             dataConn.cancel()
             collectTask.cancel()
             _ = try? await collectTask.value
             throw error
         }
+    }
+
+    private func executeListingTransfer(command: String, collectTask: Task<Data, Error>) async throws -> Data {
+        let initReply = try await sendCommand(command)
+        guard initReply.isPositivePreliminary || initReply.isPositiveCompletion else {
+            throw FTPError.serverError(initReply.code, initReply.message)
+        }
+
+        let rawData = try await collectTask.value
+        if initReply.isPositivePreliminary {
+            let doneReply = try await readReply()
+            guard doneReply.isPositiveCompletion else {
+                throw FTPError.serverError(doneReply.code, doneReply.message)
+            }
+        }
+        return rawData
     }
 
     private func resolvePassiveEndpoints() async throws -> [(host: String, port: UInt16)] {
@@ -1626,7 +1700,7 @@ actor FTPClient {
             } catch {
                 lastError = error
                 if candidates.count > 1 && index == 0 {
-                    await log(.info, "Canal passif \(target.host):\(target.port) indisponible, repli sur \(candidates[1].host):\(candidates[1].port)")
+                    log(.info, "Canal passif \(target.host):\(target.port) indisponible, repli sur \(candidates[1].host):\(candidates[1].port)")
                 }
             }
         }
@@ -1754,7 +1828,7 @@ actor FTPClient {
 
     private func sendCommand(_ command: String, redactedLog: String? = nil) async throws -> FTPReply {
         guard let conn = controlConnection else { throw FTPError.notConnected }
-        await log(.cmd, redactedLog ?? command)
+        log(.cmd, redactedLog ?? command)
 
         let wireData = Data((command + "\r\n").utf8)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -1777,7 +1851,7 @@ actor FTPClient {
 
         while true {
             let line = try await readControlLine()
-            await log(.rsp, line)
+            log(.rsp, line)
             collectedLines.append(line)
 
             if let activeCode = expectedCode {
@@ -1964,9 +2038,10 @@ actor FTPClient {
         return UInt16(portInt)
     }
 
-    private func log(_ direction: FTPLogEntry.Direction, _ message: String) async {
-        await MainActor.run {
-            onLog(direction, message)
+    private func log(_ direction: FTPLogEntry.Direction, _ message: String) {
+        let cb = onLog
+        Task { @MainActor in
+            cb(direction, message)
         }
     }
 }
