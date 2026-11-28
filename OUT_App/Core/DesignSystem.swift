@@ -208,3 +208,194 @@ extension View {
         modifier(AppleGroupedCardModifier(cornerRadius: cornerRadius))
     }
 }
+
+/// Vignette carrée arrondie homogène (SF Symbol + fond teinté + bordure fine) style Apple Fichiers.
+struct OUTFileThumbnail: View {
+    let fileExtension: String
+    let isDirectory: Bool
+    var size: CGFloat = 40
+    var cornerRadius: CGFloat = 10
+
+    var body: some View {
+        let visual = OUTFileTypeClassifier.visual(fileExtension: fileExtension, isDirectory: isDirectory)
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(visual.color.opacity(0.14))
+                .frame(width: size, height: size)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(visual.color.opacity(0.24), lineWidth: 0.75)
+                .frame(width: size, height: size)
+            Image(systemName: visual.symbol)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(visual.color)
+        }
+    }
+}
+
+/// Segment générique pour le fil d'Ariane interactif.
+struct OUTBreadcrumbItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let isRoot: Bool
+}
+
+/// Fil d'Ariane horizontal avec défilement automatique vers le dossier actif.
+struct OUTBreadcrumbBar: View {
+    let items: [OUTBreadcrumbItem]
+    let onSelect: (OUTBreadcrumbItem) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        let isLast = (idx == items.count - 1)
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Button {
+                            guard !isLast else { return }
+                            AppHaptics.selection()
+                            onSelect(item)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if item.isRoot {
+                                    Image(systemName: "externaldrive.fill")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                Text(item.title)
+                                    .lineLimit(1)
+                            }
+                            .font(.caption.weight(isLast ? .semibold : .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(isLast ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemFill))
+                            )
+                            .foregroundStyle(isLast ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .id(item.id)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .background(Color(.secondarySystemGroupedBackground))
+            .onChange(of: items.last?.id) { lastID in
+                guard let lastID else { return }
+                withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(lastID, anchor: .trailing)
+                }
+            }
+        }
+    }
+}
+
+/// Vue état vide Apple sobre avec badge icône et action optionnelle.
+struct OUTEmptyStateView: View {
+    let symbol: String
+    var symbolColor: Color = .secondary
+    let title: String
+    let subtitle: String?
+    var actionTitle: String? = nil
+    var actionSymbol: String? = nil
+    var onAction: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(symbolColor.opacity(0.12))
+                    .frame(width: 60, height: 60)
+                Circle()
+                    .strokeBorder(symbolColor.opacity(0.20), lineWidth: 0.75)
+                    .frame(width: 60, height: 60)
+                Image(systemName: symbol)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(symbolColor)
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+
+            if let actionTitle, let onAction {
+                Button {
+                    AppHaptics.selection()
+                    onAction()
+                } label: {
+                    HStack(spacing: 6) {
+                        if let actionSymbol {
+                            Image(systemName: actionSymbol)
+                        }
+                        Text(actionTitle)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 32)
+        .padding(.horizontal, 16)
+    }
+}
+
+/// Bannière de confirmation soignée et discrète avec boutons d'action intégrés.
+struct OUTNoticeToast: View {
+    let message: String
+    var actions: [(title: String, action: () -> Void)] = []
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.teal)
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            ForEach(Array(actions.enumerated()), id: \.offset) { _, act in
+                Button(act.title) {
+                    AppHaptics.selection()
+                    act.action()
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color.teal.opacity(0.16))
+                .foregroundStyle(.teal)
+                .clipShape(Capsule())
+            }
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(4)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .appleGroupedCard(cornerRadius: 14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+}

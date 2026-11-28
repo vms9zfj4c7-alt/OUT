@@ -54,6 +54,7 @@ final class LocalFilesViewModel: ObservableObject {
 
     var isAtRoot: Bool { service.isAtRoot }
     var relativePathDisplay: String { service.relativePathDisplay }
+    var pathBreadcrumbs: [(name: String, url: URL)] { service.pathBreadcrumbs }
     var totalFolderSizeText: String {
         OUTFormatters.formatSize(service.totalBytesInFolder)
     }
@@ -62,11 +63,20 @@ final class LocalFilesViewModel: ObservableObject {
         service.refresh()
     }
 
+    func navigate(to url: URL) {
+        service.navigate(to: url)
+    }
+
     func openItem(_ item: LocalFileItem) {
         if item.isDirectory {
             service.enterDirectory(item)
         } else {
-            previewItem = PreviewFileItem(url: item.url)
+            let fileURLs = filteredItems.filter { !$0.isDirectory }.map(\.url)
+            if let idx = fileURLs.firstIndex(of: item.url) {
+                previewItem = PreviewFileItem(urls: fileURLs, initialIndex: idx)
+            } else {
+                previewItem = PreviewFileItem(url: item.url)
+            }
         }
     }
 

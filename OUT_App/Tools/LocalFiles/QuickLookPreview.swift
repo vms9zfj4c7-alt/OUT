@@ -1,18 +1,42 @@
 import SwiftUI
 import QuickLook
 
-/// Aperçu natif iOS (PDF, images, vidéo, texte, archives) via QLPreviewController.
+/// Élément de prévisualisation QuickLook multi-fichiers pour naviguer d'un fichier à l'autre par balayage.
+struct PreviewFileItem: Identifiable, Equatable {
+    let id = UUID()
+    let urls: [URL]
+    let initialIndex: Int
+
+    var primaryURL: URL? {
+        urls.indices.contains(initialIndex) ? urls[initialIndex] : urls.first
+    }
+
+    init(url: URL) {
+        self.urls = [url]
+        self.initialIndex = 0
+    }
+
+    init(urls: [URL], initialIndex: Int) {
+        self.urls = urls
+        self.initialIndex = urls.isEmpty ? 0 : min(max(0, initialIndex), urls.count - 1)
+    }
+}
+
+/// Aperçu natif iOS (PDF, images, vidéo, texte, archives) via QLPreviewController avec navigation fichier par fichier.
 struct QuickLookPreviewSheet: UIViewControllerRepresentable {
-    let url: URL
+    let item: PreviewFileItem
     @Environment(\.dismiss) private var dismiss
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(url: url, onDismiss: { dismiss() })
+        Coordinator(urls: item.urls, initialIndex: item.initialIndex, onDismiss: { dismiss() })
     }
 
     func makeUIViewController(context: Context) -> UINavigationController {
         let preview = QLPreviewController()
         preview.dataSource = context.coordinator
+        if item.urls.indices.contains(item.initialIndex) {
+            preview.currentPreviewItemIndex = item.initialIndex
+        }
         preview.navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "Fermer",
             style: .done,
@@ -23,19 +47,26 @@ struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
-        guard context.coordinator.url != url else { return }
-        context.coordinator.url = url
+        let changed = context.coordinator.urls != item.urls || context.coordinator.currentIndex != item.initialIndex
+        guard changed else { return }
+        context.coordinator.urls = item.urls
+        context.coordinator.currentIndex = item.initialIndex
         if let preview = uiViewController.viewControllers.first as? QLPreviewController {
             preview.reloadData()
+            if item.urls.indices.contains(item.initialIndex) {
+                preview.currentPreviewItemIndex = item.initialIndex
+            }
         }
     }
 
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        var url: URL
+        var urls: [URL]
+        var currentIndex: Int
         private let onDismiss: () -> Void
 
-        init(url: URL, onDismiss: @escaping () -> Void) {
-            self.url = url
+        init(urls: [URL], initialIndex: Int, onDismiss: @escaping () -> Void) {
+            self.urls = urls
+            self.currentIndex = initialIndex
             self.onDismiss = onDismiss
         }
 
@@ -44,11 +75,11 @@ struct QuickLookPreviewSheet: UIViewControllerRepresentable {
         }
 
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
-            1
+            urls.count
         }
 
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
+            urls[index] as NSURL
         }
     }
 }

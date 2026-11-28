@@ -34,6 +34,7 @@ final class FTPViewModel: ObservableObject {
     @Published private(set) var recursiveSearchResults: [FTPItem] = []
     @Published private(set) var displayedItems: [FTPItem] = []
     @Published private(set) var isLoadingDirectory: Bool = false
+    @Published private(set) var isRefreshingInBackground: Bool = false
     @Published private(set) var isSearchingRecursive: Bool = false
     let transferState = FTPTransferState()
     @Published private(set) var lastDownloadedFile: PreviewFileItem?
@@ -50,7 +51,10 @@ final class FTPViewModel: ObservableObject {
     private var ftpClient: FTPClient!
     private var activeTransferToken: FTPTransferCancellationToken?
     private var recursiveSearchTask: Task<Void, Never>?
+    private var navigationTask: Task<Void, Never>?
     private var activeProfileInSession: FTPServerProfile?
+    private var directoryCache: [String: [FTPItem]] = [:]
+    private var downloadedPreviewCache: [String: URL] = [:]
     private var cancellables: Set<AnyCancellable> = []
 
     init(localFilesService: LocalFilesService, localNetworkManager: LocalNetworkManager) {
@@ -76,6 +80,29 @@ final class FTPViewModel: ObservableObject {
 
     var canGoUp: Bool {
         isConnected && FTPListingParser.normalizePath(currentPath) != "/"
+    }
+
+    var previewableFilesInFolder: [FTPItem] {
+        displayedItems.filter { !$0.isDirectory }
+    }
+
+    var folderSummaryText: String {
+        let total = displayedItems.count
+        guard total > 0 else { return "" }
+        let dirs = displayedItems.filter(\.isDirectory).count
+        let files = total - dirs
+        var parts: [String] = []
+        if dirs > 0 { parts.append("\(dirs) dossier\(dirs > 1 ? "s" : "")") }
+        if files > 0 { parts.append("\(files) fichier\(files > 1 ? "s" : "")") }
+        return parts.joined(separator: " • ")
+    }
+
+    func isCachedLocally(_ item: FTPItem) -> Bool {
+        guard !item.isDirectory,
+              let url = downloadedPreviewCache[previewCacheKey(for: item)] else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     var pathBreadcrumbs: [(name: String, path: String)] {
@@ -216,14 +243,19 @@ final class FTPViewModel: ObservableObject {
     }
 
     func disconnect() {
+        navigationTask?.cancel()
+        navigationTask = nil
         recursiveSearchTask?.cancel()
         recursiveSearchTask = nil
         activeTransferToken?.cancel()
         activeTransferToken = nil
         transferState.task = nil
         activeProfileInSession = nil
+        directoryCache.removeAll()
+        downloadedPreviewCache.removeAll()
         isSearchingRecursive = false
         isLoadingDirectory = false
+        isRefreshingInBackground = false
 
         Task {
             await ftpClient.disconnect()
@@ -251,14 +283,16 @@ final class FTPViewModel: ObservableObject {
 
     func navigate(to path: String) {
         guard isConnected else { return }
+        let normalized = FTPListingParser.normalizePath(path)
+        navigationTask?.cancel()
         recursiveSearchTask?.cancel()
         isSearchingRecursive = false
         recursiveSearchResults = []
         if searchScope == .recursive {
             searchScope = .currentFolder
         }
-        Task {
-            await loadDirectory(path: path)
+        navigationTask = Task {
+            await loadDirectory(path: normalized, forceRefresh: false)
         }
     }
 
@@ -268,25 +302,46 @@ final class FTPViewModel: ObservableObject {
             triggerRecursiveSearch(query: searchText)
             return
         }
-        Task {
-            await loadDirectory(path: currentPath)
+        navigationTask?.cancel()
+        let path = currentPath
+        navigationTask = Task {
+            await loadDirectory(path: path, forceRefresh: true)
         }
     }
 
-    private func loadDirectory(path: String) async {
-        isLoadingDirectory = true
-        defer { isLoadingDirectory = false }
+    private func loadDirectory(path: String, forceRefresh: Bool = false) async {
+        let normalized = FTPListingParser.normalizePath(path)
+        if !forceRefresh, let cached = directoryCache[normalized] {
+            currentPath = normalized
+            if case .connected(let h, _) = connectionState {
+                connectionState = .connected(host: h, path: normalized)
+            }
+            directoryItems = cached
+            isLoadingDirectory = false
+            isRefreshingInBackground = true
+        } else {
+            isLoadingDirectory = true
+            isRefreshingInBackground = false
+        }
+
+        defer {
+            isLoadingDirectory = false
+            isRefreshingInBackground = false
+        }
 
         do {
             let result = try await withIdleReconnectRetry {
-                try await ftpClient.listDirectory(path: path)
+                try await ftpClient.listDirectory(path: normalized)
             }
+            guard !Task.isCancelled else { return }
+            directoryCache[result.resolvedPath] = result.items
             currentPath = result.resolvedPath
             if case .connected(let h, _) = connectionState {
                 connectionState = .connected(host: h, path: result.resolvedPath)
             }
             directoryItems = result.items
         } catch {
+            guard !Task.isCancelled else { return }
             reportError(error)
         }
     }
@@ -317,6 +372,18 @@ final class FTPViewModel: ObservableObject {
 
     func downloadItem(_ item: FTPItem, openPreviewAfter: Bool = false) {
         guard isConnected, !item.isDirectory else { return }
+
+        let cacheKey = previewCacheKey(for: item)
+        if openPreviewAfter,
+           let cachedURL = downloadedPreviewCache[cacheKey],
+           FileManager.default.fileExists(atPath: cachedURL.path) {
+            let cachedPreview = PreviewFileItem(url: cachedURL)
+            self.lastDownloadedFile = cachedPreview
+            self.previewItem = cachedPreview
+            AppHaptics.selection()
+            return
+        }
+
         guard transferState.task == nil else {
             errorMessage = "Un transfert est déjà en cours."
             return
@@ -359,6 +426,7 @@ final class FTPViewModel: ObservableObject {
                     tempURL: tempURL,
                     preferredFilename: item.name
                 )
+                self.downloadedPreviewCache[cacheKey] = savedURL
                 self.transferState.task = nil
                 self.activeTransferToken = nil
                 let downloadedItem = PreviewFileItem(url: savedURL)
@@ -459,7 +527,8 @@ final class FTPViewModel: ObservableObject {
                     ? "Envoyé : \(lastUploadedName)"
                     : "\(uploadedCount) fichiers envoyés sur FTP"
                 AppHaptics.success()
-                await self.loadDirectory(path: destFolder)
+                self.directoryCache.removeValue(forKey: destFolder)
+                await self.loadDirectory(path: destFolder, forceRefresh: true)
             } catch {
                 if case FTPError.transferCancelled = error {
                     self.statusNotice = uploadedCount > 0 ? "Envoi interrompu (\(uploadedCount)/\(sources.count))." : "Envoi annulé."
@@ -580,7 +649,8 @@ final class FTPViewModel: ObservableObject {
                 }
                 statusNotice = "Dossier créé : \(name)"
                 AppHaptics.success()
-                await loadDirectory(path: currentPath)
+                directoryCache.removeValue(forKey: currentPath)
+                await loadDirectory(path: currentPath, forceRefresh: true)
             } catch {
                 reportError(error)
                 AppHaptics.warning()
@@ -597,7 +667,8 @@ final class FTPViewModel: ObservableObject {
                 }
                 statusNotice = "Renommé en : \(newName)"
                 AppHaptics.success()
-                await loadDirectory(path: currentPath)
+                directoryCache.removeValue(forKey: currentPath)
+                await loadDirectory(path: currentPath, forceRefresh: true)
             } catch {
                 reportError(error)
                 AppHaptics.warning()
@@ -614,12 +685,20 @@ final class FTPViewModel: ObservableObject {
                 }
                 statusNotice = "Supprimé : \(item.name)"
                 AppHaptics.soft()
-                await loadDirectory(path: currentPath)
+                directoryCache.removeValue(forKey: currentPath)
+                if item.isDirectory {
+                    directoryCache.removeValue(forKey: item.fullPath)
+                }
+                await loadDirectory(path: currentPath, forceRefresh: true)
             } catch {
                 reportError(error)
                 AppHaptics.warning()
             }
         }
+    }
+
+    private func previewCacheKey(for item: FTPItem) -> String {
+        "\(item.fullPath)|\(item.size ?? -1)|\(item.modifiedDate?.timeIntervalSince1970 ?? 0)"
     }
 
     func clearLogs() {

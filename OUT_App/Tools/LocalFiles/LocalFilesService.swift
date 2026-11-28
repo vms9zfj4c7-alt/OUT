@@ -61,6 +61,20 @@ final class LocalFilesService: ObservableObject {
         return suffix.isEmpty ? "/" : suffix
     }
 
+    var pathBreadcrumbs: [(name: String, url: URL)] {
+        var crumbs: [(String, URL)] = [("Documents", rootDirectory)]
+        let rootPath = rootDirectory.standardizedFileURL.path
+        let curPath = currentDirectory.standardizedFileURL.path
+        guard curPath != rootPath, curPath.hasPrefix(rootPath) else { return crumbs }
+        let rel = String(curPath.dropFirst(rootPath.count))
+        var running = rootDirectory
+        for comp in rel.split(separator: "/", omittingEmptySubsequences: true) {
+            running = running.appendingPathComponent(String(comp), isDirectory: true)
+            crumbs.append((String(comp), running))
+        }
+        return crumbs
+    }
+
     func refresh() {
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         do {
@@ -98,7 +112,17 @@ final class LocalFilesService: ObservableObject {
 
     func enterDirectory(_ item: LocalFileItem) {
         guard item.isDirectory else { return }
-        currentDirectory = item.url
+        navigate(to: item.url)
+    }
+
+    func navigate(to directoryURL: URL) {
+        let targetPath = directoryURL.standardizedFileURL.path
+        let rootPath = rootDirectory.standardizedFileURL.path
+        if targetPath.hasPrefix(rootPath) {
+            currentDirectory = directoryURL
+        } else {
+            currentDirectory = rootDirectory
+        }
         refresh()
     }
 

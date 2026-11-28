@@ -20,7 +20,7 @@ struct OutilsHomeView: View {
                             dotSize: 9
                         )
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(ftpViewModel.isConnected ? "FTP : \(ftpViewModel.connectionState.statusText)" : localNetworkManager.snapshot.statusSummary)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
@@ -59,7 +59,7 @@ struct OutilsHomeView: View {
                             .controlSize(.small)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
                 } header: {
                     Text("État réseau")
                 }
@@ -147,8 +147,11 @@ private struct ToolRowContent: View {
     var body: some View {
         HStack(spacing: 14) {
             ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(tool.accentColor.opacity(0.15))
+                    .frame(width: 44, height: 44)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(tool.accentColor.opacity(0.24), lineWidth: 0.75)
                     .frame(width: 44, height: 44)
                 Image(systemName: tool.symbolName)
                     .font(.title3.weight(.semibold))

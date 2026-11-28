@@ -15,48 +15,46 @@ struct LocalFilesView: View {
     @State private var itemToRename: LocalFileItem?
     @State private var renameText = ""
     @State private var itemToDelete: LocalFileItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let notice = viewModel.statusNotice {
-                    HStack {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.white)
-                        Text(notice)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                        Spacer()
-                        Button {
-                            viewModel.statusNotice = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                        }
+                    OUTNoticeToast(message: notice) {
+                        viewModel.statusNotice = nil
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.teal)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
+
+                OUTBreadcrumbBar(
+                    items: viewModel.pathBreadcrumbs.map {
+                        OUTBreadcrumbItem(
+                            id: $0.url.path,
+                            title: $0.name,
+                            isRoot: $0.url == viewModel.service.rootDirectory
+                        )
+                    }
+                ) { selected in
+                    viewModel.navigate(to: URL(fileURLWithPath: selected.id))
+                }
+
+                Divider()
 
                 List {
                     Section {
                         if viewModel.filteredItems.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass")
-                                    .font(.title2)
-                                    .foregroundStyle(.secondary)
-                                Text(viewModel.searchText.isEmpty ? "Aucun fichier local" : "Aucun résultat")
-                                    .font(.subheadline.weight(.semibold))
-                                    .multilineTextAlignment(.center)
-                                Text("Les téléchargements FTP et imports iPhone apparaissent ici et dans l'app Fichiers.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
+                            OUTEmptyStateView(
+                                symbol: viewModel.searchText.isEmpty ? "folder" : "magnifyingglass",
+                                symbolColor: viewModel.searchText.isEmpty ? .teal : .secondary,
+                                title: viewModel.searchText.isEmpty ? "Aucun fichier local" : "Aucun résultat",
+                                subtitle: viewModel.searchText.isEmpty
+                                    ? "Les téléchargements FTP et imports iPhone apparaissent ici et dans l'app Fichiers."
+                                    : "Aucun élément ne correspond à « \(viewModel.searchText) ».",
+                                actionTitle: viewModel.searchText.isEmpty ? "Importer un fichier" : nil,
+                                actionSymbol: viewModel.searchText.isEmpty ? "doc.badge.plus" : nil,
+                                onAction: viewModel.searchText.isEmpty ? { showFileImporter = true } : nil
+                            )
                             .listRowBackground(Color.clear)
                         } else {
                             ForEach(viewModel.filteredItems) { item in
@@ -123,6 +121,7 @@ struct LocalFilesView: View {
                 }
                 .searchable(text: $viewModel.searchText, prompt: "Rechercher un fichier local...")
             }
+            .animation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion), value: viewModel.statusNotice != nil)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Fichiers")
             .navigationBarTitleDisplayMode(.inline)
@@ -204,7 +203,7 @@ struct LocalFilesView: View {
                 viewModel.importPhotos(picked)
             }
             .sheet(item: $viewModel.previewItem) { item in
-                QuickLookPreviewSheet(url: item.url)
+                QuickLookPreviewSheet(item: item)
             }
             .alert("Nouveau dossier local", isPresented: $showNewFolderAlert) {
                 TextField("Nom du dossier", text: $newFolderName)
@@ -270,19 +269,15 @@ private struct LocalFileRowView: View {
     let onUploadFTP: () -> Void
 
     var body: some View {
-        let visual = OUTFileTypeClassifier.visual(fileExtension: item.fileExtension, isDirectory: item.isDirectory)
-
         HStack(spacing: 12) {
             Button(action: onTap) {
                 HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(visual.color.opacity(0.14))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: visual.symbol)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(visual.color)
-                    }
+                    OUTFileThumbnail(
+                        fileExtension: item.fileExtension,
+                        isDirectory: item.isDirectory,
+                        size: 40,
+                        cornerRadius: 10
+                    )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.name)
