@@ -1,37 +1,98 @@
-# OUT (Boîte à outils fichiers & transfert iOS)
+# OUT — Documentation & Handoff Agent
 
-Application iPhone / iPad (**iOS 16+**, **SwiftUI**, **Network**, **QuickLook**, **PhotosUI**, architecture modulaire **MVVM**) conçue pour regrouper vos utilitaires de transfert, récupération et gestion de fichiers, et accueillir de nouveaux outils au fur et à mesure.
-
----
-
-## Outils disponibles
-
-### 1. Client FTP (`Tools/FTP/`)
-- Connexion directe par **adresse IP / hôte**, **port** (`21` par défaut), **identifiant**, **mot de passe** et dossier initial.
-- Gestion des **serveurs favoris** enregistrés localement pour se reconnecter en un appui.
-- Mode passif (`PASV` / `EPSV`) avec option **Forcer l'IP hôte en mode passif (NAT)** pour les serveurs derrière routeur/box.
-- Navigation par dossiers (`CWD`, `Parent`, fil d'Ariane cliquable), tri (`Nom`, `Taille`, `Date`), création de dossier (`MKD`), renommage (`RNFR`/`RNTO`) et suppression (`DELE`/`RMD`).
-- **Barre de recherche intégrée** : filtrage instantané dans le dossier courant ou recherche récursive dans les sous-dossiers.
-- **Envoi & Récupération en streaming** (`64 Ko` par bloc) :
-  - Récupérer n'importe quel fichier distant vers le **Coffre Local OUT** (avec barre de progression, annulation et aperçu immédiat).
-  - Envoyer un fichier depuis **Fichiers iPhone**, **Photothèque** ou le **Coffre Local OUT**.
-- **Journal protocole FTP** consultable à tout moment (`CMD` / `RSP`, mot de passe masqué).
-
-### 2. Coffre Local OUT (`Tools/LocalFiles/`)
-- Stockage dans `Documents/` visible directement dans l'application **Fichiers** d'Apple (`Sur mon iPhone > OUT`).
-- Barre de recherche, tri, sous-dossiers, import multiple depuis Fichiers iPhone / Photothèque, aperçu natif **QuickLook** (`PDF`, images, vidéos, texte, archives), **Partage iOS** et envoi direct vers le serveur FTP connecté.
-
-### 3. Testeur IP & Port (`Tools/NetworkProbe/`)
-- Affiche en temps réel l'adresse IP Wi-Fi de l'iPhone et détecte la présence d'un VPN actif.
-- Teste la joignabilité TCP directe sur n'importe quelle paire `IP:Port` (ex. `21`, `1337`, `22`, `80`, `8888`) avec mesure de latence en millisecondes et diagnostic précis (`Réseau local iOS bloqué`, `Port refusé`, `Hôte introuvable`).
-
-### 4. Architecture modulaire (`Tools/Registry/ToolRegistry.swift`)
-Chaque futur outil (serveur Wi-Fi HTTP, SFTP, scanner réseau, etc.) peut être ajouté comme module autonome dans `OUT_App/Tools/` et enregistré dans `ToolRegistry`.
+Application iOS / iPadOS (**iOS 16.0+**, **SwiftUI**, **Swift 5.0**, architecture modulaire **MVVM**) dédiée au transfert, à la récupération et à la gestion de fichiers, conçue pour recevoir de nouveaux outils modulaires au fil du temps.
 
 ---
 
-## Compilation IPA via GitHub Actions (sans Mac)
+## 1. État actuel du projet
 
-1. Poussez le contenu de ce dossier (`OUT`) dans un dépôt GitHub sur la branche `main`.
-2. Le workflow `.github/workflows/build-ipa.yml` génère `OUT.xcodeproj` via `xcodegen generate`, compile l'application en `Release` pour iOS 16.0+, produit l'artefact **`OUT-unsigned-ipa`** et publie `OUT-unsigned.ipa` dans la Release `latest`.
-3. Installez `OUT-unsigned.ipa` sur votre iPhone avec **Sideloadly**, **AltStore** ou **SideStore**.
+L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) et génère l'artefact `OUT-unsigned-ipa` ainsi que la Release `latest`.
+
+### Fonctionnalités opérationnelles
+- **Client FTP (`OUT_App/Tools/FTP/`)** :
+  - Connexion TCP directe (`Network.framework`) par IP / hôte, port (`21` par défaut, raccourcis `21` / `1337`), identifiant, mot de passe (avec bouton afficher/masquer) et favoris sauvegardés dans `UserDefaults`.
+  - Options avancées repliables : dossier initial, nom du favori, forçage IP hôte en mode passif (`NAT`) + repli automatique sur l'IP de contrôle si l'IP `PASV` échoue.
+  - Handshake allégé (`USER` -> `PASS` -> `TYPE I` -> `PWD`) et reconnexion automatique transparente si le serveur ferme la session après inactivité.
+  - Navigation dossiers (`CWD`, `Retour`, fil d'Ariane horizontal), tri (`Nom`, `Taille`, `Date`), barre de recherche `.searchable` avec portée **Dossier actuel** / **Sous-dossiers** (recherche récursive BFS bornée).
+  - Transferts optimisés en streaming :
+    - Envoi (`STOR`) par pipeline `FTPUploadPipeline` (`256 Ko` par bloc, jusqu'à 3 blocs en vol, attente du code `226` avant fermeture socket).
+    - Récupération (`RETR`) par `FTPDownloadPipeline` (lectures réseau `512 Ko`, tampon disque `256 Ko`).
+    - Sélection multiple depuis Fichiers iPhone ou Photothèque (jusqu'à 20 médias), annulation immédiate (`FTPTransferCancellationToken`), barre de progression avec vitesse (`Mo/s` / `Ko/s`) et ETA.
+  - Fin de flux `NWConnection` sécurisée : `isComplete` et l'erreur `POSIX 96 (ENODATA / No message available on stream)` sont traités proprement comme une fin de transfert normale (dans `receiveChunk` et `FTPDownloadPipeline`).
+  - Journal protocole (`CMD` avec `PASS` masqué, `RSP`, `INFO`, `ERR`) accessible depuis la barre d'outils et directement depuis les alertes d'erreur.
+- **Permissions Réseau local / Wi-Fi (`OUT_App/Core/NetworkDiagnostics.swift`)** :
+  - Déclaration `NSLocalNetworkUsageDescription` et `NSBonjourServices: [_ftp._tcp]` dans `project.yml`.
+  - `LocalNetworkManager` utilise `NWPathMonitor` et déclenche `NWBrowser` (`_ftp._tcp`) dès l'ouverture pour provoquer la boîte de dialogue iOS *Réseau local* et activer l'interrupteur **Réglages > OUT > Réseau local**.
+  - Détection explicite de `NWPath.UnsatisfiedReason.localNetworkDenied` et `-65570` (`PolicyDenied`) avec bouton direct **Ouvrir Réglages** (`UIApplication.openSettingsURLString`).
+- **Coffre Local (`OUT_App/Tools/LocalFiles/`)** :
+  - Stockage dans `Documents/` exposé à l'app **Fichiers** d'Apple (`UIFileSharingEnabled: true`, `LSSupportsOpeningDocumentsInPlace: true`).
+  - Import multiple Fichiers/Photos, sous-dossiers, recherche, tri, aperçu natif **QuickLook**, partage (`ShareLink`) et envoi direct vers le serveur FTP connecté.
+- **Testeur IP & Port (`OUT_App/Tools/NetworkProbe/`)** :
+  - Affiche l'IP Wi-Fi courante (`en0` via `getifaddrs`), détecte un VPN actif (`utun`/`ipsec`/`ppp`) et teste la joignabilité TCP d'une paire `IP:Port` avec latence en `ms`.
+
+---
+
+## 2. Arborescence des fichiers
+
+- `project.yml` : configuration XcodeGen (`iOS 16.0`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`).
+- `.github/workflows/build-ipa.yml` : workflow CI macOS (`xcodegen generate`, `xcodebuild` Release sans signature, empaquetage `OUT-unsigned.ipa`, publication Release `latest`).
+- `OUT_App/App/OUTApp.swift` : point d'entrée `@main` créant `LocalNetworkManager`, `FTPViewModel` et `LocalFilesViewModel`.
+- `OUT_App/Core/DesignSystem.swift` : courbes `AppleMotion`, haptiques `AppHaptics`, formateurs en cache `OUTFormatters`, classification `OUTFileTypeClassifier`, `LivePulseBeacon`.
+- `OUT_App/Core/NetworkDiagnostics.swift` : `LocalNetworkManager`, `NetworkDiagnostics` (IP Wi-Fi, détection VPN, sonde TCP, détection `localNetworkDenied`).
+- `OUT_App/Tools/Registry/ToolRegistry.swift` : `OUTTab`, `OUTToolID`, `OUTToolDescriptor`, `ToolRegistry.allTools`.
+- `OUT_App/Views/MainTabView.swift` : `TabView` à 3 onglets (`Outils`, `FTP`, `Fichiers`), mémorisation de l'onglet via `@AppStorage` (défaut sur `FTP`).
+- `OUT_App/Views/OutilsHomeView.swift` : tableau de bord des outils + état réseau en direct.
+- `OUT_App/Tools/FTP/` : `FTPModels.swift`, `FTPListingParser.swift`, `FTPClient.swift`, `FTPViewModel.swift`, `FTPView.swift`.
+- `OUT_App/Tools/LocalFiles/` : `LocalFilesService.swift`, `LocalFilesViewModel.swift`, `LocalFilesView.swift`, `QuickLookPreview.swift`.
+- `OUT_App/Tools/NetworkProbe/` : `NetworkProbeViewModel.swift`, `NetworkProbeView.swift`.
+- `OUT_App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` : icône opaque `1024x1024` RGB.
+
+---
+
+## 3. Règles strictes de conception, code et design (OBLIGATOIRE)
+
+### Règles rédactionnelles et visuelles
+1. **Zéro emoji nulle part** : aucun emoji Unicode dans l'interface SwiftUI, les chaînes de caractères, les commentaires, les fichiers Markdown ou les réponses utilisateur.
+2. **Langue française** : toute l'interface utilisateur, les erreurs et les réponses sont en français clair et concis.
+3. **Design Apple natif (Apple HIG & Designing Fluid Interfaces)** :
+   - Privilégier les composants iOS natifs sobres (`NavigationStack`, `List` `.insetGrouped`, `Form`, `.searchable`, `.searchScopes`, `.swipeActions`, `QuickLook`, `ShareLink`).
+   - Zéro texte explicatif ou promotionnel superflu dans l'interface (pas de blocs de "roadmap" visibles dans l'app).
+   - Icônes SF Symbols propres et cohérentes via `OUTFileTypeClassifier.visual(fileExtension:isDirectory:)` dans des vignettes carrées arrondies (`cornerRadius: 9` ou `11`), avec bon contraste en mode clair et sombre.
+   - Courbes physiques `AppleMotion` : amortissement critique `1.0` par défaut (`fluidSpring` / `gentleSpring`), léger rebond `0.80` uniquement au relâchement tactile (`pressSpring`), avec respect strict de `@Environment(\.accessibilityReduceMotion)`.
+   - Retour haptique léger/sélection/succès via `AppHaptics`.
+   - Dans un `Form` ou une `List`, toujours appliquer `.buttonStyle(.borderless)` ou `.buttonStyle(.plain)` sur les boutons placés dans un `HStack` de ligne pour éviter que toute la ligne capture le toucher.
+
+### Contraintes techniques iOS 16.0+ et Swift Concurrency
+1. **Déploiement strict iOS 16.0+** :
+   - Ne **jamais** utiliser d'API iOS 17+ (`@Observable`, `.snappy`, `.bouncy`, `.smooth`, `.symbolEffect`, `.fontDesign`, `ContentUnavailableView`, `.sensoryFeedback`).
+   - Toujours utiliser `.onChange(of:) { newValue in ... }` à **1 seul paramètre** (jamais la signature à 2 paramètres ni `initial:`).
+2. **IPA non signé (Sideloadly / AltStore / SideStore)** :
+   - Ne jamais ajouter d'entitlement nécessitant un compte Apple Developer payant (ex. multicast broadcast ou `Access WiFi Information`).
+3. **Concurrence Swift / Xcode 16** :
+   - Ne jamais capturer de variable `var` mutable dans une closure `@Sendable` (`DispatchWorkItem`, `NWConnection.stateUpdateHandler`, `NWConnection.receive`, `NWBrowser` handlers, `Task`). Utiliser des boîtes `@unchecked Sendable` protégées par `NSLock` (`OneShotContinuation`, `TCPConnectStateBox`) ou des copies `let` immuables avant d'entrer dans la closure.
+   - Ne jamais lire directement une propriété d'un `actor` (comme `self.networkQueue` ou `self.onLog`) depuis l'intérieur d'une closure `@Sendable` : extraire d'abord `let queue = self.networkQueue` en variable locale avant la closure.
+   - Éviter d'accéder à des propriétés `@MainActor` dans un `deinit` d'une classe `@MainActor`.
+   - Toujours conserver une référence forte sur un pipeline asynchrone pendant son exécution sur GCD (ne pas utiliser `[weak self]` dans `start()` si aucun appelant ne retient l'objet).
+
+### Règle d'architecture modulaire pour ajouter de nouveaux outils
+- Ne pas ajouter d'onglets supplémentaires dans `MainTabView` (garder 3 onglets : `Outils`, `FTP`, `Fichiers`).
+- Pour tout nouvel outil :
+  1. Créer un module dédié sous `OUT_App/Tools/<NomOutil>/`.
+  2. Ajouter son identifiant dans `OUTToolID` et sa fiche dans `ToolRegistry.allTools` (`OUT_App/Tools/Registry/ToolRegistry.swift`).
+  3. L'ouvrir via `NavigationLink` depuis `OutilsHomeView` (ou partager un service injecté depuis `OUTApp.swift` si nécessaire).
+- Outils futurs envisageables : serveur Wi-Fi HTTP/WebDAV embarqué sur l'iPhone, SFTP/SSH, client SMB, extraction/compression ZIP, partage QR/AirDrop réseau local.
+
+---
+
+## 4. Git, SSH et Compilation GitHub Actions
+
+- **Dépôt distant** : `git@github.com:vms9zfj4c7-alt/OUT.git` (branche `main`).
+- **Configuration SSH locale** : ce dépôt utilise une Deploy Key dédiée configurée dans `.git/config` :
+  - `core.sshcommand = ssh -4 -i ~/.ssh/id_ed25519_out -o IdentitiesOnly=yes`
+  - **Attention** : ne jamais modifier `~/.ssh/id_ed25519` (utilisée séparément par le projet `ArduinoBLEController`) et ne pas utiliser `gh` (non installé).
+- **Vérification avant `git push`** :
+  - Vérifier l'absence totale d'emojis et d'APIs iOS 17+ sur tous les fichiers `.swift`, `project.yml` et `README.md`.
+  - Si un nouveau dossier ou fichier est ajouté, `xcodegen generate` sur CI inclut automatiquement `OUT_App/**`. Vérifier tout nouveau framework système dans `project.yml` (`dependencies:`).
+- **Suivi du build CI sans saturer le quota GitHub REST API (60 req/h)** :
+  - Après `git push origin main`, attendre environ 85 secondes puis vérifier l'avancement via SSH avec `git ls-remote --tags origin "refs/tags/latest*"` jusqu'à ce que le tag `latest` pointe sur le nouveau SHA.
+  - Effectuer au maximum un appel IPv4 vers `api.github.com` pour relever l'ID/statut du run si besoin, puis télécharger l'IPA depuis `https://github.com/vms9zfj4c7-alt/OUT/releases/download/latest/OUT-unsigned.ipa` vers `../OUT-unsigned.ipa` et régénérer l'archive `../OUT_iOS_Project.zip` (en excluant `.git`, `build`, `DerivedData`, `.DS_Store`).
