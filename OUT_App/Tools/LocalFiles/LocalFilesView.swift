@@ -27,6 +27,10 @@ struct LocalFilesView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                FTPTransferProgressBanner(transferState: ftpViewModel.transferState) {
+                    ftpViewModel.cancelActiveTransfer()
+                }
+
                 OUTBreadcrumbBar(
                     items: viewModel.pathBreadcrumbs.map {
                         OUTBreadcrumbItem(
@@ -145,17 +149,23 @@ struct LocalFilesView: View {
                     HStack(spacing: 12) {
                         Menu {
                             Button {
-                                showFileImporter = true
+                                DispatchQueue.main.async {
+                                    showFileImporter = true
+                                }
                             } label: {
                                 Label("Importer depuis Fichiers", systemImage: "doc.badge.plus")
                             }
                             Button {
-                                showPhotosPicker = true
+                                DispatchQueue.main.async {
+                                    showPhotosPicker = true
+                                }
                             } label: {
                                 Label("Importer depuis Photothèque", systemImage: "photo.on.rectangle.angled")
                             }
                             Button {
-                                showNewFolderAlert = true
+                                DispatchQueue.main.async {
+                                    showNewFolderAlert = true
+                                }
                             } label: {
                                 Label("Nouveau dossier", systemImage: "folder.badge.plus")
                             }
@@ -183,18 +193,22 @@ struct LocalFilesView: View {
             .onAppear {
                 viewModel.refresh()
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                viewModel.importPickedFiles(result)
-            }
-            .photosPicker(
-                isPresented: $showPhotosPicker,
-                selection: $selectedPhotoItems,
-                maxSelectionCount: 20,
-                matching: .any(of: [.images, .videos])
+            .background(
+                Color.clear
+                    .sheet(isPresented: $showFileImporter) {
+                        OUTDocumentPickerSheet { urls in
+                            viewModel.importPickedURLs(urls)
+                        }
+                    }
+            )
+            .background(
+                Color.clear
+                    .photosPicker(
+                        isPresented: $showPhotosPicker,
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 20,
+                        matching: .any(of: [.images, .videos])
+                    )
             )
             .onChange(of: selectedPhotoItems) { newItems in
                 guard !newItems.isEmpty else { return }

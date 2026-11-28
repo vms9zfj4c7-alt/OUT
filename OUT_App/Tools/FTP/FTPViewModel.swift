@@ -452,19 +452,21 @@ final class FTPViewModel: ObservableObject {
     }
 
     private enum FTPUploadSource {
-        case fileURL(url: URL, name: String, securityScoped: Bool)
+        case fileURL(url: URL, name: String, securityScoped: Bool, deleteAfter: Bool)
         case photoItem(item: PhotosPickerItem, index: Int)
     }
 
-    func uploadExternalPickedFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            errorMessage = "Sélection impossible : \(error.localizedDescription)"
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            let sources = urls.map { FTPUploadSource.fileURL(url: $0, name: $0.lastPathComponent, securityScoped: true) }
-            uploadBatch(sources)
+    func uploadExternalPickedURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let sources = urls.map {
+            FTPUploadSource.fileURL(
+                url: $0,
+                name: $0.lastPathComponent,
+                securityScoped: false,
+                deleteAfter: true
+            )
         }
+        uploadBatch(sources)
     }
 
     func uploadPhotoPickerItems(_ items: [PhotosPickerItem]) {
@@ -475,7 +477,7 @@ final class FTPViewModel: ObservableObject {
 
     func uploadLocalFileItem(_ item: LocalFileItem) {
         guard !item.isDirectory else { return }
-        uploadBatch([.fileURL(url: item.url, name: item.name, securityScoped: false)])
+        uploadBatch([.fileURL(url: item.url, name: item.name, securityScoped: false, deleteAfter: false)])
     }
 
     private func uploadBatch(_ sources: [FTPUploadSource]) {
@@ -553,11 +555,11 @@ final class FTPViewModel: ObservableObject {
         let deleteAfter: Bool
 
         switch source {
-        case .fileURL(let url, let name, let scoped):
+        case .fileURL(let url, let name, let scoped, let shouldDelete):
             localURL = url
             displayName = name
             securityScoped = scoped
-            deleteAfter = false
+            deleteAfter = shouldDelete
         case .photoItem(let item, let index):
             let prepTaskID = UUID()
             let prepStart = CFAbsoluteTimeGetCurrent()

@@ -96,38 +96,35 @@ final class LocalFilesViewModel: ObservableObject {
         service.delete(item: item)
     }
 
-    func importPickedFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            errorMessage = "Import impossible : \(error.localizedDescription)"
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            let targetDir = service.currentDirectory
-            Task {
-                let importedCount = await Task.detached(priority: .userInitiated) {
-                    var count = 0
-                    for url in urls {
-                        let accessed = url.startAccessingSecurityScopedResource()
-                        defer {
-                            if accessed { url.stopAccessingSecurityScopedResource() }
-                        }
-                        let dest = LocalFilesService.uniqueDestinationURL(in: targetDir, filename: url.lastPathComponent)
+    func importPickedURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let targetDir = service.currentDirectory
+        Task {
+            let importedCount = await Task.detached(priority: .userInitiated) {
+                var count = 0
+                for url in urls {
+                    let dest = LocalFilesService.uniqueDestinationURL(in: targetDir, filename: url.lastPathComponent)
+                    do {
+                        try FileManager.default.moveItem(at: url, to: dest)
+                        count += 1
+                    } catch {
                         if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                            try? FileManager.default.removeItem(at: url)
                             count += 1
                         }
                     }
-                    return count
-                }.value
-
-                service.refresh()
-                if importedCount > 0 {
-                    statusNotice = importedCount == 1
-                        ? "1 fichier importé dans Coffre Local."
-                        : "\(importedCount) fichiers importés dans Coffre Local."
-                    AppHaptics.success()
-                } else {
-                    errorMessage = "Aucun fichier n'a pu être copié."
                 }
+                return count
+            }.value
+
+            service.refresh()
+            if importedCount > 0 {
+                statusNotice = importedCount == 1
+                    ? "1 fichier importé dans Coffre Local."
+                    : "\(importedCount) fichiers importés dans Coffre Local."
+                AppHaptics.success()
+            } else {
+                errorMessage = "Aucun fichier n'a pu être copié."
             }
         }
     }

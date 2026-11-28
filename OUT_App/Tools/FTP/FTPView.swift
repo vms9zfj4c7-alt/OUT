@@ -71,17 +71,23 @@ struct FTPView: View {
                             }
                             Menu {
                                 Button {
-                                    showFileImporter = true
+                                    DispatchQueue.main.async {
+                                        showFileImporter = true
+                                    }
                                 } label: {
                                     Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
                                 }
                                 Button {
-                                    showPhotosPicker = true
+                                    DispatchQueue.main.async {
+                                        showPhotosPicker = true
+                                    }
                                 } label: {
                                     Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
                                 }
                                 Button {
-                                    showLocalUploadSheet = true
+                                    DispatchQueue.main.async {
+                                        showLocalUploadSheet = true
+                                    }
                                 } label: {
                                     Label("Depuis Coffre OUT", systemImage: "folder")
                                 }
@@ -91,7 +97,9 @@ struct FTPView: View {
 
                             Menu {
                                 Button {
-                                    showNewFolderAlert = true
+                                    DispatchQueue.main.async {
+                                        showNewFolderAlert = true
+                                    }
                                 } label: {
                                     Label("Nouveau dossier", systemImage: "folder.badge.plus")
                                 }
@@ -106,7 +114,9 @@ struct FTPView: View {
                                     }
                                 }
                                 Button {
-                                    showLogsSheet = true
+                                    DispatchQueue.main.async {
+                                        showLogsSheet = true
+                                    }
                                 } label: {
                                     Label("Journal FTP", systemImage: "terminal")
                                 }
@@ -134,18 +144,22 @@ struct FTPView: View {
             .onAppear {
                 viewModel.refreshNetworkStatus()
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                viewModel.uploadExternalPickedFiles(result)
-            }
-            .photosPicker(
-                isPresented: $showPhotosPicker,
-                selection: $selectedPhotoItems,
-                maxSelectionCount: 20,
-                matching: .any(of: [.images, .videos])
+            .background(
+                Color.clear
+                    .sheet(isPresented: $showFileImporter) {
+                        OUTDocumentPickerSheet { urls in
+                            viewModel.uploadExternalPickedURLs(urls)
+                        }
+                    }
+            )
+            .background(
+                Color.clear
+                    .photosPicker(
+                        isPresented: $showPhotosPicker,
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 20,
+                        matching: .any(of: [.images, .videos])
+                    )
             )
             .onChange(of: selectedPhotoItems) { newItems in
                 guard !newItems.isEmpty else { return }
@@ -153,18 +167,27 @@ struct FTPView: View {
                 selectedPhotoItems = []
                 viewModel.uploadPhotoPickerItems(picked)
             }
-            .sheet(isPresented: $showLocalUploadSheet) {
-                LocalUploadPickerSheet(localFilesService: localFilesService) { localItem in
-                    showLocalUploadSheet = false
-                    viewModel.uploadLocalFileItem(localItem)
-                }
-            }
-            .sheet(isPresented: $showLogsSheet) {
-                FTPLogsSheet(viewModel: viewModel)
-            }
-            .sheet(item: $viewModel.previewItem) { item in
-                QuickLookPreviewSheet(item: item)
-            }
+            .background(
+                Color.clear
+                    .sheet(isPresented: $showLocalUploadSheet) {
+                        LocalUploadPickerSheet(localFilesService: localFilesService) { localItem in
+                            showLocalUploadSheet = false
+                            viewModel.uploadLocalFileItem(localItem)
+                        }
+                    }
+            )
+            .background(
+                Color.clear
+                    .sheet(isPresented: $showLogsSheet) {
+                        FTPLogsSheet(viewModel: viewModel)
+                    }
+            )
+            .background(
+                Color.clear
+                    .sheet(item: $viewModel.previewItem) { item in
+                        QuickLookPreviewSheet(item: item)
+                    }
+            )
             .sheet(item: $detailItem) { item in
                 FTPItemDetailsSheet(
                     initialItem: item,
@@ -653,7 +676,7 @@ struct FTPView: View {
 
 }
 
-private struct FTPTransferProgressBanner: View {
+struct FTPTransferProgressBanner: View {
     @ObservedObject var transferState: FTPTransferState
     let onCancel: () -> Void
 

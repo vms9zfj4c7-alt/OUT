@@ -2,7 +2,54 @@ import CoreTransferable
 import Foundation
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+/// Sélecteur de fichiers natif UIKit (asCopy: true) garantissant le déclenchement fiable du bouton « Ouvrir » sur iOS.
+struct OUTDocumentPickerSheet: UIViewControllerRepresentable {
+    var contentTypes: [UTType] = [.data, .content, .package]
+    var allowsMultipleSelection: Bool = true
+    let onPick: ([URL]) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onDismiss: { dismiss() })
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: ([URL]) -> Void
+        private let onDismiss: () -> Void
+
+        init(onPick: @escaping ([URL]) -> Void, onDismiss: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onDismiss = onDismiss
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onDismiss()
+            guard !urls.isEmpty else { return }
+            let callback = onPick
+            DispatchQueue.main.async {
+                callback(urls)
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onDismiss()
+        }
+    }
+}
 
 /// Représentation fichier sur disque pour PhotosPicker : évite de charger vidéos et photos RAW entièrement en RAM.
 struct PickedMediaFile: Transferable, Sendable {
