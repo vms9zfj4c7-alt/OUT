@@ -672,6 +672,11 @@ final class FTPViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.transferState.task?.id == taskID else { return }
                 let now = CFAbsoluteTimeGetCurrent()
+                if transferred == 0 {
+                    self.speedWindowBytes = 0
+                    self.speedWindowTime = now
+                    return
+                }
                 if self.speedWindowTime <= 0 {
                     self.speedWindowTime = startedAt
                 }
@@ -686,7 +691,7 @@ final class FTPViewModel: ObservableObject {
                     self.speedWindowBytes = transferred
                     self.speedWindowTime = now
                 } else if self.smoothedTransferSpeed <= 0 {
-                    self.smoothedTransferSpeed = Double(transferred) / max(0.15, now - startedAt)
+                    self.smoothedTransferSpeed = Double(transferred) / max(0.08, now - self.speedWindowTime)
                 }
 
                 self.transferState.task?.bytesTransferred = transferred
