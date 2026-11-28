@@ -14,7 +14,6 @@ enum AppleMotion {
 }
 
 /// Générateurs haptiques préchauffés pour un retour tactile immédiat.
-@MainActor
 enum AppHaptics {
     private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
     private static let softGenerator = UIImpactFeedbackGenerator(style: .soft)
@@ -357,10 +356,17 @@ struct OUTEmptyStateView: View {
     }
 }
 
+/// Bouton d'action affiché dans une bannière `OUTNoticeToast`.
+struct OUTNoticeAction: Identifiable {
+    let id = UUID()
+    let title: String
+    let action: () -> Void
+}
+
 /// Bannière de confirmation soignée et discrète avec boutons d'action intégrés.
 struct OUTNoticeToast: View {
     let message: String
-    var actions: [(title: String, action: () -> Void)] = []
+    var actions: [OUTNoticeAction] = []
     let onDismiss: () -> Void
 
     var body: some View {
@@ -373,7 +379,7 @@ struct OUTNoticeToast: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            ForEach(Array(actions.enumerated()), id: \.offset) { _, act in
+            ForEach(actions) { act in
                 Button(act.title) {
                     AppHaptics.selection()
                     act.action()

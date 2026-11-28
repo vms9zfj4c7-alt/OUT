@@ -4,11 +4,6 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct PreviewFileItem: Identifiable, Equatable {
-    let id = UUID()
-    let url: URL
-}
-
 /// ViewModel optimisé du client FTP : connexion rapide, multi-envoi streaming, recherche et diag réseau.
 @MainActor
 final class FTPViewModel: ObservableObject {

@@ -193,86 +193,101 @@ struct LocalFilesView: View {
             .onAppear {
                 viewModel.refresh()
             }
-            .background(
-                Color.clear
-                    .sheet(isPresented: $showFileImporter) {
-                        OUTDocumentPickerSheet { urls in
-                            viewModel.importPickedURLs(urls)
-                        }
-                    }
-            )
-            .background(
-                Color.clear
-                    .photosPicker(
-                        isPresented: $showPhotosPicker,
-                        selection: $selectedPhotoItems,
-                        maxSelectionCount: 20,
-                        matching: .any(of: [.images, .videos])
-                    )
-            )
-            .onChange(of: selectedPhotoItems) { newItems in
-                guard !newItems.isEmpty else { return }
-                let picked = newItems
-                selectedPhotoItems = []
-                viewModel.importPhotos(picked)
-            }
-            .sheet(item: $viewModel.previewItem) { item in
-                QuickLookPreviewSheet(item: item)
-            }
-            .alert("Nouveau dossier local", isPresented: $showNewFolderAlert) {
-                TextField("Nom du dossier", text: $newFolderName)
-                Button("Annuler", role: .cancel) { newFolderName = "" }
-                Button("Créer") {
-                    let target = newFolderName
-                    newFolderName = ""
-                    viewModel.createFolder(named: target)
-                }
-            }
-            .alert(
-                "Renommer",
-                isPresented: Binding(
-                    get: { itemToRename != nil },
-                    set: { if !$0 { itemToRename = nil } }
-                )
-            ) {
-                TextField("Nouveau nom", text: $renameText)
-                Button("Annuler", role: .cancel) { itemToRename = nil }
-                Button("Valider") {
-                    if let target = itemToRename {
-                        viewModel.renameItem(target, to: renameText)
-                    }
-                    itemToRename = nil
-                }
-            }
-            .alert(
-                "Supprimer",
-                isPresented: Binding(
-                    get: { itemToDelete != nil },
-                    set: { if !$0 { itemToDelete = nil } }
-                )
-            ) {
-                Button("Annuler", role: .cancel) { itemToDelete = nil }
-                Button("Supprimer", role: .destructive) {
-                    if let target = itemToDelete {
-                        viewModel.deleteItem(target)
-                    }
-                    itemToDelete = nil
-                }
-            } message: {
-                Text(itemToDelete.map { "Supprimer « \($0.name) » de votre iPhone ?" } ?? "")
-            }
-            .alert(
-                "Fichiers",
-                isPresented: Binding(
-                    get: { viewModel.errorMessage != nil },
-                    set: { if !$0 { viewModel.errorMessage = nil } }
-                )
-            ) {
-                Button("OK", role: .cancel) { viewModel.errorMessage = nil }
-            } message: {
-                Text(viewModel.errorMessage ?? "")
-            }
+            .background(localFilesPresentationsLayer)
         }
+    }
+
+    @ViewBuilder
+    private var localFilesPresentationsLayer: some View {
+        ZStack {
+            Color.clear
+                .sheet(isPresented: $showFileImporter) {
+                    OUTDocumentPickerSheet { urls in
+                        viewModel.importPickedURLs(urls)
+                    }
+                }
+
+            Color.clear
+                .photosPicker(
+                    isPresented: $showPhotosPicker,
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 20,
+                    matching: .any(of: [.images, .videos])
+                )
+                .onChange(of: selectedPhotoItems) { newItems in
+                    guard !newItems.isEmpty else { return }
+                    let picked = newItems
+                    selectedPhotoItems = []
+                    viewModel.importPhotos(picked)
+                }
+
+            Color.clear
+                .sheet(item: $viewModel.previewItem) { item in
+                    QuickLookPreviewSheet(item: item)
+                }
+
+            Color.clear
+                .alert("Nouveau dossier local", isPresented: $showNewFolderAlert) {
+                    TextField("Nom du dossier", text: $newFolderName)
+                    Button("Annuler", role: .cancel) { newFolderName = "" }
+                    Button("Créer") {
+                        let target = newFolderName
+                        newFolderName = ""
+                        viewModel.createFolder(named: target)
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "Renommer",
+                    isPresented: Binding(
+                        get: { itemToRename != nil },
+                        set: { if !$0 { itemToRename = nil } }
+                    )
+                ) {
+                    TextField("Nouveau nom", text: $renameText)
+                    Button("Annuler", role: .cancel) { itemToRename = nil }
+                    Button("Valider") {
+                        if let target = itemToRename {
+                            viewModel.renameItem(target, to: renameText)
+                        }
+                        itemToRename = nil
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "Supprimer",
+                    isPresented: Binding(
+                        get: { itemToDelete != nil },
+                        set: { if !$0 { itemToDelete = nil } }
+                    )
+                ) {
+                    Button("Annuler", role: .cancel) { itemToDelete = nil }
+                    Button("Supprimer", role: .destructive) {
+                        if let target = itemToDelete {
+                            viewModel.deleteItem(target)
+                        }
+                        itemToDelete = nil
+                    }
+                } message: {
+                    Text(itemToDelete.map { "Supprimer « \($0.name) » de votre iPhone ?" } ?? "")
+                }
+
+            Color.clear
+                .alert(
+                    "Fichiers",
+                    isPresented: Binding(
+                        get: { viewModel.errorMessage != nil },
+                        set: { if !$0 { viewModel.errorMessage = nil } }
+                    )
+                ) {
+                    Button("OK", role: .cancel) { viewModel.errorMessage = nil }
+                } message: {
+                    Text(viewModel.errorMessage ?? "")
+                }
+        }
+        .allowsHitTesting(false)
     }
 }
 

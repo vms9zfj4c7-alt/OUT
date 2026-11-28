@@ -1,5 +1,6 @@
-import SwiftUI
 import QuickLook
+import SwiftUI
+import UIKit
 
 /// Élément de prévisualisation QuickLook multi-fichiers pour naviguer d'un fichier à l'autre par balayage.
 struct PreviewFileItem: Identifiable, Equatable {

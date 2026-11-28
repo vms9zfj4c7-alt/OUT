@@ -144,129 +144,141 @@ struct FTPView: View {
             .onAppear {
                 viewModel.refreshNetworkStatus()
             }
-            .background(
-                Color.clear
-                    .sheet(isPresented: $showFileImporter) {
-                        OUTDocumentPickerSheet { urls in
-                            viewModel.uploadExternalPickedURLs(urls)
-                        }
-                    }
-            )
-            .background(
-                Color.clear
-                    .photosPicker(
-                        isPresented: $showPhotosPicker,
-                        selection: $selectedPhotoItems,
-                        maxSelectionCount: 20,
-                        matching: .any(of: [.images, .videos])
-                    )
-            )
-            .onChange(of: selectedPhotoItems) { newItems in
-                guard !newItems.isEmpty else { return }
-                let picked = newItems
-                selectedPhotoItems = []
-                viewModel.uploadPhotoPickerItems(picked)
-            }
-            .background(
-                Color.clear
-                    .sheet(isPresented: $showLocalUploadSheet) {
-                        LocalUploadPickerSheet(localFilesService: localFilesService) { localItem in
-                            showLocalUploadSheet = false
-                            viewModel.uploadLocalFileItem(localItem)
-                        }
-                    }
-            )
-            .background(
-                Color.clear
-                    .sheet(isPresented: $showLogsSheet) {
-                        FTPLogsSheet(viewModel: viewModel)
-                    }
-            )
-            .background(
-                Color.clear
-                    .sheet(item: $viewModel.previewItem) { item in
-                        QuickLookPreviewSheet(item: item)
-                    }
-            )
-            .sheet(item: $detailItem) { item in
-                FTPItemDetailsSheet(
-                    initialItem: item,
-                    filesInFolder: viewModel.previewableFilesInFolder,
-                    isCachedLocally: { viewModel.isCachedLocally($0) },
-                    onPreview: { selected in
-                        detailItem = nil
-                        viewModel.downloadItem(selected, openPreviewAfter: true)
-                    },
-                    onDownload: { selected in
-                        detailItem = nil
-                        viewModel.downloadItem(selected)
-                    }
-                )
-            }
-            .alert("Nouveau dossier distant", isPresented: $showNewFolderAlert) {
-                TextField("Nom du dossier", text: $newFolderName)
-                Button("Annuler", role: .cancel) { newFolderName = "" }
-                Button("Créer") {
-                    let target = newFolderName
-                    newFolderName = ""
-                    viewModel.createFolder(named: target)
-                }
-            }
-            .alert(
-                "Renommer",
-                isPresented: Binding(
-                    get: { itemToRename != nil },
-                    set: { if !$0 { itemToRename = nil } }
-                )
-            ) {
-                TextField("Nouveau nom", text: $renameText)
-                Button("Annuler", role: .cancel) { itemToRename = nil }
-                Button("Valider") {
-                    if let target = itemToRename {
-                        viewModel.renameItem(target, to: renameText)
-                    }
-                    itemToRename = nil
-                }
-            }
-            .alert(
-                "Confirmer la suppression",
-                isPresented: Binding(
-                    get: { itemToDelete != nil },
-                    set: { if !$0 { itemToDelete = nil } }
-                )
-            ) {
-                Button("Annuler", role: .cancel) { itemToDelete = nil }
-                Button("Supprimer", role: .destructive) {
-                    if let target = itemToDelete {
-                        viewModel.deleteItem(target)
-                    }
-                    itemToDelete = nil
-                }
-            } message: {
-                Text(itemToDelete.map { "Supprimer « \($0.name) » sur le serveur FTP ?" } ?? "")
-            }
-            .alert(
-                "FTP",
-                isPresented: Binding(
-                    get: { viewModel.errorMessage != nil },
-                    set: { if !$0 { viewModel.errorMessage = nil } }
-                )
-            ) {
-                if viewModel.lastErrorIsLocalNetworkDenied {
-                    Button("Ouvrir Réglages") {
-                        viewModel.errorMessage = nil
-                        viewModel.openIPhoneSettings()
-                    }
-                }
-                Button("Voir les logs") {
-                    viewModel.errorMessage = nil
-                    showLogsSheet = true
-                }
-                Button("OK", role: .cancel) { viewModel.errorMessage = nil }
-            } message: {
-                Text(viewModel.errorMessage ?? "")
-            }
+            .background(ftpPresentationsLayer)
         }
+    }
+
+    @ViewBuilder
+    private var ftpPresentationsLayer: some View {
+        ZStack {
+            Color.clear
+                .sheet(isPresented: $showFileImporter) {
+                    OUTDocumentPickerSheet { urls in
+                        viewModel.uploadExternalPickedURLs(urls)
+                    }
+                }
+
+            Color.clear
+                .photosPicker(
+                    isPresented: $showPhotosPicker,
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 20,
+                    matching: .any(of: [.images, .videos])
+                )
+                .onChange(of: selectedPhotoItems) { newItems in
+                    guard !newItems.isEmpty else { return }
+                    let picked = newItems
+                    selectedPhotoItems = []
+                    viewModel.uploadPhotoPickerItems(picked)
+                }
+
+            Color.clear
+                .sheet(isPresented: $showLocalUploadSheet) {
+                    LocalUploadPickerSheet(localFilesService: localFilesService) { localItem in
+                        showLocalUploadSheet = false
+                        viewModel.uploadLocalFileItem(localItem)
+                    }
+                }
+
+            Color.clear
+                .sheet(isPresented: $showLogsSheet) {
+                    FTPLogsSheet(viewModel: viewModel)
+                }
+
+            Color.clear
+                .sheet(item: $viewModel.previewItem) { item in
+                    QuickLookPreviewSheet(item: item)
+                }
+
+            Color.clear
+                .sheet(item: $detailItem) { item in
+                    FTPItemDetailsSheet(
+                        initialItem: item,
+                        filesInFolder: viewModel.previewableFilesInFolder,
+                        isCachedLocally: { viewModel.isCachedLocally($0) },
+                        onPreview: { selected in
+                            detailItem = nil
+                            viewModel.downloadItem(selected, openPreviewAfter: true)
+                        },
+                        onDownload: { selected in
+                            detailItem = nil
+                            viewModel.downloadItem(selected)
+                        }
+                    )
+                }
+
+            Color.clear
+                .alert("Nouveau dossier distant", isPresented: $showNewFolderAlert) {
+                    TextField("Nom du dossier", text: $newFolderName)
+                    Button("Annuler", role: .cancel) { newFolderName = "" }
+                    Button("Créer") {
+                        let target = newFolderName
+                        newFolderName = ""
+                        viewModel.createFolder(named: target)
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "Renommer",
+                    isPresented: Binding(
+                        get: { itemToRename != nil },
+                        set: { if !$0 { itemToRename = nil } }
+                    )
+                ) {
+                    TextField("Nouveau nom", text: $renameText)
+                    Button("Annuler", role: .cancel) { itemToRename = nil }
+                    Button("Valider") {
+                        if let target = itemToRename {
+                            viewModel.renameItem(target, to: renameText)
+                        }
+                        itemToRename = nil
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "Confirmer la suppression",
+                    isPresented: Binding(
+                        get: { itemToDelete != nil },
+                        set: { if !$0 { itemToDelete = nil } }
+                    )
+                ) {
+                    Button("Annuler", role: .cancel) { itemToDelete = nil }
+                    Button("Supprimer", role: .destructive) {
+                        if let target = itemToDelete {
+                            viewModel.deleteItem(target)
+                        }
+                        itemToDelete = nil
+                    }
+                } message: {
+                    Text(itemToDelete.map { "Supprimer « \($0.name) » sur le serveur FTP ?" } ?? "")
+                }
+
+            Color.clear
+                .alert(
+                    "FTP",
+                    isPresented: Binding(
+                        get: { viewModel.errorMessage != nil },
+                        set: { if !$0 { viewModel.errorMessage = nil } }
+                    )
+                ) {
+                    if viewModel.lastErrorIsLocalNetworkDenied {
+                        Button("Ouvrir Réglages") {
+                            viewModel.errorMessage = nil
+                            viewModel.openIPhoneSettings()
+                        }
+                    }
+                    Button("Voir les logs") {
+                        viewModel.errorMessage = nil
+                        showLogsSheet = true
+                    }
+                    Button("OK", role: .cancel) { viewModel.errorMessage = nil }
+                } message: {
+                    Text(viewModel.errorMessage ?? "")
+                }
+        }
+        .allowsHitTesting(false)
     }
 
     // MARK: - Vue non connectée (Apple Grouped Form propre et épuré)
@@ -661,13 +673,13 @@ struct FTPView: View {
     // MARK: - Bandeaux retour & progression
 
     private func statusNoticeBanner(_ notice: String) -> some View {
-        var actions: [(title: String, action: () -> Void)] = []
+        var actions: [OUTNoticeAction] = []
         if let downloaded = viewModel.lastDownloadedFile, notice.hasPrefix("Récupéré") {
-            actions.append(("Aperçu", { viewModel.previewItem = downloaded }))
-            actions.append(("Fichiers", {
+            actions.append(OUTNoticeAction(title: "Aperçu") { viewModel.previewItem = downloaded })
+            actions.append(OUTNoticeAction(title: "Fichiers") {
                 viewModel.statusNotice = nil
                 onOpenLocalFiles()
-            }))
+            })
         }
         return OUTNoticeToast(message: notice, actions: actions) {
             viewModel.statusNotice = nil
