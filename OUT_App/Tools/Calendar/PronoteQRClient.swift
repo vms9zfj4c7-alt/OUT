@@ -813,7 +813,7 @@ enum PronoteQRClient {
         )
 
         let isCancelled = isCancelledFlag || classified.isCancelled
-        let modKind: CalendarModificationKind = isCancelled ? classified.kind : (classified.kind == .none && status != nil ? .modified : classified.kind)
+        let modKind: CalendarModificationKind = isCancelled ? classified.kind : (classified.kind == .none && status != nil ? .modifiedOrRoomChanged : classified.kind)
         let reason = classified.reason ?? (isCancelledFlag ? (status ?? "Cours annulé") : status)
 
         let sourceIDPrefix: String
@@ -1049,10 +1049,10 @@ private final class PronoteWireState {
             }
             workingBytes = try PronoteCrypto.aesCBCDecrypt(data: encBytes, key: aesKey, iv: responseIV)
         } else {
-            guard let rawBytes = Data(hexString: hexSec) else {
-                workingBytes = Data(hexSec.utf8)
-            } else {
+            if let rawBytes = Data(hexString: hexSec) {
                 workingBytes = rawBytes
+            } else {
+                workingBytes = Data(hexSec.utf8)
             }
         }
 
