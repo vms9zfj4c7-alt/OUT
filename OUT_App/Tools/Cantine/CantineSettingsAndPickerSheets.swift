@@ -76,10 +76,34 @@ struct CantineAISettingsSheet: View {
                     Text("Clé API (stockée dans le Trousseau iOS)")
                 }
 
-                Section("Modèle et options") {
+                Section {
                     TextField("Modèle (ex. \(draftConfig.provider.defaultModel))", text: $draftConfig.modelName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    if draftConfig.provider == .gemini {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash"], id: \.self) { modelOption in
+                                    let isSelected = draftConfig.effectiveModelName == modelOption
+                                    Button(modelOption) {
+                                        AppHaptics.selection()
+                                        draftConfig.modelName = modelOption
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Color.orange.opacity(0.20) : Color(uiColor: .tertiarySystemFill),
+                                        in: Capsule()
+                                    )
+                                    .foregroundColor(isSelected ? .orange : .primary)
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
 
                     if draftConfig.provider == .custom || !draftConfig.customEndpointURL.isEmpty {
                         TextField("URL API (ex. \(draftConfig.provider.defaultBaseURL))", text: $draftConfig.customEndpointURL)
@@ -90,6 +114,12 @@ struct CantineAISettingsSheet: View {
 
                     if draftConfig.provider == .gemini {
                         Toggle("Recherche Google Search intégrée", isOn: $draftConfig.enableGeminiGoogleSearch)
+                    }
+                } header: {
+                    Text("Modèle et options")
+                } footer: {
+                    if draftConfig.provider == .gemini {
+                        Text("En cas d'erreur 429 (quota dépassé), essaie gemini-2.5-flash-lite, désactive Google Search ou passe sur Groq / Mistral.")
                     }
                 }
 

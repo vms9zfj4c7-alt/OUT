@@ -98,6 +98,13 @@ struct CantineToolView: View {
             get: { viewModel.errorMessage != nil },
             set: { if !$0 { viewModel.errorMessage = nil } }
         )) {
+            if let msg = viewModel.errorMessage,
+               msg.contains("429") || msg.contains("401") || msg.contains("403") || msg.contains("clé API") {
+                Button("Réglages IA") {
+                    viewModel.errorMessage = nil
+                    showAISettings = true
+                }
+            }
             Button("OK", role: .cancel) {
                 viewModel.errorMessage = nil
             }

@@ -20,7 +20,16 @@ enum CantineAIError: LocalizedError {
                 return "Clé API IA refusée (HTTP \(code)). Vérifie ta clé ou tes droits d'accès."
             }
             if code == 429 {
-                return "Quota ou limite de requêtes de l'API IA dépassée (HTTP 429)."
+                let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shortDetail = clean.isEmpty ? "" : " Détail : \(String(clean.prefix(160)))"
+                let lower = clean.lowercased()
+                if lower.contains("insufficient_quota")
+                    || lower.contains("billing")
+                    || lower.contains("exceeded your current quota")
+                    || lower.contains("credit balance") {
+                    return "Crédit ou quota du compte API épuisé (HTTP 429). Vérifie la facturation chez ton fournisseur ou passe sur Groq / Mistral dans Réglages IA.\(shortDetail)"
+                }
+                return "Quota ou limite de requêtes de l'API IA dépassée (HTTP 429). Réessaie dans 1 minute, désactive Google Search ou change de modèle/fournisseur dans Réglages IA.\(shortDetail)"
             }
             return "Erreur API IA (HTTP \(code)) : \(detail)"
         case .emptyResponse:
@@ -178,63 +187,17 @@ enum CantineAIService {
         let resolvedSchoolName = school?.name
             ?? (customSchoolLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Mon établissement" : customSchoolLabel)
 
-        var textSections: [String] = []
-        var imageDatas: [Data] = []
-
-        for (index, doc) in documents.enumerated() {
-            let schoolTag = doc.sourceSchoolName.map { " | Établissement : \($0)" } ?? ""
-            let locTag = doc.sourceLocationLabel.map { " (\($0))" } ?? ""
-            let urlLine = doc.sourceURLString.map { "\nURL : \($0)" } ?? ""
-
-            switch doc.content {
-            case .text(let content):
-                textSections.append("=== DOCUMENT \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF]" : "")\(schoolTag)\(locTag) ===\(urlLine)\n\(String(content.prefix(8000)))")
-            case .images(let imgs):
-                let ocrNote: String
-                if let ocr = doc.ocrOrExtractedText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
-                    ocrNote = "\n[Texte OCR extrait du document scanné / image] :\n\(String(ocr.prefix(6000)))"
-                } else {
-                    ocrNote = "\n(Voir image(s) jointe(s))"
-                }
-                textSections.append("=== DOCUMENT VISUEL \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF scanné]" : " [Image]")\(schoolTag)\(locTag) ===\(urlLine)\(ocrNote)")
-                // Attache les images uniquement pour les documents visuels les mieux classés (jusqu'à 4 images)
-                if index < 3 {
-                    for img in imgs where imageDatas.count < 4 {
-                        imageDatas.append(img)
-                    }
-                }
-            }
-        }
-
-        let prompt = buildPrompt(
+        let rawReply = try await runMenuAnalysisWith429Resilience(
             school: school,
             nearbySchools: nearbySchools,
             areaLabel: areaLabel,
             schoolName: resolvedSchoolName,
+            documents: documents,
             lastMealText: lastMealText,
             lastMealTimingHint: lastMealTimingHint,
-            documentsSummary: textSections.joined(separator: "\n\n")
+            config: config,
+            apiKey: cleanKey
         )
-
-        let rawReply: String
-        switch config.provider {
-        case .gemini:
-            rawReply = try await callGemini(
-                config: config,
-                apiKey: cleanKey,
-                prompt: prompt,
-                images: imageDatas,
-                allowSearchGrounding: config.enableGeminiGoogleSearch && imageDatas.isEmpty
-            )
-        case .openAI, .groq, .mistral, .custom:
-            let visionImages = config.provider.supportsImageVisionByDefault ? imageDatas : []
-            rawReply = try await callOpenAICompatible(
-                config: config,
-                apiKey: cleanKey,
-                prompt: prompt,
-                images: visionImages
-            )
-        }
 
         let exploredCount = nearbySchools.count + ((school?.isSectorSearchAnchor == false && school != nil) ? 1 : 0)
         return try parseAIResultJSON(
@@ -244,6 +207,236 @@ enum CantineAIService {
             exploredSchoolsCount: exploredCount > 0 ? exploredCount : nil,
             documents: documents
         )
+    }
+
+    private struct PreparedAIPayload {
+        let prompt: String
+        let images: [Data]
+    }
+
+    private static func preparePayload(
+        school: SchoolSuggestion?,
+        nearbySchools: [SchoolSuggestion],
+        areaLabel: String?,
+        schoolName: String,
+        documents: [CantineExtractedDocument],
+        lastMealText: String?,
+        lastMealTimingHint: String?,
+        maxDocuments: Int,
+        perDocCharLimit: Int,
+        totalSummaryCharLimit: Int,
+        allowImages: Bool
+    ) -> PreparedAIPayload {
+        var textSections: [String] = []
+        var imageDatas: [Data] = []
+        let selectedDocs = Array(documents.prefix(maxDocuments))
+
+        for (index, doc) in selectedDocs.enumerated() {
+            let schoolTag = doc.sourceSchoolName.map { " | Établissement : \($0)" } ?? ""
+            let locTag = doc.sourceLocationLabel.map { " (\($0))" } ?? ""
+            let urlLine = doc.sourceURLString.map { "\nURL : \($0)" } ?? ""
+
+            switch doc.content {
+            case .text(let content):
+                textSections.append("=== DOCUMENT \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF]" : "")\(schoolTag)\(locTag) ===\(urlLine)\n\(String(content.prefix(perDocCharLimit)))")
+            case .images(let imgs):
+                let trimmedOCR = doc.ocrOrExtractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let ocrNote: String
+                if !trimmedOCR.isEmpty {
+                    ocrNote = "\n[Texte OCR extrait du document scanné / image] :\n\(String(trimmedOCR.prefix(perDocCharLimit)))"
+                } else {
+                    ocrNote = "\n(Voir image(s) jointe(s))"
+                }
+                textSections.append("=== DOCUMENT VISUEL \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF scanné]" : " [Image]")\(schoolTag)\(locTag) ===\(urlLine)\(ocrNote)")
+
+                // N'attache des images brutes que si l'OCR est pauvre ou s'il s'agit d'un import visuel unique.
+                let needsVision = (trimmedOCR.count < 180) || (documents.count == 1)
+                if allowImages && needsVision && index < 2 {
+                    for img in imgs where imageDatas.count < 2 {
+                        imageDatas.append(img)
+                    }
+                }
+            }
+        }
+
+        let summaryJoined = String(textSections.joined(separator: "\n\n").prefix(totalSummaryCharLimit))
+        let prompt = buildPrompt(
+            school: school,
+            nearbySchools: nearbySchools,
+            areaLabel: areaLabel,
+            schoolName: schoolName,
+            lastMealText: lastMealText,
+            lastMealTimingHint: lastMealTimingHint,
+            documentsSummary: summaryJoined
+        )
+        return PreparedAIPayload(prompt: prompt, images: imageDatas)
+    }
+
+    private static func runMenuAnalysisWith429Resilience(
+        school: SchoolSuggestion?,
+        nearbySchools: [SchoolSuggestion],
+        areaLabel: String?,
+        schoolName: String,
+        documents: [CantineExtractedDocument],
+        lastMealText: String?,
+        lastMealTimingHint: String?,
+        config: CantineAIConfig,
+        apiKey: String
+    ) async throws -> String {
+        let initialAllowImages = (config.provider == .gemini || config.provider.supportsImageVisionByDefault)
+        let primaryPayload = preparePayload(
+            school: school,
+            nearbySchools: nearbySchools,
+            areaLabel: areaLabel,
+            schoolName: schoolName,
+            documents: documents,
+            lastMealText: lastMealText,
+            lastMealTimingHint: lastMealTimingHint,
+            maxDocuments: 5,
+            perDocCharLimit: 4500,
+            totalSummaryCharLimit: 14_000,
+            allowImages: initialAllowImages
+        )
+        // N'active Google Search Grounding que si aucun document n'a pu être récupéré localement.
+        let initialAllowGrounding = (config.provider == .gemini)
+            && config.enableGeminiGoogleSearch
+            && documents.isEmpty
+            && primaryPayload.images.isEmpty
+
+        do {
+            return try await invokeConfiguredProvider(
+                config: config,
+                apiKey: apiKey,
+                payload: primaryPayload,
+                allowSearchGrounding: initialAllowGrounding
+            )
+        } catch let firstError as CantineAIError {
+            guard case .httpError(let code, let detail) = firstError, code == 429 else {
+                throw firstError
+            }
+            if isHardBillingQuotaError(detail) {
+                throw firstError
+            }
+
+            // Repli 1 : si Gemini utilisait Google Search Grounding, réessaie sans grounding.
+            if config.provider == .gemini && initialAllowGrounding {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let reply = try? await invokeConfiguredProvider(
+                    config: config,
+                    apiKey: apiKey,
+                    payload: primaryPayload,
+                    allowSearchGrounding: false
+                ) {
+                    return reply
+                }
+            }
+
+            // Repli 2 : réduit fortement les tokens (texte/OCR compact sans images) après une courte pause pour contourner les limites TPM/RPM.
+            if !documents.isEmpty && (!primaryPayload.images.isEmpty || primaryPayload.prompt.count > 7500) {
+                let compactPayload = preparePayload(
+                    school: school,
+                    nearbySchools: nearbySchools,
+                    areaLabel: areaLabel,
+                    schoolName: schoolName,
+                    documents: documents,
+                    lastMealText: lastMealText,
+                    lastMealTimingHint: lastMealTimingHint,
+                    maxDocuments: 3,
+                    perDocCharLimit: 2200,
+                    totalSummaryCharLimit: 6200,
+                    allowImages: false
+                )
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                do {
+                    return try await invokeConfiguredProvider(
+                        config: config,
+                        apiKey: apiKey,
+                        payload: compactPayload,
+                        allowSearchGrounding: false
+                    )
+                } catch let retryErr as CantineAIError {
+                    if case .httpError(let retryCode, let retryDetail) = retryErr,
+                       retryCode == 429,
+                       let fallbackReply = try await tryGeminiLightFallbackIfNeeded(
+                        config: config,
+                        apiKey: apiKey,
+                        payload: compactPayload,
+                        detail: retryDetail
+                       ) {
+                        return fallbackReply
+                    }
+                    if case .httpError(let retryCode, _) = retryErr, retryCode != 429 {
+                        throw retryErr
+                    }
+                }
+            } else if let fallbackReply = try await tryGeminiLightFallbackIfNeeded(
+                config: config,
+                apiKey: apiKey,
+                payload: primaryPayload,
+                detail: detail
+            ) {
+                return fallbackReply
+            }
+
+            throw firstError
+        }
+    }
+
+    private static func tryGeminiLightFallbackIfNeeded(
+        config: CantineAIConfig,
+        apiKey: String,
+        payload: PreparedAIPayload,
+        detail: String
+    ) async throws -> String? {
+        guard config.provider == .gemini, !isHardBillingQuotaError(detail) else {
+            return nil
+        }
+        let current = config.effectiveModelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard current == "gemini-2.5-flash" else {
+            return nil
+        }
+        var fallbackConfig = config
+        fallbackConfig.modelName = "gemini-2.5-flash-lite"
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        return try? await invokeConfiguredProvider(
+            config: fallbackConfig,
+            apiKey: apiKey,
+            payload: payload,
+            allowSearchGrounding: false
+        )
+    }
+
+    private static func invokeConfiguredProvider(
+        config: CantineAIConfig,
+        apiKey: String,
+        payload: PreparedAIPayload,
+        allowSearchGrounding: Bool
+    ) async throws -> String {
+        switch config.provider {
+        case .gemini:
+            return try await callGemini(
+                config: config,
+                apiKey: apiKey,
+                prompt: payload.prompt,
+                images: payload.images,
+                allowSearchGrounding: allowSearchGrounding
+            )
+        case .openAI, .groq, .mistral, .custom:
+            let visionImages = config.provider.supportsImageVisionByDefault ? payload.images : []
+            return try await callOpenAICompatible(
+                config: config,
+                apiKey: apiKey,
+                prompt: payload.prompt,
+                images: visionImages
+            )
+        }
+    }
+
+    private static func isHardBillingQuotaError(_ detail: String) -> Bool {
+        let lower = detail.lowercased()
+        return lower.contains("insufficient_quota")
+            || lower.contains("check your plan and billing")
+            || lower.contains("credit balance")
     }
 
     private static func buildPrompt(
