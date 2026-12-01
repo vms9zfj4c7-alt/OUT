@@ -151,10 +151,11 @@ struct CalendarServicesSheet: View {
             if viewModel.phoneAuthStatus.canReadEvents {
                 Toggle("Afficher les événements de l'iPhone", isOn: $viewModel.showPhoneEvents)
             }
+            Toggle("Fusionner les doublons (Pronote / MBN / iPhone)", isOn: $viewModel.hideDuplicates)
         } header: {
             Text("Connexion iPhone (EventKit)")
         } footer: {
-            Text("Permet d'afficher tes calendriers iCloud / Gmail déjà configurés sur l'iPhone et d'y copier automatiquement Pronote ou Mon Bureau Numérique.")
+            Text("Permet d'afficher tes calendriers Apple/iCloud, de copier Pronote ou Mon Bureau Numérique sur l'iPhone et d'éviter les cours en double.")
         }
     }
 

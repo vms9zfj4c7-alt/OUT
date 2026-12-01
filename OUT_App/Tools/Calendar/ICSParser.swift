@@ -87,6 +87,7 @@ enum ICSParser {
         var location: String?
         var descriptionText: String?
         var statusRaw: String?
+        var categoriesRaw: String?
         var startParsed: (date: Date, isAllDay: Bool)?
         var endParsed: (date: Date, isAllDay: Bool)?
         var durationSeconds: TimeInterval?
@@ -97,6 +98,7 @@ enum ICSParser {
             location = nil
             descriptionText = nil
             statusRaw = nil
+            categoriesRaw = nil
             startParsed = nil
             endParsed = nil
             durationSeconds = nil
@@ -127,13 +129,18 @@ enum ICSParser {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanNotes = unescapeICSText(descriptionText ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanCategories = unescapeICSText(categoriesRaw ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
 
                     let stableUID = uid ?? "\(resolvedTitle)_\(Int(start.date.timeIntervalSince1970))"
                     let eventID = "\(sourcePrefix(for: source))::\(stableUID)::\(Int(start.date.timeIntervalSince1970))"
-                    let cancelled = (statusRaw?.uppercased() == "CANCELLED")
-                        || resolvedTitle.localizedCaseInsensitiveContains("cours annul")
-                        || resolvedTitle.localizedCaseInsensitiveContains("professeur absent")
-                        || cleanNotes.localizedCaseInsensitiveContains("prof. absent")
+                    let classification = CalendarStatusClassifier.classify(
+                        statusRaw: statusRaw,
+                        categoriesRaw: cleanCategories.isEmpty ? nil : cleanCategories,
+                        title: resolvedTitle,
+                        notes: cleanNotes.isEmpty ? nil : cleanNotes,
+                        location: cleanLoc.isEmpty ? nil : cleanLoc
+                    )
 
                     events.append(
                         CalendarUnifiedEvent(
@@ -145,7 +152,10 @@ enum ICSParser {
                             isAllDay: start.isAllDay,
                             location: cleanLoc.isEmpty ? nil : cleanLoc,
                             notes: cleanNotes.isEmpty ? nil : cleanNotes,
-                            isCancelled: cancelled,
+                            isCancelled: classification.isCancelled,
+                            modificationKind: classification.kind,
+                            absenceReason: classification.reason,
+                            mergedSources: [],
                             source: source
                         )
                     )
@@ -176,6 +186,8 @@ enum ICSParser {
                 descriptionText = valuePart
             case "STATUS":
                 statusRaw = valuePart.trimmingCharacters(in: .whitespacesAndNewlines)
+            case "CATEGORIES":
+                categoriesRaw = valuePart
             case "DTSTART":
                 startParsed = parseICSDate(value: valuePart, params: params)
             case "DTEND":

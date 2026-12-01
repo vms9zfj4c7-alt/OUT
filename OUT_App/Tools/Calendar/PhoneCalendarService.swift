@@ -129,17 +129,30 @@ final class PhoneCalendarService {
                 let calTitle = cal?.title ?? "Calendrier iPhone"
                 let uid = ev.eventIdentifier ?? "\(ev.title ?? "evt")_\(Int(ev.startDate.timeIntervalSince1970))"
                 let stableID = "ek::\(calID)::\(uid)::\(Int(ev.startDate.timeIntervalSince1970))"
+                let evTitle = (ev.title?.isEmpty == false ? ev.title : nil) ?? "Événement"
+                let evLocation = (ev.location?.isEmpty == false ? ev.location : nil)
+                let evNotes = (ev.notes?.isEmpty == false ? ev.notes : nil)
+                let classification = CalendarStatusClassifier.classify(
+                    statusRaw: ev.status == .canceled ? "CANCELLED" : nil,
+                    categoriesRaw: nil,
+                    title: evTitle,
+                    notes: evNotes,
+                    location: evLocation
+                )
 
                 return CalendarUnifiedEvent(
                     id: stableID,
                     uid: ev.eventIdentifier,
-                    title: (ev.title?.isEmpty == false ? ev.title : nil) ?? "Événement",
+                    title: evTitle,
                     startDate: ev.startDate,
                     endDate: ev.endDate,
                     isAllDay: ev.isAllDay,
-                    location: (ev.location?.isEmpty == false ? ev.location : nil),
-                    notes: (ev.notes?.isEmpty == false ? ev.notes : nil),
-                    isCancelled: ev.status == .canceled,
+                    location: evLocation,
+                    notes: evNotes,
+                    isCancelled: classification.isCancelled,
+                    modificationKind: classification.kind,
+                    absenceReason: classification.reason,
+                    mergedSources: [],
                     source: .phone(
                         calendarID: calID,
                         calendarTitle: calTitle,

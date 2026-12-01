@@ -237,6 +237,13 @@ enum CalendarEventSource: Codable, Equatable, Hashable {
     }
 }
 
+/// Type de modification détectée sur un cours ou événement (absence prof, annulation, changement de salle).
+enum CalendarModificationKind: String, Codable, Equatable, Hashable {
+    case none
+    case cancelledOrTeacherAbsent
+    case modifiedOrRoomChanged
+}
+
 /// Modèle unifié d'événement/cours pour Pronote, MBN, flux iCal et EventKit iPhone.
 struct CalendarUnifiedEvent: Identifiable, Codable, Equatable, Hashable {
     let id: String
@@ -248,11 +255,70 @@ struct CalendarUnifiedEvent: Identifiable, Codable, Equatable, Hashable {
     let location: String?
     let notes: String?
     let isCancelled: Bool
+    let modificationKind: CalendarModificationKind
+    let absenceReason: String?
+    let mergedSources: [String]
     let source: CalendarEventSource
+
+    init(
+        id: String,
+        uid: String?,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        isAllDay: Bool,
+        location: String?,
+        notes: String?,
+        isCancelled: Bool,
+        modificationKind: CalendarModificationKind? = nil,
+        absenceReason: String? = nil,
+        mergedSources: [String] = [],
+        source: CalendarEventSource
+    ) {
+        self.id = id
+        self.uid = uid
+        self.title = title
+        self.startDate = startDate
+        self.endDate = endDate
+        self.isAllDay = isAllDay
+        self.location = location
+        self.notes = notes
+        self.isCancelled = isCancelled
+        self.modificationKind = modificationKind ?? (isCancelled ? .cancelledOrTeacherAbsent : .none)
+        self.absenceReason = absenceReason
+        self.mergedSources = mergedSources
+        self.source = source
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        uid = try c.decodeIfPresent(String.self, forKey: .uid)
+        title = try c.decode(String.self, forKey: .title)
+        startDate = try c.decode(Date.self, forKey: .startDate)
+        endDate = try c.decode(Date.self, forKey: .endDate)
+        isAllDay = try c.decodeIfPresent(Bool.self, forKey: .isAllDay) ?? false
+        location = try c.decodeIfPresent(String.self, forKey: .location)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        isCancelled = try c.decodeIfPresent(Bool.self, forKey: .isCancelled) ?? false
+        modificationKind = try c.decodeIfPresent(CalendarModificationKind.self, forKey: .modificationKind)
+            ?? (isCancelled ? .cancelledOrTeacherAbsent : .none)
+        absenceReason = try c.decodeIfPresent(String.self, forKey: .absenceReason)
+        mergedSources = try c.decodeIfPresent([String].self, forKey: .mergedSources) ?? []
+        source = try c.decode(CalendarEventSource.self, forKey: .source)
+    }
 
     var isHappeningNow: Bool {
         let now = Date()
         return startDate <= now && endDate >= now
+    }
+
+    var shortStartTime: String {
+        isAllDay ? "Journée" : Self.hourFormatter.string(from: startDate)
+    }
+
+    var shortEndTime: String {
+        isAllDay ? "" : Self.hourFormatter.string(from: endDate)
     }
 
     var formattedTimeRange: String {

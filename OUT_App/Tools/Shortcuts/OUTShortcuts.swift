@@ -1365,6 +1365,396 @@ struct SaveToOUTVaultIntent: AppIntent {
     }
 }
 
+// MARK: - Actions Calendrier & Emploi du temps (Pronote, MBN, iPhone)
+
+enum OUTCalendarCheckScope: String, AppEnum {
+    case now
+    case nextHour
+    case today
+    case tomorrow
+    case customRange
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Période à vérifier"
+
+    static var caseDisplayRepresentations: [OUTCalendarCheckScope: DisplayRepresentation] = [
+        .now: DisplayRepresentation(
+            title: "En ce moment",
+            subtitle: "Vérifie si un cours ou événement est en cours maintenant"
+        ),
+        .nextHour: DisplayRepresentation(
+            title: "Dans l'heure qui vient",
+            subtitle: "Vérifie maintenant et les 60 prochaines minutes"
+        ),
+        .today: DisplayRepresentation(
+            title: "Aujourd'hui",
+            subtitle: "Vérifie toute la journée d'aujourd'hui"
+        ),
+        .tomorrow: DisplayRepresentation(
+            title: "Demain",
+            subtitle: "Vérifie toute la journée de demain"
+        ),
+        .customRange: DisplayRepresentation(
+            title: "Plage horaire personnalisée (De... à...)",
+            subtitle: "Utilise les champs Heure de début et Heure de fin"
+        )
+    ]
+}
+
+enum OUTCalendarAbsenceDayScope: String, AppEnum {
+    case today
+    case tomorrow
+    case nextSevenDays
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Période d'absence"
+
+    static var caseDisplayRepresentations: [OUTCalendarAbsenceDayScope: DisplayRepresentation] = [
+        .today: DisplayRepresentation(title: "Aujourd'hui"),
+        .tomorrow: DisplayRepresentation(title: "Demain"),
+        .nextSevenDays: DisplayRepresentation(title: "Les 7 prochains jours")
+    ]
+}
+
+struct OUTCalendarScheduleEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Analyse emploi du temps"
+    static var defaultQuery = OUTCalendarScheduleQuery()
+
+    let id: String
+
+    @Property(title: "J'ai cours (Oui/Non)")
+    var hasClass: Bool
+
+    @Property(title: "Professeur absent détecté (Oui/Non)")
+    var hasTeacherAbsence: Bool
+
+    @Property(title: "Cours / événement principal")
+    var mainTitle: String
+
+    @Property(title: "Horaire")
+    var timeRange: String
+
+    @Property(title: "Salle / lieu")
+    var location: String
+
+    @Property(title: "Premier cours réel du jour")
+    var firstClassSummary: String
+
+    @Property(title: "Fin des cours")
+    var lastClassSummary: String
+
+    @Property(title: "Nombre de cours maintenus")
+    var activeCount: Int
+
+    @Property(title: "Absences détectées")
+    var absenceDetails: String
+
+    @Property(title: "Résumé complet")
+    var fullSummary: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: "\(mainTitle)",
+            subtitle: "\(timeRange)"
+        )
+    }
+
+    init(
+        id: String,
+        hasClass: Bool,
+        hasTeacherAbsence: Bool,
+        mainTitle: String,
+        timeRange: String,
+        location: String,
+        firstClassSummary: String,
+        lastClassSummary: String,
+        activeCount: Int,
+        absenceDetails: String,
+        fullSummary: String
+    ) {
+        self.id = id
+        self.hasClass = hasClass
+        self.hasTeacherAbsence = hasTeacherAbsence
+        self.mainTitle = mainTitle
+        self.timeRange = timeRange
+        self.location = location
+        self.firstClassSummary = firstClassSummary
+        self.lastClassSummary = lastClassSummary
+        self.activeCount = activeCount
+        self.absenceDetails = absenceDetails
+        self.fullSummary = fullSummary
+    }
+}
+
+struct OUTCalendarScheduleQuery: EntityQuery {
+    func entities(for identifiers: [String]) async throws -> [OUTCalendarScheduleEntity] {
+        let entity = await OUTCalendarIntentHelper.buildCurrentEntity()
+        return [entity]
+    }
+
+    func suggestedEntities() async throws -> [OUTCalendarScheduleEntity] {
+        let entity = await OUTCalendarIntentHelper.buildCurrentEntity()
+        return [entity]
+    }
+}
+
+private enum OUTCalendarIntentHelper {
+    static func resolveWindow(
+        scope: OUTCalendarCheckScope,
+        startDate: Date?,
+        endDate: Date?
+    ) -> (start: Date, end: Date) {
+        let now = Date()
+        let cal = Calendar.current
+
+        // Si l'utilisateur fournit explicitement Début et Fin dans Raccourcis, on privilégie sa plage
+        if let startDate, let endDate {
+            let safeEnd = endDate > startDate ? endDate : startDate.addingTimeInterval(3600)
+            return (startDate, safeEnd)
+        }
+
+        switch scope {
+        case .now:
+            if let startDate {
+                return (startDate, startDate.addingTimeInterval(3600))
+            }
+            return (now, now.addingTimeInterval(60))
+        case .nextHour:
+            let base = startDate ?? now
+            return (base, base.addingTimeInterval(3600))
+        case .today:
+            let s = cal.startOfDay(for: startDate ?? now)
+            let e = cal.date(byAdding: .day, value: 1, to: s) ?? s.addingTimeInterval(86400)
+            return (s, e)
+        case .tomorrow:
+            let tomorrow = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
+            let s = cal.startOfDay(for: startDate ?? tomorrow)
+            let e = cal.date(byAdding: .day, value: 1, to: s) ?? s.addingTimeInterval(86400)
+            return (s, e)
+        case .customRange:
+            let s = startDate ?? now
+            let e = endDate.flatMap { $0 > s ? $0 : nil } ?? s.addingTimeInterval(3600)
+            return (s, e)
+        }
+    }
+
+    static func buildCurrentEntity() async -> OUTCalendarScheduleEntity {
+        let events = await CalendarShortcutsDataStore.loadDeduplicatedEvents(refreshRemote: false)
+        let now = Date()
+        let analysis = CalendarScheduleAnalyzer.evaluateRange(
+            start: now,
+            end: now.addingTimeInterval(60),
+            in: events
+        )
+        let insight = CalendarScheduleAnalyzer.evaluateDay(now, in: events, now: now)
+        let nextOrCurrent = analysis.firstActiveEvent
+            ?? events.first(where: { !$0.isCancelled && $0.endDate >= now })
+
+        return makeEntity(
+            analysis: analysis,
+            dayInsight: insight,
+            highlight: nextOrCurrent
+        )
+    }
+
+    static func makeEntity(
+        analysis: ScheduleRangeAnalysis,
+        dayInsight: DayScheduleInsight,
+        highlight: CalendarUnifiedEvent?
+    ) -> OUTCalendarScheduleEntity {
+        let absenceList = analysis.cancelledOrAbsentEvents
+            .map { "\($0.title) (\($0.formattedTimeRange) • \($0.absenceReason ?? "Annulé"))" }
+            .joined(separator: ", ")
+
+        return OUTCalendarScheduleEntity(
+            id: UUID().uuidString,
+            hasClass: analysis.hasClass,
+            hasTeacherAbsence: analysis.hasTeacherAbsence,
+            mainTitle: highlight?.title ?? (analysis.hasTeacherAbsence ? "Cours annulé" : "Libre"),
+            timeRange: highlight?.formattedTimeRange ?? "",
+            location: highlight?.location ?? "",
+            firstClassSummary: dayInsight.firstActiveCourseText ?? "Aucun cours",
+            lastClassSummary: dayInsight.lastActiveCourseText ?? "",
+            activeCount: analysis.activeEvents.count,
+            absenceDetails: absenceList.isEmpty ? "Aucune absence" : absenceList,
+            fullSummary: analysis.humanSummary
+        )
+    }
+}
+
+struct CheckHasClassIntent: AppIntent {
+    static var title: LocalizedStringResource = "Vérifier si j'ai cours (Oui / Non)"
+    static var description = IntentDescription(
+        "Renvoie Oui ou Non pour savoir si tu as cours (en tenant compte de Pronote, Mon Bureau Numérique, du calendrier iPhone, des doublons et des absences professeurs).",
+        categoryName: "Calendrier"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Quand vérifier", default: .now)
+    var scope: OUTCalendarCheckScope
+
+    @Parameter(title: "De (heure ou date personnalisée)")
+    var startDate: Date?
+
+    @Parameter(title: "À (heure ou date personnalisée)")
+    var endDate: Date?
+
+    @Parameter(title: "Compter un prof absent comme Libre (Non)", default: true)
+    var ignoreAbsentTeachers: Bool
+
+    @Parameter(title: "Actualiser Pronote / MBN avant", default: true)
+    var refreshRemote: Bool
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Ai-je cours \(\.$scope)") {
+            \.$startDate
+            \.$endDate
+            \.$ignoreAbsentTeachers
+            \.$refreshRemote
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
+        let window = OUTCalendarIntentHelper.resolveWindow(
+            scope: scope,
+            startDate: startDate,
+            endDate: endDate
+        )
+        let events = await CalendarShortcutsDataStore.loadDeduplicatedEvents(refreshRemote: refreshRemote)
+        let analysis = CalendarScheduleAnalyzer.evaluateRange(start: window.start, end: window.end, in: events)
+
+        let hasClassResult = ignoreAbsentTeachers ? analysis.hasClass : !analysis.allMatchingEvents.isEmpty
+
+        let dialogMessage: String
+        if hasClassResult {
+            dialogMessage = "Oui : \(analysis.humanSummary)"
+        } else if analysis.hasTeacherAbsence {
+            let names = analysis.cancelledOrAbsentEvents
+                .map { "\($0.title) (\($0.absenceReason ?? "Annulé"))" }
+                .joined(separator: ", ")
+            dialogMessage = "Non, tu es libre : \(names)."
+        } else {
+            dialogMessage = "Non, aucun cours ni événement prévu."
+        }
+
+        return .result(
+            value: hasClassResult,
+            dialog: IntentDialog("\(dialogMessage)")
+        )
+    }
+}
+
+struct AnalyzeScheduleIntent: AppIntent {
+    static var title: LocalizedStringResource = "Savoir ce que j'ai à l'agenda"
+    static var description = IntentDescription(
+        "Analyse ton emploi du temps sur un créneau ou une journée et retourne les champs détaillés (Oui/Non, matière, salle, premier cours réel, absences).",
+        categoryName: "Calendrier"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Période", default: .today)
+    var scope: OUTCalendarCheckScope
+
+    @Parameter(title: "De (début du créneau)")
+    var startDate: Date?
+
+    @Parameter(title: "À (fin du créneau)")
+    var endDate: Date?
+
+    @Parameter(title: "Actualiser les agendas en ligne", default: true)
+    var refreshRemote: Bool
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Analyser l'agenda \(\.$scope)") {
+            \.$startDate
+            \.$endDate
+            \.$refreshRemote
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<OUTCalendarScheduleEntity> & ProvidesDialog {
+        let window = OUTCalendarIntentHelper.resolveWindow(
+            scope: scope,
+            startDate: startDate,
+            endDate: endDate
+        )
+        let events = await CalendarShortcutsDataStore.loadDeduplicatedEvents(refreshRemote: refreshRemote)
+        let analysis = CalendarScheduleAnalyzer.evaluateRange(start: window.start, end: window.end, in: events)
+        let dayInsight = CalendarScheduleAnalyzer.evaluateDay(window.start, in: events)
+
+        let highlight = analysis.firstActiveEvent
+            ?? analysis.cancelledOrAbsentEvents.first
+        let entity = OUTCalendarIntentHelper.makeEntity(
+            analysis: analysis,
+            dayInsight: dayInsight,
+            highlight: highlight
+        )
+
+        return .result(
+            value: entity,
+            dialog: IntentDialog("\(analysis.humanSummary)")
+        )
+    }
+}
+
+struct CheckAbsentTeachersIntent: AppIntent {
+    static var title: LocalizedStringResource = "Vérifier les professeurs absents (Oui / Non)"
+    static var description = IntentDescription(
+        "Vérifie Pronote, Mon Bureau Numérique et tes calendriers pour détecter si un professeur est absent ou si un cours est annulé.",
+        categoryName: "Calendrier"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Période", default: .today)
+    var dayScope: OUTCalendarAbsenceDayScope
+
+    @Parameter(title: "Actualiser avant vérification", default: true)
+    var refreshRemote: Bool
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Professeurs absents \(\.$dayScope)") {
+            \.$refreshRemote
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
+        let cal = Calendar.current
+        let now = Date()
+        let start: Date
+        let end: Date
+
+        switch dayScope {
+        case .today:
+            start = cal.startOfDay(for: now)
+            end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86400)
+        case .tomorrow:
+            let tom = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
+            start = cal.startOfDay(for: tom)
+            end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86400)
+        case .nextSevenDays:
+            start = cal.startOfDay(for: now)
+            end = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86400)
+        }
+
+        let events = await CalendarShortcutsDataStore.loadDeduplicatedEvents(refreshRemote: refreshRemote)
+        let analysis = CalendarScheduleAnalyzer.evaluateRange(start: start, end: end, in: events)
+        let hasAbsence = analysis.hasTeacherAbsence
+
+        let dialog: String
+        if hasAbsence {
+            let details = analysis.cancelledOrAbsentEvents.prefix(4).map { ev in
+                "\(ev.title) (\(ev.formattedTimeRange) • \(ev.absenceReason ?? "Annulé"))"
+            }.joined(separator: " ; ")
+            dialog = "Oui : \(details)"
+        } else {
+            dialog = "Non, aucune absence professeur ni cours annulé détecté."
+        }
+
+        return .result(
+            value: hasAbsence,
+            dialog: IntentDialog("\(dialog)")
+        )
+    }
+}
+
 // MARK: - AppShortcuts (AppIntents iOS 16.0+)
 
 struct OUTAppShortcutsProvider: AppShortcutsProvider {
@@ -1415,6 +1805,27 @@ struct OUTAppShortcutsProvider: AppShortcutsProvider {
             intent: SaveToOUTVaultIntent(),
             phrases: [
                 "Enregistrer dans le coffre \(.applicationName)"
+            ]
+        )
+        AppShortcut(
+            intent: CheckHasClassIntent(),
+            phrases: [
+                "Est-ce que j'ai cours dans \(.applicationName)",
+                "Ai-je cours avec \(.applicationName)"
+            ]
+        )
+        AppShortcut(
+            intent: AnalyzeScheduleIntent(),
+            phrases: [
+                "Qu'est-ce que j'ai en cours avec \(.applicationName)",
+                "Mon emploi du temps dans \(.applicationName)"
+            ]
+        )
+        AppShortcut(
+            intent: CheckAbsentTeachersIntent(),
+            phrases: [
+                "Y a-t-il un prof absent avec \(.applicationName)",
+                "Professeurs absents dans \(.applicationName)"
             ]
         )
     }

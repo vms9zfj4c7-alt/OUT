@@ -6,11 +6,13 @@ struct CalendarToolView: View {
 
     @State private var showServicesSheet = false
     @State private var showEventEditor = false
+    @State private var showRangeChecker = false
     @State private var inspectedEvent: CalendarUnifiedEvent?
 
     var body: some View {
         List {
             controlsSection
+            insightSection
 
             if viewModel.viewMode == .day {
                 datePickerSection
@@ -25,6 +27,13 @@ struct CalendarToolView: View {
         .searchable(text: $viewModel.searchText, prompt: "Cours, salle, service, événement...")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    AppHaptics.selection()
+                    showRangeChecker = true
+                } label: {
+                    Image(systemName: "clock.badge.questionmark")
+                }
+
                 Button {
                     AppHaptics.selection()
                     showEventEditor = true
@@ -55,6 +64,9 @@ struct CalendarToolView: View {
         }
         .sheet(isPresented: $showServicesSheet) {
             CalendarServicesSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showRangeChecker) {
+            CalendarTimeRangeCheckerSheet(viewModel: viewModel)
         }
         .sheet(isPresented: $showEventEditor) {
             CalendarEventEditorSheet(
@@ -168,6 +180,72 @@ struct CalendarToolView: View {
         }
     }
 
+    private var insightSection: some View {
+        let insight = viewModel.selectedDayInsight
+        return Section {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: insight.absentCount > 0 ? "exclamationmark.triangle.fill" : "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(insight.absentCount > 0 ? .orange : .red)
+
+                    Text(insight.liveStatusHeadline)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+
+                    Spacer(minLength: 4)
+                }
+
+                if let first = insight.firstActiveCourseText {
+                    Label("Début : \(first)", systemImage: "sunrise.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                if let last = insight.lastActiveCourseText {
+                    Label(last, systemImage: "sunset.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 8) {
+                    if viewModel.hiddenDuplicatesCount > 0 {
+                        Text("\(viewModel.hiddenDuplicatesCount) doublon(s) fusionné(s)")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.teal.opacity(0.14), in: Capsule())
+                            .foregroundColor(.teal)
+                    }
+
+                    if insight.absentCount > 0 {
+                        Text("\(insight.absentCount) absence/annulé")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundColor(.orange)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        AppHaptics.selection()
+                        showRangeChecker = true
+                    } label: {
+                        Label("Vérifier un créneau", systemImage: "clock.badge.questionmark")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
     private var datePickerSection: some View {
         Section {
             DatePicker(
@@ -231,7 +309,10 @@ struct CalendarToolView: View {
             AppHaptics.selection()
             inspectedEvent = event
         } label: {
-            CalendarEventRowView(event: event)
+            CalendarEventRowView(
+                event: event,
+                isConflict: viewModel.conflictEventIDs.contains(event.id)
+            )
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .trailing) {
@@ -315,11 +396,12 @@ struct CalendarToolView: View {
 
 private struct CalendarEventRowView: View {
     let event: CalendarUnifiedEvent
+    let isConflict: Bool
 
     var body: some View {
         HStack(spacing: 12) {
             RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .fill(event.isCancelled ? Color.orange : event.source.accentColor)
+                .fill(event.isCancelled ? Color.orange : (isConflict ? Color.purple : event.source.accentColor))
                 .frame(width: 4)
                 .padding(.vertical, 2)
 
@@ -337,12 +419,28 @@ private struct CalendarEventRowView: View {
                             .background(Color.red.opacity(0.16), in: Capsule())
                             .foregroundColor(.red)
                     } else if event.isCancelled {
-                        Text("Annulé")
+                        Text(event.absenceReason ?? "Annulé")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.orange.opacity(0.18), in: Capsule())
                             .foregroundColor(.orange)
+                    } else if event.modificationKind == .modifiedOrRoomChanged {
+                        Text("Modifié")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.16), in: Capsule())
+                            .foregroundColor(.blue)
+                    }
+
+                    if isConflict {
+                        Text("Conflit")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.purple.opacity(0.16), in: Capsule())
+                            .foregroundColor(.purple)
                     }
 
                     Spacer(minLength: 4)
@@ -394,9 +492,13 @@ private struct CalendarEventDetailSheet: View {
                             .font(.subheadline.weight(.medium))
                         Spacer()
                         if event.isCancelled {
-                            Text("Annulé")
+                            Text(event.absenceReason ?? "Annulé")
                                 .font(.caption.weight(.bold))
                                 .foregroundColor(.orange)
+                        } else if event.modificationKind == .modifiedOrRoomChanged {
+                            Text("Modifié")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.blue)
                         }
                     }
 
@@ -413,6 +515,15 @@ private struct CalendarEventDetailSheet: View {
                     if let loc = event.location, !loc.isEmpty {
                         Label(loc, systemImage: "mappin.and.ellipse")
                             .font(.subheadline)
+                    }
+
+                    if !event.mergedSources.isEmpty {
+                        Label(
+                            "Dédupliqué entre : \(event.mergedSources.joined(separator: ", "))",
+                            systemImage: "arrow.triangle.merge"
+                        )
+                        .font(.caption)
+                        .foregroundColor(.teal)
                     }
                 }
 
@@ -470,5 +581,165 @@ private struct CalendarEventDetailSheet: View {
                 }
             }
         }
+    }
+}
+
+/// Vérificateur de plage horaire précis : répond immédiatement ce qui est prévu de telle heure à telle heure.
+private struct CalendarTimeRangeCheckerSheet: View {
+    @ObservedObject var viewModel: CalendarViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var targetDay: Date
+    @State private var startTime: Date
+    @State private var endTime: Date
+
+    init(viewModel: CalendarViewModel) {
+        self.viewModel = viewModel
+        let baseDay = viewModel.selectedDate
+        let cal = Calendar.current
+        let nowHour = cal.component(.hour, from: Date())
+        let defStart = cal.date(bySettingHour: min(max(nowHour, 8), 20), minute: 0, second: 0, of: baseDay) ?? baseDay
+        _targetDay = State(initialValue: baseDay)
+        _startTime = State(initialValue: defStart)
+        _endTime = State(initialValue: defStart.addingTimeInterval(7200))
+    }
+
+    private var combinedRange: (start: Date, end: Date) {
+        let cal = Calendar.current
+        let dayComp = cal.dateComponents([.year, .month, .day], from: targetDay)
+        let sComp = cal.dateComponents([.hour, .minute], from: startTime)
+        let eComp = cal.dateComponents([.hour, .minute], from: endTime)
+
+        var mergedStart = DateComponents()
+        mergedStart.year = dayComp.year
+        mergedStart.month = dayComp.month
+        mergedStart.day = dayComp.day
+        mergedStart.hour = sComp.hour
+        mergedStart.minute = sComp.minute
+
+        var mergedEnd = DateComponents()
+        mergedEnd.year = dayComp.year
+        mergedEnd.month = dayComp.month
+        mergedEnd.day = dayComp.day
+        mergedEnd.hour = eComp.hour
+        mergedEnd.minute = eComp.minute
+
+        let sDate = cal.date(from: mergedStart) ?? targetDay
+        let rawEnd = cal.date(from: mergedEnd) ?? sDate.addingTimeInterval(3600)
+        let eDate = rawEnd > sDate ? rawEnd : sDate.addingTimeInterval(1800)
+        return (sDate, eDate)
+    }
+
+    private var analysis: ScheduleRangeAnalysis {
+        let r = combinedRange
+        return viewModel.evaluateRange(start: r.start, end: r.end)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Choisir le créneau") {
+                    DatePicker("Jour", selection: $targetDay, displayedComponents: [.date])
+                    DatePicker("De", selection: $startTime, displayedComponents: [.hourAndMinute])
+                    DatePicker("À", selection: $endTime, displayedComponents: [.hourAndMinute])
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            presetButton("Maintenant (1h)") {
+                                targetDay = Date()
+                                startTime = Date()
+                                endTime = Date().addingTimeInterval(3600)
+                            }
+                            presetButton("Matin (08h-12h)") {
+                                applyHourPreset(startH: 8, startM: 0, endH: 12, endM: 0, dayOffset: 0)
+                            }
+                            presetButton("Après-midi (13h30-18h)") {
+                                applyHourPreset(startH: 13, startM: 30, endH: 18, endM: 0, dayOffset: 0)
+                            }
+                            presetButton("Demain matin") {
+                                applyHourPreset(startH: 8, startM: 0, endH: 12, endM: 0, dayOffset: 1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section("Réponse") {
+                    HStack(spacing: 12) {
+                        Image(systemName: analysis.hasClass ? "calendar.badge.clock" : (analysis.hasTeacherAbsence ? "person.crop.circle.badge.xmark" : "checkmark.circle.fill"))
+                            .font(.title2.weight(.semibold))
+                            .foregroundColor(analysis.hasClass ? .red : (analysis.hasTeacherAbsence ? .orange : .green))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verdictTitle)
+                                .font(.headline)
+                            Text(analysis.humanSummary)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !analysis.activeEvents.isEmpty {
+                    Section("Cours / événements maintenus (\(analysis.activeEvents.count))") {
+                        ForEach(analysis.activeEvents) { ev in
+                            CalendarEventRowView(
+                                event: ev,
+                                isConflict: viewModel.conflictEventIDs.contains(ev.id)
+                            )
+                        }
+                    }
+                }
+
+                if !analysis.cancelledOrAbsentEvents.isEmpty {
+                    Section("Absences professeurs / annulés (\(analysis.cancelledOrAbsentEvents.count))") {
+                        ForEach(analysis.cancelledOrAbsentEvents) { ev in
+                            CalendarEventRowView(event: ev, isConflict: false)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Vérifier un créneau")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fermer") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private var verdictTitle: String {
+        if analysis.hasClass {
+            return "Tu as cours / événement (\(analysis.activeEvents.count))"
+        }
+        if analysis.hasTeacherAbsence {
+            return "Libre (professeur absent / annulé)"
+        }
+        return "Libre sur ce créneau"
+    }
+
+    private func presetButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            AppHaptics.selection()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .tint(.red)
+    }
+
+    private func applyHourPreset(startH: Int, startM: Int, endH: Int, endM: Int, dayOffset: Int) {
+        let cal = Calendar.current
+        let base = cal.date(byAdding: .day, value: dayOffset, to: Date()) ?? Date()
+        targetDay = base
+        startTime = cal.date(bySettingHour: startH, minute: startM, second: 0, of: base) ?? base
+        endTime = cal.date(bySettingHour: endH, minute: endM, second: 0, of: base) ?? base
     }
 }

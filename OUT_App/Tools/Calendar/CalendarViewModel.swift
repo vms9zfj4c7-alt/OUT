@@ -14,9 +14,18 @@ final class CalendarViewModel: ObservableObject {
             syncWidgetSummary()
         }
     }
+    @Published var hideDuplicates: Bool = true {
+        didSet {
+            UserDefaults.standard.set(hideDuplicates, forKey: CalendarShortcutsDataStore.hideDuplicatesKey)
+            syncWidgetSummary()
+        }
+    }
     @Published private(set) var phoneAuthStatus: PhoneCalendarAuthStatus
     @Published private(set) var phoneCalendars: [PhoneCalendarInfo] = []
     @Published private(set) var phoneEvents: [CalendarUnifiedEvent] = []
+    @Published private(set) var deduplicatedEvents: [CalendarUnifiedEvent] = []
+    @Published private(set) var hiddenDuplicatesCount: Int = 0
+    @Published private(set) var conflictEventIDs: Set<String> = []
 
     @Published var selectedDate: Date = Date()
     @Published var viewMode: CalendarViewMode = .day
@@ -28,16 +37,19 @@ final class CalendarViewModel: ObservableObject {
     private let phoneService = PhoneCalendarService()
     private weak var widgetCenterStore: OUTWidgetCenterStore?
 
-    private let servicesStorageKey = "out_calendar_services_v1"
-    private let selectedPhoneCalendarsKey = "out_calendar_selected_phone_ids_v1"
-    private let phoneSelectionCustomizedKey = "out_calendar_phone_customized_v1"
-    private let showPhoneKey = "out_calendar_show_phone_v1"
+    private let servicesStorageKey = CalendarShortcutsDataStore.servicesStorageKey
+    private let selectedPhoneCalendarsKey = CalendarShortcutsDataStore.selectedPhoneCalendarsKey
+    private let phoneSelectionCustomizedKey = CalendarShortcutsDataStore.phoneSelectionCustomizedKey
+    private let showPhoneKey = CalendarShortcutsDataStore.showPhoneKey
 
     init(widgetCenterStore: OUTWidgetCenterStore? = nil) {
         self.widgetCenterStore = widgetCenterStore
         self.phoneAuthStatus = phoneService.currentAuthStatus()
         if UserDefaults.standard.object(forKey: showPhoneKey) != nil {
             self.showPhoneEvents = UserDefaults.standard.bool(forKey: showPhoneKey)
+        }
+        if UserDefaults.standard.object(forKey: CalendarShortcutsDataStore.hideDuplicatesKey) != nil {
+            self.hideDuplicates = UserDefaults.standard.bool(forKey: CalendarShortcutsDataStore.hideDuplicatesKey)
         }
         loadServices()
         loadPhoneCalendarSelection()
@@ -51,7 +63,7 @@ final class CalendarViewModel: ObservableObject {
         phoneCalendars.filter(\.allowsContentModifications)
     }
 
-    var allCombinedEvents: [CalendarUnifiedEvent] {
+    var rawCombinedEvents: [CalendarUnifiedEvent] {
         var combined: [CalendarUnifiedEvent] = []
         for service in services where service.isEnabled {
             combined.append(contentsOf: service.cachedEvents)
@@ -70,6 +82,22 @@ final class CalendarViewModel: ObservableObject {
         return combined.sorted { $0.startDate < $1.startDate }
     }
 
+    var allCombinedEvents: [CalendarUnifiedEvent] {
+        deduplicatedEvents
+    }
+
+    var selectedDayInsight: DayScheduleInsight {
+        CalendarScheduleAnalyzer.evaluateDay(selectedDate, in: allCombinedEvents)
+    }
+
+    var todayInsight: DayScheduleInsight {
+        CalendarScheduleAnalyzer.evaluateDay(Date(), in: allCombinedEvents)
+    }
+
+    func evaluateRange(start: Date, end: Date) -> ScheduleRangeAnalysis {
+        CalendarScheduleAnalyzer.evaluateRange(start: start, end: end, in: allCombinedEvents)
+    }
+
     var filteredEvents: [CalendarUnifiedEvent] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return allCombinedEvents }
@@ -78,6 +106,7 @@ final class CalendarViewModel: ObservableObject {
                 || (ev.location?.localizedCaseInsensitiveContains(query) ?? false)
                 || (ev.notes?.localizedCaseInsensitiveContains(query) ?? false)
                 || ev.source.displayLabel.localizedCaseInsensitiveContains(query)
+                || (ev.absenceReason?.localizedCaseInsensitiveContains(query) ?? false)
         }
     }
 
@@ -344,6 +373,17 @@ final class CalendarViewModel: ObservableObject {
                 status: .completed
             )
 
+            let upcomingAbsent = parsed.filter { $0.isCancelled && $0.endDate >= Date() }
+            if let firstAbsent = upcomingAbsent.first {
+                widgetCenterStore?.recordActivity(
+                    title: "Absence / Annulé : \(firstAbsent.title)",
+                    subtitle: "\(firstAbsent.absenceReason ?? "Annulé") • \(firstAbsent.formattedTimeRange)",
+                    detail: upcomingAbsent.count > 1 ? "+\(upcomingAbsent.count - 1) autre(s)" : account.name,
+                    category: .calendar,
+                    status: .info
+                )
+            }
+
             if syncIfNeeded {
                 syncServiceNowToPhone(account.id, silent: true)
             } else {
@@ -516,7 +556,15 @@ final class CalendarViewModel: ObservableObject {
         }
     }
 
+    private func rebuildScheduleIntelligence() {
+        let result = CalendarDeduplicator.process(rawCombinedEvents, hideDuplicates: hideDuplicates)
+        deduplicatedEvents = result.visibleEvents
+        hiddenDuplicatesCount = result.duplicateCount
+        conflictEventIDs = result.conflictEventIDs
+    }
+
     func syncWidgetSummary() {
+        rebuildScheduleIntelligence()
         let summaries = nextEventsForWidget.map { ev in
             let prefix = Calendar.current.isDateInToday(ev.startDate)
                 ? ""
