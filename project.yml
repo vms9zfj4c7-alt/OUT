@@ -47,7 +47,6 @@ targets:
       - sdk: Vision.framework
       - sdk: AVFoundation.framework
       - sdk: CoreImage.framework
-      - sdk: Compression.framework
     info:
       path: Config/Info.plist
       properties:
