@@ -240,7 +240,8 @@ struct CantineMenuDayFilterBar: View {
                     }
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
         }
     }
 
@@ -360,6 +361,7 @@ struct CantineDayTableCard: View {
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.borderless)
+            .fixedSize()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

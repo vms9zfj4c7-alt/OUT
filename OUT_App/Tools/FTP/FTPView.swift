@@ -41,8 +41,8 @@ struct FTPView: View {
                             viewModel.toggleSelectAllDisplayed()
                         } label: {
                             let allSelected = !viewModel.displayedItems.isEmpty && viewModel.selectedItemIDs.count == viewModel.displayedItems.count
-                            Text(allSelected ? "Désélect." : "Tout sélect.")
-                                .font(.subheadline.weight(.medium))
+                            Text(allSelected ? "Aucun" : "Tout")
+                                .font(.body.weight(.regular))
                         }
                     } else if viewModel.canGoUp {
                         Button {
@@ -56,20 +56,55 @@ struct FTPView: View {
                     }
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        if viewModel.isConnected {
-                            if viewModel.isRefreshingInBackground || viewModel.isSearchingRecursive || viewModel.isDeletingRemote {
-                                ProgressView()
-                                    .controlSize(.small)
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if viewModel.isConnected {
+                        if viewModel.isRefreshingInBackground || viewModel.isSearchingRecursive || viewModel.isDeletingRemote {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        if viewModel.isSelectionMode {
+                            Button("Terminé") {
+                                AppHaptics.light()
+                                viewModel.exitSelectionMode()
                             }
-                            if viewModel.isSelectionMode {
-                                Button("Terminé") {
-                                    AppHaptics.light()
-                                    viewModel.exitSelectionMode()
+                            .font(.body.weight(.semibold))
+                        } else {
+                            Menu {
+                                Button {
+                                    DispatchQueue.main.async {
+                                        showFileImporter = true
+                                    }
+                                } label: {
+                                    Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
                                 }
-                                .font(.subheadline.weight(.semibold))
-                            } else {
+                                Button {
+                                    DispatchQueue.main.async {
+                                        showPhotosPicker = true
+                                    }
+                                } label: {
+                                    Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                                }
+                                Button {
+                                    DispatchQueue.main.async {
+                                        showLocalUploadSheet = true
+                                    }
+                                } label: {
+                                    Label("Depuis Coffre OUT", systemImage: "folder")
+                                }
+                                Divider()
+                                Button {
+                                    DispatchQueue.main.async {
+                                        showNewFolderAlert = true
+                                    }
+                                } label: {
+                                    Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .accessibilityLabel("Ajouter ou envoyer")
+
+                            Menu {
                                 Button {
                                     AppHaptics.selection()
                                     if viewModel.isSearchPresented && viewModel.searchText.isEmpty {
@@ -78,94 +113,61 @@ struct FTPView: View {
                                         viewModel.openSearch()
                                     }
                                 } label: {
-                                    Image(systemName: "magnifyingglass")
-                                        .foregroundStyle(viewModel.isSearchPresented ? Color.accentColor : .primary)
+                                    Label(
+                                        viewModel.isSearchPresented ? "Masquer la recherche" : "Rechercher",
+                                        systemImage: "magnifyingglass"
+                                    )
                                 }
-                                .accessibilityLabel("Rechercher")
-
-                                Menu {
+                                if !viewModel.displayedItems.isEmpty {
                                     Button {
-                                        DispatchQueue.main.async {
-                                            showFileImporter = true
-                                        }
+                                        AppHaptics.selection()
+                                        viewModel.enterSelectionMode()
                                     } label: {
-                                        Label("Depuis Fichiers iPhone", systemImage: "doc.badge.plus")
+                                        Label("Sélectionner", systemImage: "checkmark.circle")
                                     }
-                                    Button {
-                                        DispatchQueue.main.async {
-                                            showPhotosPicker = true
-                                        }
-                                    } label: {
-                                        Label("Depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                                }
+                                Button {
+                                    viewModel.refreshCurrentDirectory()
+                                } label: {
+                                    Label("Actualiser", systemImage: "arrow.clockwise")
+                                }
+                                Button {
+                                    viewModel.copyCurrentPathToClipboard()
+                                } label: {
+                                    Label("Copier le chemin", systemImage: "doc.on.doc")
+                                }
+                                Picker("Trier par", selection: $viewModel.sortOption) {
+                                    ForEach(FTPSortOption.allCases) { opt in
+                                        Text(opt.title).tag(opt)
                                     }
-                                    Button {
-                                        DispatchQueue.main.async {
-                                            showLocalUploadSheet = true
-                                        }
-                                    } label: {
-                                        Label("Depuis Coffre OUT", systemImage: "folder")
+                                }
+                                Button {
+                                    DispatchQueue.main.async {
+                                        showLogsSheet = true
                                     }
                                 } label: {
-                                    Image(systemName: "arrow.up.doc")
+                                    Label("Journal FTP", systemImage: "terminal")
                                 }
-
-                                Menu {
-                                    if !viewModel.displayedItems.isEmpty {
-                                        Button {
-                                            AppHaptics.selection()
-                                            viewModel.enterSelectionMode()
-                                        } label: {
-                                            Label("Sélectionner", systemImage: "checkmark.circle")
-                                        }
-                                    }
-                                    Button {
-                                        DispatchQueue.main.async {
-                                            showNewFolderAlert = true
-                                        }
-                                    } label: {
-                                        Label("Nouveau dossier", systemImage: "folder.badge.plus")
-                                    }
-                                    Button {
-                                        viewModel.refreshCurrentDirectory()
-                                    } label: {
-                                        Label("Actualiser", systemImage: "arrow.clockwise")
-                                    }
-                                    Button {
-                                        viewModel.copyCurrentPathToClipboard()
-                                    } label: {
-                                        Label("Copier le chemin (\(viewModel.currentPath))", systemImage: "doc.on.doc")
-                                    }
-                                    Picker("Trier par", selection: $viewModel.sortOption) {
-                                        ForEach(FTPSortOption.allCases) { opt in
-                                            Text(opt.title).tag(opt)
-                                        }
-                                    }
-                                    Button {
-                                        DispatchQueue.main.async {
-                                            showLogsSheet = true
-                                        }
-                                    } label: {
-                                        Label("Journal FTP", systemImage: "terminal")
-                                    }
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        AppHaptics.soft()
-                                        viewModel.disconnect()
-                                    } label: {
-                                        Label("Déconnecter", systemImage: "xmark.circle")
-                                    }
+                                Divider()
+                                Button(role: .destructive) {
+                                    AppHaptics.soft()
+                                    viewModel.disconnect()
                                 } label: {
-                                    Image(systemName: "ellipsis.circle")
+                                    Label("Déconnecter", systemImage: "xmark.circle")
                                 }
-                            }
-                        } else {
-                            Button {
-                                AppHaptics.selection()
-                                showLogsSheet = true
                             } label: {
-                                Image(systemName: "terminal")
+                                Image(systemName: "ellipsis.circle")
                             }
+                            .accessibilityLabel("Plus d'options")
                         }
+                    } else {
+                        Button {
+                            AppHaptics.selection()
+                            showLogsSheet = true
+                        } label: {
+                            Image(systemName: "terminal")
+                        }
+                        .accessibilityLabel("Journal FTP")
                     }
                 }
             }

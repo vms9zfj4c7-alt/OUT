@@ -270,8 +270,7 @@ private struct OUTBottomDockModifier: ViewModifier {
             .font(.subheadline.weight(.medium))
             .foregroundStyle(.primary)
             .lineLimit(1)
-
-            Spacer(minLength: 6)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Button(role: .destructive) {
                 AppHaptics.warning()
@@ -288,6 +287,8 @@ private struct OUTBottomDockModifier: ViewModifier {
                     .foregroundStyle((ftpViewModel.selectedItemIDs.isEmpty || ftpViewModel.isDeletingRemote) ? Color.secondary : Color.white)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .disabled(ftpViewModel.selectedItemIDs.isEmpty || ftpViewModel.isDeletingRemote)
         }
         .padding(.horizontal, 14)

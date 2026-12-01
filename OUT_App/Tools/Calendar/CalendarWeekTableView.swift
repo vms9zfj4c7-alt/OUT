@@ -405,22 +405,24 @@ struct CalendarWeekTableView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.bold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .accessibilityLabel("Semaine précédente")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(layout.weekTitle)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 Text(layout.weekNumberLabel)
                     .font(.caption2.weight(.medium))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
-
-            Spacer(minLength: 4)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             if !layout.isCurrentWeek {
                 Button("Aujourd'hui") {
@@ -432,6 +434,7 @@ struct CalendarWeekTableView: View {
                 .background(Color.red.opacity(0.14), in: Capsule())
                 .foregroundColor(.red)
                 .buttonStyle(.plain)
+                .fixedSize()
             }
 
             Button {
@@ -452,6 +455,7 @@ struct CalendarWeekTableView: View {
                 .foregroundColor(.primary)
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .accessibilityLabel(layout.showingWeekend ? "Afficher 5 jours" : "Afficher 7 jours")
 
             Button {
@@ -459,10 +463,11 @@ struct CalendarWeekTableView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .accessibilityLabel("Semaine suivante")
         }
         .padding(.horizontal, 12)

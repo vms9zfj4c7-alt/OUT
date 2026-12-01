@@ -91,7 +91,7 @@ struct CantineAISettingsSheet: View {
                                         draftConfig.modelName = modelOption
                                     }
                                     .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 9)
+                                    .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
                                     .background(
                                         isSelected ? Color.orange.opacity(0.20) : Color(uiColor: .tertiarySystemFill),
@@ -101,7 +101,8 @@ struct CantineAISettingsSheet: View {
                                     .buttonStyle(.borderless)
                                 }
                             }
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 3)
                         }
                     }
 

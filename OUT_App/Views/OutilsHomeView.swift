@@ -19,99 +19,59 @@ struct OutilsHomeView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    HStack(spacing: 12) {
-                        LivePulseBeacon(
-                            color: ftpViewModel.isConnected
-                                ? .green
-                                : (localNetworkManager.authState == .denied ? .red : (localNetworkManager.snapshot.wifiIPv4 != nil ? .teal : .orange)),
-                            isPulsing: ftpViewModel.connectionState.isBusy || localNetworkManager.authState == .checking,
-                            dotSize: 9
-                        )
+                if ftpViewModel.isConnected || localNetworkManager.authState != .granted {
+                    Section {
+                        HStack(spacing: 12) {
+                            LivePulseBeacon(
+                                color: ftpViewModel.isConnected
+                                    ? .green
+                                    : (localNetworkManager.authState == .denied ? .red : .orange),
+                                isPulsing: ftpViewModel.connectionState.isBusy || localNetworkManager.authState == .checking,
+                                dotSize: 9
+                            )
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(ftpViewModel.isConnected ? "FTP : \(ftpViewModel.connectionState.statusText)" : localNetworkManager.snapshot.statusSummary)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text(networkSubtitleText)
-                                .font(.caption)
-                                .foregroundStyle(localNetworkManager.authState == .denied ? .red : .secondary)
-                                .lineLimit(2)
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if ftpViewModel.isConnected {
-                            Button("Ouvrir") {
-                                AppHaptics.selection()
-                                onOpenTab(.ftp)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ftpViewModel.isConnected ? "FTP : \(ftpViewModel.connectionState.statusText)" : localNetworkManager.snapshot.statusSummary)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(networkSubtitleText)
+                                    .font(.caption)
+                                    .foregroundStyle(localNetworkManager.authState == .denied ? .red : .secondary)
+                                    .lineLimit(2)
                             }
-                            .font(.caption.weight(.bold))
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        } else if localNetworkManager.authState == .denied {
-                            Button("Réglages") {
-                                AppHaptics.selection()
-                                localNetworkManager.openAppSettings()
-                            }
-                            .font(.caption.weight(.bold))
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                            .controlSize(.small)
-                        } else if localNetworkManager.authState != .granted {
-                            Button("Autoriser Wi-Fi") {
-                                AppHaptics.selection()
-                                localNetworkManager.requestPermissionIfNeeded(force: true)
-                            }
-                            .font(.caption.weight(.bold))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                    .animation(
-                        AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-                        value: "\(ftpViewModel.isConnected)|\(localNetworkManager.authState)"
-                    )
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                    liveActivityStatusRow
-                } header: {
-                    Text("État réseau & écran verrouillé")
-                }
-
-                Section {
-                    OUTActivityWidgetsSection(
-                        widgetStore: widgetCenterStore,
-                        ftpViewModel: ftpViewModel,
-                        transferState: ftpViewModel.transferState,
-                        localFilesService: localFilesViewModel.service,
-                        localNetworkManager: localNetworkManager,
-                        calendarViewModel: calendarViewModel,
-                        onOpenFTP: { onOpenTab(.ftp) },
-                        onOpenLocalFiles: { onOpenTab(.files) },
-                        onOpenCalendar: { isShowingCalendarTool = true },
-                        onOpenCustomizer: { isShowingWidgetCustomizer = true }
-                    )
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .sheet(isPresented: $isShowingWidgetCustomizer) {
-                        OUTWidgetCustomizerView(widgetStore: widgetCenterStore)
-                    }
-                } header: {
-                    HStack {
-                        Text("Widgets d'activité")
-                        Spacer()
-                        Button {
-                            AppHaptics.selection()
-                            isShowingWidgetCustomizer = true
-                        } label: {
-                            Label("Personnaliser", systemImage: "slider.horizontal.3")
+                            if ftpViewModel.isConnected {
+                                Button("Ouvrir") {
+                                    AppHaptics.selection()
+                                    onOpenTab(.ftp)
+                                }
                                 .font(.caption.weight(.semibold))
-                                .textCase(nil)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .fixedSize()
+                            } else if localNetworkManager.authState == .denied {
+                                Button("Réglages") {
+                                    AppHaptics.selection()
+                                    localNetworkManager.openAppSettings()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(.red)
+                                .controlSize(.small)
+                                .fixedSize()
+                            } else {
+                                Button("Autoriser") {
+                                    AppHaptics.selection()
+                                    localNetworkManager.requestPermissionIfNeeded(force: true)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
                         }
-                        .buttonStyle(.borderless)
-                        .tint(widgetCenterStore.customization.accentTheme.primaryColor)
+                        .padding(.vertical, 4)
                     }
                 }
 
@@ -142,25 +102,37 @@ struct OutilsHomeView: View {
                 }
 
                 Section {
-                    Button {
-                        AppHaptics.selection()
-                        showFeatureNotes = true
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "note.text")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text("Notes des fonctionnalités")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
+                    OUTActivityWidgetsSection(
+                        widgetStore: widgetCenterStore,
+                        ftpViewModel: ftpViewModel,
+                        transferState: ftpViewModel.transferState,
+                        localFilesService: localFilesViewModel.service,
+                        localNetworkManager: localNetworkManager,
+                        calendarViewModel: calendarViewModel,
+                        onOpenFTP: { onOpenTab(.ftp) },
+                        onOpenLocalFiles: { onOpenTab(.files) },
+                        onOpenCalendar: { isShowingCalendarTool = true },
+                        onOpenCustomizer: { isShowingWidgetCustomizer = true }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .sheet(isPresented: $isShowingWidgetCustomizer) {
+                        OUTWidgetCustomizerView(widgetStore: widgetCenterStore)
                     }
-                    .buttonStyle(.plain)
+                } header: {
+                    HStack {
+                        Text("Aperçu en direct")
+                        Spacer()
+                        Button("Personnaliser") {
+                            AppHaptics.selection()
+                            isShowingWidgetCustomizer = true
+                        }
+                        .font(.caption.weight(.medium))
+                        .textCase(nil)
+                        .buttonStyle(.borderless)
+                        .tint(widgetCenterStore.customization.accentTheme.primaryColor)
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -175,12 +147,12 @@ struct OutilsHomeView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 14) {
+                    Menu {
                         Button {
                             AppHaptics.selection()
-                            showFeatureNotes = true
+                            isShowingWidgetCustomizer = true
                         } label: {
-                            Image(systemName: "note.text")
+                            Label("Personnaliser les widgets", systemImage: "slider.horizontal.3")
                         }
                         Button {
                             AppHaptics.light()
@@ -188,9 +160,34 @@ struct OutilsHomeView: View {
                             localFilesViewModel.refresh()
                             ftpViewModel.refreshLiveActivityStatus()
                         } label: {
-                            Image(systemName: "arrow.clockwise")
+                            Label("Actualiser l'état", systemImage: "arrow.clockwise")
                         }
+                        if ftpViewModel.liveActivityDiagnostic.isHealthy {
+                            Button {
+                                AppHaptics.selection()
+                                ftpViewModel.testLockScreenLiveActivity()
+                            } label: {
+                                Label("Tester l'écran verrouillé", systemImage: "iphone.gen3")
+                            }
+                        } else if ftpViewModel.liveActivityDiagnostic.level == .disabledInSettings {
+                            Button {
+                                AppHaptics.selection()
+                                localNetworkManager.openAppSettings()
+                            } label: {
+                                Label("Activer Activités en direct", systemImage: "gear")
+                            }
+                        }
+                        Divider()
+                        Button {
+                            AppHaptics.selection()
+                            showFeatureNotes = true
+                        } label: {
+                            Label("Notes des fonctionnalités", systemImage: "note.text")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
+                    .accessibilityLabel("Menu OUT")
                 }
             }
             .sheet(isPresented: $showFeatureNotes) {
@@ -210,65 +207,6 @@ struct OutilsHomeView: View {
                 calendarViewModel.refreshOnAppear()
             }
         }
-    }
-
-    @ViewBuilder
-    private var liveActivityStatusRow: some View {
-        let diag = ftpViewModel.liveActivityDiagnostic
-        let dotColor: Color = {
-            switch diag.level {
-            case .active: return .green
-            case .ready: return .teal
-            case .disabledInSettings: return .orange
-            case .extensionMissing, .failed: return .red
-            case .unsupportedOS: return .secondary
-            }
-        }()
-
-        HStack(spacing: 12) {
-            LivePulseBeacon(
-                color: dotColor,
-                isPulsing: diag.level == .active,
-                dotSize: 9
-            )
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Écran verrouillé : \(diag.statusTitle)")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text(diag.detailMessage)
-                    .font(.caption)
-                    .foregroundStyle(diag.isHealthy ? Color.secondary : (diag.level == .disabledInSettings ? Color.orange : Color.red))
-                    .lineLimit(3)
-            }
-
-            Spacer(minLength: 4)
-
-            if diag.level == .disabledInSettings {
-                Button("Réglages") {
-                    AppHaptics.selection()
-                    localNetworkManager.openAppSettings()
-                }
-                .font(.caption.weight(.bold))
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
-            } else if diag.isHealthy {
-                Button(diag.level == .active ? "Actif" : "Tester") {
-                    AppHaptics.selection()
-                    ftpViewModel.testLockScreenLiveActivity()
-                }
-                .font(.caption.weight(.bold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(diag.level == .active)
-            }
-        }
-        .padding(.vertical, 6)
-        .animation(
-            AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion),
-            value: diag
-        )
     }
 
     private var networkSubtitleText: String {
@@ -335,41 +273,37 @@ private struct ToolRowContent: View {
     let statusText: String
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 13) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(tool.accentColor.opacity(0.15))
-                    .frame(width: 44, height: 44)
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(tool.accentColor.opacity(0.24), lineWidth: 0.75)
-                    .frame(width: 44, height: 44)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(tool.accentColor.opacity(0.14))
+                    .frame(width: 40, height: 40)
                 Image(systemName: tool.symbolName)
-                    .font(.title3.weight(.semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(tool.accentColor)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(tool.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 4)
-                    Text(statusText)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color(.tertiarySystemFill))
-                        .foregroundStyle(.secondary)
-                        .clipShape(Capsule())
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tool.title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
                 Text(tool.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            Text(statusText)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 120, alignment: .trailing)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
     }
 }

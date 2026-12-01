@@ -33,11 +33,9 @@ struct CalendarToolView: View {
         .searchable(text: $viewModel.searchText, prompt: "Cours, salle, service, événement...")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    AppHaptics.selection()
-                    showRangeChecker = true
-                } label: {
-                    Image(systemName: "clock.badge.questionmark")
+                if viewModel.isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
                 }
 
                 Button {
@@ -46,26 +44,53 @@ struct CalendarToolView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
+                .accessibilityLabel("Nouvel événement")
 
-                Button {
-                    AppHaptics.light()
-                    Task { await viewModel.refreshAllServices() }
-                } label: {
-                    if viewModel.isRefreshing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
+                Menu {
+                    Button {
+                        AppHaptics.selection()
+                        showServicesSheet = true
+                    } label: {
+                        Label("Comptes et services", systemImage: "slider.horizontal.3")
                     }
-                }
-                .disabled(viewModel.isRefreshing)
 
-                Button {
-                    AppHaptics.selection()
-                    showServicesSheet = true
+                    Button {
+                        AppHaptics.selection()
+                        showRangeChecker = true
+                    } label: {
+                        Label("Vérifier un créneau libre", systemImage: "clock.badge.questionmark")
+                    }
+
+                    Button {
+                        AppHaptics.light()
+                        Task { await viewModel.refreshAllServices() }
+                    } label: {
+                        Label("Actualiser", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(viewModel.isRefreshing)
+
+                    if viewModel.viewMode == .table {
+                        Divider()
+                        Button {
+                            AppHaptics.selection()
+                            viewModel.jumpToToday()
+                        } label: {
+                            Label("Aller à aujourd'hui", systemImage: "calendar.circle")
+                        }
+                        Button {
+                            AppHaptics.selection()
+                            viewModel.toggleTableWeekend()
+                        } label: {
+                            Label(
+                                viewModel.weekTableLayout.showingWeekend ? "Masquer le week-end (5j)" : "Afficher le week-end (7j)",
+                                systemImage: "calendar.day.timeline.left"
+                            )
+                        }
+                    }
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
+                    Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("Options Calendrier")
             }
         }
         .sheet(isPresented: $showServicesSheet) {
@@ -144,26 +169,20 @@ struct CalendarToolView: View {
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             .listRowBackground(Color.clear)
 
-            HStack(spacing: 10) {
-                LivePulseBeacon(
-                    color: viewModel.phoneAuthStatus.canReadEvents ? .green : .orange,
-                    isPulsing: viewModel.isRefreshing,
-                    dotSize: 8
-                )
+            if !viewModel.phoneAuthStatus.canReadEvents {
+                HStack(spacing: 10) {
+                    LivePulseBeacon(color: .orange, isPulsing: viewModel.isRefreshing, dotSize: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Calendrier iPhone non connecté")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Autoriser l'accès pour afficher tes agendas iPhone")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(summaryHeadline)
-                        .font(.subheadline.weight(.semibold))
-                    Text(summarySubline)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                if !viewModel.phoneAuthStatus.canReadEvents {
-                    Button(viewModel.phoneAuthStatus == .denied ? "Réglages" : "Connecter iPhone") {
+                    Button(viewModel.phoneAuthStatus == .denied ? "Réglages" : "Connecter") {
                         AppHaptics.selection()
                         if viewModel.phoneAuthStatus == .denied {
                             viewModel.openAppSettings()
@@ -174,13 +193,8 @@ struct CalendarToolView: View {
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
-                } else {
-                    Button("Services") {
-                        AppHaptics.selection()
-                        showServicesSheet = true
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
                 }
             }
 
@@ -192,12 +206,13 @@ struct CalendarToolView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "qrcode.viewfinder")
                             .foregroundColor(.blue)
-                        Text("Connecter Pronote / Mon Bureau Numérique (QR Code ou lien)")
-                            .font(.caption.weight(.medium))
+                        Text("Connecter Pronote / Mon Bureau Numérique")
+                            .font(.subheadline.weight(.medium))
                             .foregroundColor(.primary)
+                            .lineLimit(1)
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.caption2)
+                            .font(.caption2.weight(.semibold))
                             .foregroundColor(.secondary)
                     }
                     .contentShape(Rectangle())
@@ -212,8 +227,11 @@ struct CalendarToolView: View {
         let isToday = Calendar.current.isDateInToday(viewModel.selectedDate)
 
         return Section {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+            Button {
+                AppHaptics.selection()
+                showRangeChecker = true
+            } label: {
+                HStack(spacing: 10) {
                     Image(systemName: insight.absentCount > 0 ? "exclamationmark.triangle.fill" : "sparkles")
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(insight.absentCount > 0 ? .orange : .red)
@@ -225,55 +243,36 @@ struct CalendarToolView: View {
                                 .foregroundColor(.red)
                         }
                         Text(insight.liveStatusHeadline)
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.primary)
                             .lineLimit(2)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        AppHaptics.selection()
-                        showRangeChecker = true
-                    } label: {
-                        Label("Créneau", systemImage: "clock.badge.questionmark")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                }
-
-                if insight.firstActiveCourseText != nil || insight.absentCount > 0 || viewModel.hiddenDuplicatesCount > 0 {
-                    HStack(spacing: 6) {
                         if let first = insight.firstActiveCourseText {
                             Text(first)
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                         }
-
-                        Spacer(minLength: 4)
-
-                        if viewModel.hiddenDuplicatesCount > 0 {
-                            Text("\(viewModel.hiddenDuplicatesCount) fusionné(s)")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.teal.opacity(0.14), in: Capsule())
-                                .foregroundColor(.teal)
-                        }
-
-                        if insight.absentCount > 0 {
-                            Text("\(insight.absentCount) absent/annulé")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.16), in: Capsule())
-                                .foregroundColor(.orange)
-                        }
                     }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                    if insight.absentCount > 0 {
+                        Text("\(insight.absentCount) absent")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundColor(.orange)
+                            .fixedSize()
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
                 }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 2)
+            .buttonStyle(.plain)
         }
     }
 
@@ -314,66 +313,68 @@ struct CalendarToolView: View {
     private var insightSection: some View {
         let insight = viewModel.selectedDayInsight
         return Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: insight.absentCount > 0 ? "exclamationmark.triangle.fill" : "sparkles")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(insight.absentCount > 0 ? .orange : .red)
+            Button {
+                AppHaptics.selection()
+                showRangeChecker = true
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: insight.absentCount > 0 ? "exclamationmark.triangle.fill" : "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(insight.absentCount > 0 ? .orange : .red)
 
-                    Text(insight.liveStatusHeadline)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
+                        Text(insight.liveStatusHeadline)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
 
-                    Spacer(minLength: 4)
-                }
+                        Spacer(minLength: 4)
 
-                if let first = insight.firstActiveCourseText {
-                    Label("Début : \(first)", systemImage: "sunrise.fill")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-
-                if let last = insight.lastActiveCourseText {
-                    Label(last, systemImage: "sunset.fill")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: 8) {
-                    if viewModel.hiddenDuplicatesCount > 0 {
-                        Text("\(viewModel.hiddenDuplicatesCount) doublon(s) fusionné(s)")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.teal.opacity(0.14), in: Capsule())
-                            .foregroundColor(.teal)
-                    }
-
-                    if insight.absentCount > 0 {
-                        Text("\(insight.absentCount) absence/annulé")
+                        Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundColor(.orange)
+                            .foregroundColor(.secondary)
                     }
 
-                    Spacer()
-
-                    Button {
-                        AppHaptics.selection()
-                        showRangeChecker = true
-                    } label: {
-                        Label("Vérifier un créneau", systemImage: "clock.badge.questionmark")
-                            .font(.caption.weight(.semibold))
+                    if let first = insight.firstActiveCourseText {
+                        Label("Début : \(first)", systemImage: "sunrise.fill")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
+
+                    if let last = insight.lastActiveCourseText {
+                        Label(last, systemImage: "sunset.fill")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if insight.absentCount > 0 || viewModel.hiddenDuplicatesCount > 0 {
+                        HStack(spacing: 8) {
+                            if viewModel.hiddenDuplicatesCount > 0 {
+                                Text("\(viewModel.hiddenDuplicatesCount) doublon(s) fusionné(s)")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.teal.opacity(0.14), in: Capsule())
+                                    .foregroundColor(.teal)
+                            }
+
+                            if insight.absentCount > 0 {
+                                Text("\(insight.absentCount) absence/annulé")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                    .foregroundColor(.orange)
+                            }
+                        }
+                    }
                 }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 4)
+            .buttonStyle(.plain)
         }
     }
 

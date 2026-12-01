@@ -10,20 +10,16 @@ struct CantineToolView: View {
     @State private var showSchoolPicker = false
     @State private var showLastMealQuestion = false
     @State private var showPDFImporter = false
+    @State private var showPhotosPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var inspectedDay: CantineDayMenu?
     @State private var selectedTableDayID: String?
-    @State private var isConfigExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         List {
             if let result = viewModel.menuResult {
                 compactControlsSection(result)
-
-                if isConfigExpanded {
-                    configurationSection
-                }
 
                 if viewModel.isSearchingMenus {
                     loadingSection
@@ -46,19 +42,71 @@ struct CantineToolView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    AppHaptics.selection()
-                    showSchoolPicker = true
-                } label: {
-                    Image(systemName: "building.columns")
-                }
+                Menu {
+                    Button {
+                        AppHaptics.medium()
+                        triggerSearchAction()
+                    } label: {
+                        Label("Rechercher en ligne (IA)", systemImage: "magnifyingglass")
+                    }
 
-                Button {
-                    AppHaptics.selection()
-                    showAISettings = true
+                    Button {
+                        AppHaptics.selection()
+                        if !viewModel.hasConfiguredAPIKey {
+                            showAISettings = true
+                        } else {
+                            showPDFImporter = true
+                        }
+                    } label: {
+                        Label("Importer un PDF", systemImage: "doc.richtext")
+                    }
+
+                    Button {
+                        AppHaptics.selection()
+                        if !viewModel.hasConfiguredAPIKey {
+                            showAISettings = true
+                        } else {
+                            showPhotosPicker = true
+                        }
+                    } label: {
+                        Label("Importer une photo", systemImage: "photo")
+                    }
                 } label: {
-                    Image(systemName: "key.fill")
+                    Image(systemName: "plus")
                 }
+                .disabled(viewModel.isSearchingMenus)
+                .accessibilityLabel("Charger un menu")
+
+                Menu {
+                    Button {
+                        AppHaptics.selection()
+                        showSchoolPicker = true
+                    } label: {
+                        Label("Choisir mon lycée", systemImage: "building.columns")
+                    }
+
+                    Button {
+                        AppHaptics.selection()
+                        showAISettings = true
+                    } label: {
+                        Label("Réglages IA & clé API", systemImage: "sparkles")
+                    }
+
+                    Toggle("Lycées du même secteur", isOn: $viewModel.searchSameAreaSchools)
+
+                    if viewModel.menuResult != nil {
+                        Divider()
+                        Button(role: .destructive) {
+                            AppHaptics.soft()
+                            viewModel.clearCachedMenu()
+                        } label: {
+                            Label("Effacer le menu affiché", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("Options Cantine")
             }
         }
         .sheet(isPresented: $showAISettings) {
@@ -88,6 +136,11 @@ struct CantineToolView: View {
                 }
             }
         }
+        .photosPicker(
+            isPresented: $showPhotosPicker,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
         .onChange(of: selectedPhotoItem) { newItem in
             guard let newItem else { return }
             selectedPhotoItem = nil
@@ -142,12 +195,23 @@ struct CantineToolView: View {
         }
     }
 
+    private func triggerSearchAction() {
+        if !viewModel.hasConfiguredAPIKey {
+            showAISettings = true
+        } else if !viewModel.hasSchoolSelected {
+            showSchoolPicker = true
+        } else {
+            showLastMealQuestion = true
+        }
+    }
+
     private func compactControlsSection(_ result: CantineMenuResult) -> some View {
         Section {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: "building.columns.fill")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundColor(.orange)
+                    .frame(width: 24)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(result.schoolName)
@@ -156,180 +220,111 @@ struct CantineToolView: View {
                     if let week = result.weekSummary, !week.isEmpty {
                         Text(week)
                             .font(.caption)
-                            .foregroundColor(.orange)
+                            .foregroundColor(.secondary)
                             .lineLimit(1)
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 4)
-
-                Button {
-                    AppHaptics.selection()
-                    withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
-                        isConfigExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(isConfigExpanded ? "Masquer" : "Options")
-                        Image(systemName: isConfigExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.borderless)
-            }
-
-            HStack(spacing: 8) {
                 Button {
                     AppHaptics.medium()
-                    if !viewModel.hasConfiguredAPIKey {
-                        showAISettings = true
-                    } else if !viewModel.hasSchoolSelected {
-                        showSchoolPicker = true
-                    } else {
-                        showLastMealQuestion = true
-                    }
+                    triggerSearchAction()
                 } label: {
-                    Label("Actualiser", systemImage: "magnifyingglass")
+                    Label("Actualiser", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
-                .buttonStyle(.borderless)
-                .disabled(viewModel.isSearchingMenus)
-
-                Button {
-                    AppHaptics.selection()
-                    if !viewModel.hasConfiguredAPIKey {
-                        showAISettings = true
-                    } else {
-                        showPDFImporter = true
-                    }
-                } label: {
-                    Label("PDF", systemImage: "doc.richtext.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.borderless)
-                .disabled(viewModel.isSearchingMenus)
-
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Label("Photo", systemImage: "photo.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.borderless)
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .controlSize(.small)
+                .fixedSize()
                 .disabled(viewModel.isSearchingMenus)
             }
+            .padding(.vertical, 2)
         }
     }
 
     private var configurationSection: some View {
-        Section {
-            Button {
-                AppHaptics.selection()
-                showSchoolPicker = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "building.columns.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(.orange)
-                        .frame(width: 24)
+        Group {
+            Section {
+                Button {
+                    AppHaptics.selection()
+                    showSchoolPicker = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "building.columns.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.orange)
+                            .frame(width: 24)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.effectiveSchoolDisplayName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.primary)
-                        if let school = viewModel.selectedSchool {
-                            Text(school.subtitleLine)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Lycée")
+                                .font(.body)
+                                .foregroundColor(.primary)
+                            Text(viewModel.hasSchoolSelected ? viewModel.effectiveSchoolDisplayName : "Choisir ton établissement")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                        } else {
-                            Text("Appuie pour rechercher ton lycée ou coller un lien")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                                .lineLimit(1)
                         }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
                     }
-
-                    Spacer()
-
-                    Text(viewModel.hasSchoolSelected ? "Changer" : "Choisir")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.orange)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            Button {
-                AppHaptics.selection()
-                showAISettings = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "sparkles")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(viewModel.hasConfiguredAPIKey ? .green : .red)
-                        .frame(width: 24)
+                Button {
+                    AppHaptics.selection()
+                    showAISettings = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(viewModel.hasConfiguredAPIKey ? .green : .red)
+                            .frame(width: 24)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(viewModel.aiConfig.provider.displayName) • \(viewModel.aiConfig.effectiveModelName)")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                        Text(viewModel.hasConfiguredAPIKey ? "Clé API configurée (Trousseau)" : "Ajoute une clé API pour analyser les menus")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Assistant IA")
+                                .font(.body)
+                                .foregroundColor(.primary)
+                            Text(
+                                viewModel.hasConfiguredAPIKey
+                                    ? "\(viewModel.aiConfig.provider.displayName) • \(viewModel.aiConfig.effectiveModelName)"
+                                    : "Ajouter une clé API"
+                            )
                             .font(.caption)
                             .foregroundColor(viewModel.hasConfiguredAPIKey ? .secondary : .red)
+                            .lineLimit(1)
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
                     }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
 
-                    Spacer()
+                Toggle("Lycées du même secteur", isOn: $viewModel.searchSameAreaSchools)
+                    .tint(.orange)
+            } header: {
+                Text("Configuration")
+            }
 
-                    Text(viewModel.hasConfiguredAPIKey ? "Réglages" : "Configurer")
-                        .font(.caption.weight(.semibold))
+            Section {
+                Button {
+                    AppHaptics.medium()
+                    triggerSearchAction()
+                } label: {
+                    Label("Rechercher le menu (IA)", systemImage: "magnifyingglass")
+                        .font(.body.weight(.semibold))
                         .foregroundColor(.orange)
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .disabled(viewModel.isSearchingMenus)
 
-            Toggle("Chercher aussi dans les lycées / collèges du secteur", isOn: $viewModel.searchSameAreaSchools)
-                .font(.subheadline)
-                .tint(.orange)
-
-            Button {
-                AppHaptics.medium()
-                if !viewModel.hasConfiguredAPIKey {
-                    showAISettings = true
-                } else if !viewModel.hasSchoolSelected {
-                    showSchoolPicker = true
-                } else {
-                    showLastMealQuestion = true
-                }
-            } label: {
-                HStack {
-                    Spacer()
-                    Label("Rechercher le menu avec l'IA", systemImage: "magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .disabled(viewModel.isSearchingMenus)
-
-            HStack(spacing: 10) {
                 Button {
                     AppHaptics.selection()
                     if !viewModel.hasConfiguredAPIKey {
@@ -338,26 +333,26 @@ struct CantineToolView: View {
                         showPDFImporter = true
                     }
                 } label: {
-                    Label("Importer un PDF", systemImage: "doc.richtext.fill")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
+                    Label("Importer un PDF", systemImage: "doc.richtext")
                 }
-                .buttonStyle(.bordered)
-                .tint(.orange)
+                .disabled(viewModel.isSearchingMenus)
 
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Label("Capture / Photo", systemImage: "photo.fill")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
+                Button {
+                    AppHaptics.selection()
+                    if !viewModel.hasConfiguredAPIKey {
+                        showAISettings = true
+                    } else {
+                        showPhotosPicker = true
+                    }
+                } label: {
+                    Label("Importer une photo ou capture", systemImage: "photo")
                 }
-                .buttonStyle(.bordered)
-                .tint(.orange)
+                .disabled(viewModel.isSearchingMenus)
+            } header: {
+                Text("Charger le menu")
+            } footer: {
+                Text("Si le menu est dans Mon Bureau Numérique élève, importe directement le PDF ou une capture d'écran.")
             }
-            .disabled(viewModel.isSearchingMenus)
-        } header: {
-            Text("Lycée et assistant IA")
-        } footer: {
-            Text("Si le menu est protégé dans Mon Bureau Numérique élève, importe directement le PDF ou une capture d'écran ci-dessus.")
         }
     }
 
@@ -387,20 +382,13 @@ struct CantineToolView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-
-                    Spacer()
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                     if let rawURL = result.sourceURLString, let url = URL(string: rawURL) {
                         Link("Source", destination: url)
                             .font(.caption.weight(.semibold))
+                            .fixedSize()
                     }
-
-                    Button("Effacer") {
-                        viewModel.clearCachedMenu()
-                    }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-                    .foregroundColor(.secondary)
                 }
 
                 if let matched = result.matchedViaSchool, !matched.isEmpty {
@@ -423,7 +411,7 @@ struct CantineToolView: View {
             }
             .padding(.vertical, 4)
         } header: {
-            Text("Source et analyse IA")
+            Text("Source")
         }
     }
 

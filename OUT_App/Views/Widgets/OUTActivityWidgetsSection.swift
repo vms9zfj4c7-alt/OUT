@@ -369,19 +369,9 @@ private struct OUTLiveTransferWidgetCard: View {
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .tint(theme.primaryColor)
-
-                    if diagnostic.isExtensionPresent {
-                        Button {
-                            AppHaptics.light()
-                            onTestLockScreen()
-                        } label: {
-                            Label("Tester Live", systemImage: "iphone.gen3")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(theme.primaryColor)
-                    }
+                    .fixedSize()
 
                     Spacer()
                 }

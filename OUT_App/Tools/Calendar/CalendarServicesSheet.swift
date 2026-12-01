@@ -329,7 +329,7 @@ struct CalendarServicesSheet: View {
                                 .foregroundColor(.secondary)
                         }
 
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             if service.canRefresh {
                                 Button {
                                     AppHaptics.light()
@@ -339,36 +339,52 @@ struct CalendarServicesSheet: View {
                                         .font(.caption.weight(.medium))
                                 }
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
                             }
 
-                            Button {
-                                AppHaptics.selection()
-                                viewModel.syncServiceNowToPhone(service.id)
+                            Spacer(minLength: 4)
+
+                            Menu {
+                                Button {
+                                    AppHaptics.selection()
+                                    viewModel.syncServiceNowToPhone(service.id)
+                                } label: {
+                                    Label(
+                                        service.syncToPhoneCalendar ? "Resynchroniser sur iPhone" : "Copier dans Calendrier iPhone",
+                                        systemImage: "iphone.and.arrow.forward"
+                                    )
+                                }
+
+                                Button {
+                                    AppHaptics.selection()
+                                    editingDraft = ServiceDraft(
+                                        existingID: service.id,
+                                        provider: service.provider,
+                                        name: service.name,
+                                        feedURL: service.feedURLString,
+                                        color: service.color,
+                                        syncToPhone: service.syncToPhoneCalendar
+                                    )
+                                } label: {
+                                    Label("Modifier", systemImage: "pencil")
+                                }
+
+                                Divider()
+
+                                Button(role: .destructive) {
+                                    viewModel.deleteService(service.id)
+                                } label: {
+                                    Label("Supprimer", systemImage: "trash")
+                                }
                             } label: {
-                                Label(
-                                    service.syncToPhoneCalendar ? "Synchro iPhone OK" : "Copier sur iPhone",
-                                    systemImage: "iphone.and.arrow.forward"
-                                )
-                                .font(.caption.weight(.medium))
+                                Label("Actions", systemImage: "ellipsis.circle")
+                                    .font(.caption.weight(.medium))
                             }
                             .buttonStyle(.bordered)
+                            .controlSize(.small)
                             .tint(service.color.color)
-
-                            Spacer()
-
-                            Button("Modifier") {
-                                AppHaptics.selection()
-                                editingDraft = ServiceDraft(
-                                    existingID: service.id,
-                                    provider: service.provider,
-                                    name: service.name,
-                                    feedURL: service.feedURLString,
-                                    color: service.color,
-                                    syncToPhone: service.syncToPhoneCalendar
-                                )
-                            }
-                            .font(.caption.weight(.medium))
-                            .buttonStyle(.borderless)
+                            .fixedSize()
                         }
                     }
                     .padding(.vertical, 4)

@@ -64,7 +64,8 @@ struct NetworkProbeView: View {
                             .clipShape(Capsule())
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 3)
                 }
 
                 Button {

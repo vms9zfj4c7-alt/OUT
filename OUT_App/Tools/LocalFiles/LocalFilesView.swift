@@ -155,8 +155,35 @@ struct LocalFilesView: View {
                     }
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            DispatchQueue.main.async {
+                                showFileImporter = true
+                            }
+                        } label: {
+                            Label("Importer depuis Fichiers", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            DispatchQueue.main.async {
+                                showPhotosPicker = true
+                            }
+                        } label: {
+                            Label("Importer depuis Photothèque", systemImage: "photo.on.rectangle.angled")
+                        }
+                        Button {
+                            DispatchQueue.main.async {
+                                showNewFolderAlert = true
+                            }
+                        } label: {
+                            Label("Nouveau dossier", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Ajouter")
+
+                    Menu {
                         Button {
                             AppHaptics.selection()
                             if viewModel.isSearchPresented && viewModel.searchText.isEmpty {
@@ -165,52 +192,25 @@ struct LocalFilesView: View {
                                 viewModel.openSearch()
                             }
                         } label: {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(viewModel.isSearchPresented ? Color.accentColor : .primary)
+                            Label(
+                                viewModel.isSearchPresented ? "Masquer la recherche" : "Rechercher",
+                                systemImage: "magnifyingglass"
+                            )
                         }
-                        .accessibilityLabel("Rechercher")
-
-                        Menu {
-                            Button {
-                                DispatchQueue.main.async {
-                                    showFileImporter = true
-                                }
-                            } label: {
-                                Label("Importer depuis Fichiers", systemImage: "doc.badge.plus")
+                        Picker("Trier par", selection: $viewModel.sortOption) {
+                            ForEach(FTPSortOption.allCases) { opt in
+                                Text(opt.title).tag(opt)
                             }
-                            Button {
-                                DispatchQueue.main.async {
-                                    showPhotosPicker = true
-                                }
-                            } label: {
-                                Label("Importer depuis Photothèque", systemImage: "photo.on.rectangle.angled")
-                            }
-                            Button {
-                                DispatchQueue.main.async {
-                                    showNewFolderAlert = true
-                                }
-                            } label: {
-                                Label("Nouveau dossier", systemImage: "folder.badge.plus")
-                            }
+                        }
+                        Button {
+                            viewModel.refresh()
                         } label: {
-                            Image(systemName: "plus")
+                            Label("Actualiser", systemImage: "arrow.clockwise")
                         }
-
-                        Menu {
-                            Picker("Trier par", selection: $viewModel.sortOption) {
-                                ForEach(FTPSortOption.allCases) { opt in
-                                    Text(opt.title).tag(opt)
-                                }
-                            }
-                            Button {
-                                viewModel.refresh()
-                            } label: {
-                                Label("Actualiser", systemImage: "arrow.clockwise")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
+                    .accessibilityLabel("Options")
                 }
             }
             .onAppear {

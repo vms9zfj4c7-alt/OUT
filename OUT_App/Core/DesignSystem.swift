@@ -473,7 +473,7 @@ struct OUTNoticeToast: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 4)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             ForEach(actions) { act in
                 Button(act.title) {
                     AppHaptics.selection()
@@ -486,6 +486,8 @@ struct OUTNoticeToast: View {
                 .foregroundStyle(.teal)
                 .clipShape(Capsule())
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
             Button(action: {
                 AppHaptics.light()
@@ -499,6 +501,8 @@ struct OUTNoticeToast: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
+            .layoutPriority(1)
             .accessibilityLabel("Fermer la notification")
         }
         .padding(.horizontal, 12)
