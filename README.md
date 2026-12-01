@@ -38,11 +38,13 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
   - Gestion de services externes par flux iCalendar (`https://`, `webcal://`, import de fichier `.ics` local) avec modèles préconfigurés (**Pronote**, **Mon Bureau Numérique**, **ÉcoleDirecte / ENT**, **Université ADE/Celcat**, **Autre / iCal**) et parseur RFC 5545 complet (`ICSParser`).
   - Connexion native au calendrier du téléphone via `EventKit` (`PhoneCalendarService`, permissions `NSCalendarsUsageDescription` et `NSCalendarsFullAccessUsageDescription`) : lecture filtrée des calendriers Apple/iCloud/Gmail, ajout d'événements, et synchronisation bidirectionnelle sans doublon des emplois du temps externes vers l'app Calendrier d'Apple (`OUT - <Service>`).
   - Intelligence emploi du temps (`CalendarIntelligenceEngine`) : fusion/déduplication automatique des doublons inter-sources (Pronote, MBN, Calendrier iPhone), détection des conflits horaires, détection automatique des absences professeurs / cours annulés / changements de salle (`CalendarStatusClassifier`), vérification interactive de plages horaires (`CalendarTimeRangeCheckerSheet`), et actions Raccourcis iOS `AppIntents` (`CheckHasClassIntent` booléen Oui/Non, `AnalyzeScheduleIntent` avec entité structurée, `CheckAbsentTeachersIntent`) dans `OUTShortcuts.swift`.
+  - Connexion mobile par QR code Pronote (`PronoteQRClient`, `QRCodeScannerSheet`) avec chiffrement AES/jeton stocké dans le Trousseau iOS.
+  - Affichage par défaut en **tableau hebdomadaire optimisé** (`CalendarWeekTableView`, `CalendarWeekTableLayout`) avec colonne horaire figée, plage dynamique, gestion des chevauchements, mode `5j`/`7j` et bascule vers les vues `Par jour` / `À venir`.
   - Intégration directe avec `OUTWidgetCenterStore` pour afficher les prochains cours et événements dans le widget personnalisable **Agenda et cours** (`OUTActivityWidgetKind.calendarUpcoming`).
 - **Cantine IA (`OUT_App/Tools/Cantine/`)** :
   - Configuration d'API IA personnalisée (`CantineAIProvider` : Google Gemini avec recherche Google Search / PDF multimodal, OpenAI, Groq, Mistral AI ou API compatible OpenAI/Ollama), clé API chiffrée dans le Trousseau iOS (`CantineKeychainStore`).
   - Suggestions automatiques de lycées et collèges via l'annuaire officiel `data.education.gouv.fr` (`SchoolDirectoryService`), recherche web/MBN/PDF automatisée (`CantineDocumentScraper` + `PDFKit` texte & vision pour PDF scannés, import PDF ou photo locale).
-  - Adaptation intelligente demandant le **dernier repas mangé** (`LastMealQuestionSheet`) pour retrouver la bonne semaine / le bon PDF et afficher les menus calibrés par date (`CantineToolView`).
+  - Adaptation intelligente demandant le **dernier repas mangé** (`LastMealQuestionSheet`) pour retrouver la bonne semaine / le bon PDF et afficher les menus calibrés par date (`CantineToolView`), présentés par défaut dans un **tableau hebdomadaire optimisé** (`CantineMenuTableView`, `CantineMenuTableLayout`) avec catégories épinglées, masquage des lignes vides et fiche détaillée partageable (`CantineDayDetailSheet`).
 
 ---
 
@@ -63,6 +65,8 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
 - `OUT_App/Views/Widgets/` : `OUTActivityWidgetsSection.swift`, `OUTWidgetCustomizerView.swift`.
 - `OUT_App/Tools/FTP/` : `FTPModels.swift`, `FTPListingParser.swift`, `FTPClient.swift`, `FTPLiveActivityManager.swift`, `FTPViewModel.swift`, `FTPView.swift`.
 - `OUT_App/Tools/LocalFiles/` : `LocalFilesService.swift`, `LocalFilesViewModel.swift`, `LocalFilesView.swift`, `QuickLookPreview.swift`.
+- `OUT_App/Tools/Calendar/` : `CalendarModels.swift`, `CalendarIntelligenceEngine.swift`, `ICSParser.swift`, `PhoneCalendarService.swift`, `PronoteQRClient.swift`, `QRCodeScannerSheet.swift`, `CalendarWeekTableView.swift`, `CalendarViewModel.swift`, `CalendarServicesSheet.swift`, `CalendarEventEditorSheet.swift`, `CalendarToolView.swift`.
+- `OUT_App/Tools/Cantine/` : `CantineModels.swift`, `SchoolDirectoryService.swift`, `CantineDocumentScraper.swift`, `CantineAIService.swift`, `CantineMenuTableView.swift`, `CantineViewModel.swift`, `CantineSettingsAndPickerSheets.swift`, `CantineToolView.swift`.
 - `OUT_App/Tools/NetworkProbe/` : `NetworkProbeViewModel.swift`, `NetworkProbeView.swift`.
 - `OUT_App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` : icône opaque `1024x1024` RGB.
 
