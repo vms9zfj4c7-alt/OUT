@@ -224,6 +224,7 @@ enum PronoteQRError: LocalizedError {
     case invalidQRCodeData
     case invalidPinCode
     case qrCodeExpired
+    case sessionExpiredOrProtocolMismatch(usedModern: Bool, message: String)
     case unsupportedTwoFactor
     case networkError(String)
     case serverSuspendedOrUnavailable(String)
@@ -237,7 +238,9 @@ enum PronoteQRError: LocalizedError {
         case .invalidPinCode:
             return "Code PIN a 4 chiffres incorrect pour ce QR code Pronote."
         case .qrCodeExpired:
-            return "Le QR code Pronote a expire (valable 10 minutes). Genere un nouveau QR code depuis Pronote."
+            return "Le QR code Pronote a expire ou a ete refuse (valable 10 minutes). Genere un nouveau QR code depuis Pronote."
+        case .sessionExpiredOrProtocolMismatch(_, let msg):
+            return "La session Pronote a expire (\(msg)). Reessaie de scanner le QR code."
         case .unsupportedTwoFactor:
             return "Ce compte Pronote exige une validation double authentification (PIN de securite compte). Desactive temporairement ou utilise le lien iCal."
         case .networkError(let msg):
@@ -267,7 +270,7 @@ struct PronoteQRAuthSessionResult {
 
 /// Client natif Pronote mobile (QR code + jeton permanent rotatif + emploi du temps / iCal).
 enum PronoteQRClient {
-    private static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    fileprivate static let mobileUserAgent = "iPhone"
 
     private static let defaultModulusHex = "B99B77A3D72D3A29B4271FC7B7300E2F791EB8948174BE7B8024667E915446D4EEA0C2424B8D1EBF7E2DDFF94691C6E994E839225C627D140A8F1146D1B0B5F18A09BBD3D8F421CA1E3E4796B301EEBCCF80D81A32A1580121B8294433C38377083C5517D5921E8A078CDC019B15775292EFDA2C30251B1CCABE812386C893E5"
     private static let defaultExponentHex = "010001"
@@ -377,6 +380,51 @@ enum PronoteQRClient {
         customDisplayName: String?,
         color: CalendarColorToken
     ) async throws -> PronoteQRAuthSessionResult {
+        do {
+            return try await performHandshakeAndFetch(
+                pageURL: pageURL,
+                rootURLString: rootURLString,
+                accountTypeID: accountTypeID,
+                username: username,
+                secret: secret,
+                deviceUUID: deviceUUID,
+                isQRCodeInitialAuth: isQRCodeInitialAuth,
+                serviceID: serviceID,
+                customDisplayName: customDisplayName,
+                color: color,
+                forceModernProtocol: nil
+            )
+        } catch PronoteQRError.sessionExpiredOrProtocolMismatch(let usedModern, _) {
+            // Repli unique vers le format protocolaire oppose si le serveur HTML/proxy omet les drapeaux attendus.
+            return try await performHandshakeAndFetch(
+                pageURL: pageURL,
+                rootURLString: rootURLString,
+                accountTypeID: accountTypeID,
+                username: username,
+                secret: secret,
+                deviceUUID: deviceUUID,
+                isQRCodeInitialAuth: isQRCodeInitialAuth,
+                serviceID: serviceID,
+                customDisplayName: customDisplayName,
+                color: color,
+                forceModernProtocol: !usedModern
+            )
+        }
+    }
+
+    private static func performHandshakeAndFetch(
+        pageURL: URL,
+        rootURLString: String,
+        accountTypeID: Int,
+        username: String,
+        secret: String,
+        deviceUUID: String,
+        isQRCodeInitialAuth: Bool,
+        serviceID: UUID,
+        customDisplayName: String?,
+        color: CalendarColorToken,
+        forceModernProtocol: Bool?
+    ) async throws -> PronoteQRAuthSessionResult {
         var comps = URLComponents(url: pageURL, resolvingAgainstBaseURL: false)
         comps?.queryItems = [
             URLQueryItem(name: "fd", value: "1"),
@@ -397,9 +445,10 @@ enum PronoteQRClient {
         let urlSession = URLSession(configuration: cfg)
 
         // Force les cookies initiaux recommandés par Pronote mobile
-        if let rootURL = URL(string: rootURLString) {
+        if let rootURL = URL(string: effectiveRootURLFromConfig(rootURLString: rootURLString)) {
             for (cName, cVal) in [("ielang", "fr"), ("appliMobile", "1")] {
                 if let cookie = HTTPCookie(properties: [
+                    .originURL: rootURL,
                     .domain: rootURL.host ?? "",
                     .path: "/",
                     .name: cName,
@@ -425,18 +474,26 @@ enum PronoteQRClient {
             throw PronoteQRError.invalidResponse("Page HTML Pronote inaccessible")
         }
 
+        let effectiveRootURL = resolveEffectiveRootURL(from: pageResp.url, fallback: rootURLString)
         let htmlAttrs = try extractStartAttributes(from: html)
         guard let sessionIDStr = htmlAttrs["h"], let sessionID = Int(sessionIDStr) else {
             throw PronoteQRError.invalidResponse("Paramètre de session absent")
         }
         let parsedAccountType = htmlAttrs["a"].flatMap(Int.init) ?? accountTypeID
 
+        let hasExplicitModernFlags = (htmlAttrs["CrA"] != nil || htmlAttrs["CoA"] != nil)
+        let hasExplicitLegacyFlags = (htmlAttrs["sCrA"] != nil || htmlAttrs["sCoA"] != nil || htmlAttrs["MR"] != nil || htmlAttrs["ER"] != nil)
+        let useModernProtocol = forceModernProtocol ?? (hasExplicitModernFlags || !hasExplicitLegacyFlags)
+        let skipEncryption = useModernProtocol ? !parseBoolAttr(htmlAttrs["CrA"]) : parseBoolAttr(htmlAttrs["sCrA"])
+        let skipCompression = useModernProtocol ? !parseBoolAttr(htmlAttrs["CoA"]) : parseBoolAttr(htmlAttrs["sCoA"])
+
         let wire = PronoteWireState(
-            rootURLString: rootURLString,
+            rootURLString: effectiveRootURL,
             sessionID: sessionID,
             accountTypeID: parsedAccountType,
-            skipEncryption: parseBoolAttr(htmlAttrs["sCrA"]),
-            skipCompression: parseBoolAttr(htmlAttrs["sCoA"]),
+            useModernProtocol: useModernProtocol,
+            skipEncryption: skipEncryption,
+            skipCompression: skipCompression,
             useRSAForIV: parseBoolAttr(htmlAttrs["http"]),
             rsaModulusHex: htmlAttrs["MR"] ?? defaultModulusHex,
             rsaExponentHex: htmlAttrs["ER"] ?? defaultExponentHex,
@@ -462,6 +519,8 @@ enum PronoteQRClient {
             onglet: nil
         )
         let infoData = extractDonnees(from: infoResp)
+        let general = infoData["General"] as? [String: Any] ?? [:]
+        let versionPN = (general["versionPN"] as? String)?.nilIfEmpty
 
         // 2. Identification
         var effectiveUsername = username
@@ -491,10 +550,9 @@ enum PronoteQRClient {
         if asFlagBool(identData["modeCompMdp"]) {
             effectiveSecret = effectiveSecret.lowercased()
         }
-        let resolvedLogin = (identData["login"] as? String)?.nilIfEmpty ?? effectiveUsername
+        let resolvedLogin = (identData["login"] as? String)?.nilIfEmpty ?? username
 
-        guard let challengeHex = identData["challenge"] as? String,
-              let challengeBytes = Data(hexString: challengeHex) else {
+        guard let challengeRaw = (identData["challenge"] as? String)?.nilIfEmpty else {
             throw PronoteQRError.invalidResponse("Challenge d'authentification absent")
         }
 
@@ -502,18 +560,13 @@ enum PronoteQRClient {
         let passwordHash = PronoteCrypto.sha256HexUpper(alea + effectiveSecret)
         let challengeKey = Data((effectiveUsername + passwordHash).utf8)
 
-        let solvedChallengeHex: String
-        do {
-            let decryptedChallenge = try PronoteCrypto.aesCBCDecrypt(data: challengeBytes, key: challengeKey, iv: wire.aesIV)
-            guard let challengeStr = String(data: decryptedChallenge, encoding: .utf8) else {
-                throw PronoteQRError.qrCodeExpired
-            }
-            let unscrambled = String(challengeStr.enumerated().compactMap { $0.offset % 2 == 0 ? $0.element : nil })
-            let reencrypted = try PronoteCrypto.aesCBCEncrypt(data: Data(unscrambled.utf8), key: challengeKey, iv: wire.aesIV)
-            solvedChallengeHex = reencrypted.hexEncodedString().uppercased()
-        } catch {
-            throw isQRCodeInitialAuth ? PronoteQRError.qrCodeExpired : PronoteQRError.invalidPinCode
-        }
+        let solvedChallengeHex = try solveAuthenticationChallenge(
+            challengeRaw: challengeRaw,
+            challengeKey: challengeKey,
+            aesIV: wire.aesIV,
+            versionPN: versionPN,
+            useModernProtocol: useModernProtocol
+        )
 
         // 3. Authentification
         let authResp = try await wire.call(
@@ -528,6 +581,9 @@ enum PronoteQRClient {
         let authData = extractDonnees(from: authResp)
 
         if let acces = authData["Acces"] as? Int, acces != 0 {
+            if acces == 1 && isQRCodeInitialAuth {
+                throw PronoteQRError.qrCodeExpired
+            }
             throw PronoteQRError.pronoteAPIError(describeAccesError(acces))
         }
 
@@ -535,6 +591,9 @@ enum PronoteQRClient {
               let encryptedCleBytes = Data(hexString: encryptedCleHex),
               let decryptedCleData = try? PronoteCrypto.aesCBCDecrypt(data: encryptedCleBytes, key: challengeKey, iv: wire.aesIV),
               let decryptedCleStr = String(data: decryptedCleData, encoding: .utf8) else {
+            if isQRCodeInitialAuth {
+                throw PronoteQRError.qrCodeExpired
+            }
             throw PronoteQRError.invalidResponse("Cle de session non recue")
         }
 
@@ -566,7 +625,6 @@ enum PronoteQRClient {
         let schoolName = ((rawRessource["Etablissement"] as? [String: Any])?["V"] as? [String: Any])?["L"] as? String
 
         // 5. Récupère l'emploi du temps sur 6 semaines (semaine passée -> +4 semaines)
-        let general = infoData["General"] as? [String: Any] ?? [:]
         let premierLundiStr = ((general["PremierLundi"] as? [String: Any])?["V"] as? String) ?? ""
         let startDay = parsePronoteDate(premierLundiStr) ?? Date()
         let endHoursList = ((general["ListeHeuresFin"] as? [String: Any])?["V"] as? [[String: Any]]) ?? []
@@ -616,7 +674,7 @@ enum PronoteQRClient {
                let versionPN = (general["versionPN"] as? String)?.nilIfEmpty {
                 // Reconstruit l'URL iCal quand l'export est activé sur le serveur
                 if paramICal.contains("icalsecurise=") {
-                    discoveredICalURL = "\(rootURLString)/ical/mesinformations.ics?\(paramICal)&version=\(versionPN)"
+                    discoveredICalURL = "\(effectiveRootURL)/ical/mesinformations.ics?\(paramICal)&version=\(versionPN)"
                 }
             }
 
@@ -647,12 +705,12 @@ enum PronoteQRClient {
                let paramICal = first["paramICal"] as? String,
                let paramSuppl = first["paramSuppl"] as? String,
                let versionPN = general["versionPN"] as? String {
-                discoveredICalURL = "\(rootURLString)/ical/mesinformations.ics?icalsecurise=\(paramICal)&version=\(versionPN)&param=\(paramSuppl)"
+                discoveredICalURL = "\(effectiveRootURL)/ical/mesinformations.ics?icalsecurise=\(paramICal)&version=\(versionPN)&param=\(paramSuppl)"
             }
         }
 
         return PronoteQRAuthSessionResult(
-            rootURLString: rootURLString,
+            rootURLString: effectiveRootURL,
             accountTypeID: parsedAccountType,
             studentName: studentName,
             schoolName: schoolName,
@@ -662,6 +720,75 @@ enum PronoteQRClient {
             iCalFeedURLString: discoveredICalURL,
             initialEvents: collectedEvents.sorted { $0.startDate < $1.startDate }
         )
+    }
+
+    private static func effectiveRootURLFromConfig(rootURLString: String) -> String {
+        var cleaned = rootURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") { cleaned.removeLast() }
+        return cleaned
+    }
+
+    private static func resolveEffectiveRootURL(from responseURL: URL?, fallback: String) -> String {
+        guard let url = responseURL,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return fallback
+        }
+        comps.query = nil
+        comps.fragment = nil
+        guard comps.path.lowercased().hasSuffix(".html"),
+              let cleanURL = comps.url else {
+            return fallback
+        }
+        var root = cleanURL.deletingLastPathComponent().absoluteString
+        while root.hasSuffix("/") { root.removeLast() }
+        return root.isEmpty ? fallback : root
+    }
+
+    private static func solveAuthenticationChallenge(
+        challengeRaw: String,
+        challengeKey: Data,
+        aesIV: Data,
+        versionPN: String?,
+        useModernProtocol: Bool
+    ) throws -> String {
+        let challengeInputData: Data
+        if isPronoteVersionAtLeast(versionPN, target: [2026, 2, 5, 6]) {
+            // PRONOTE 2026.2.5.6+ attend le chiffrement direct du challenge sans decrypter ni retirer d'alea.
+            challengeInputData = Data(challengeRaw.utf8)
+        } else if let challengeBytes = Data(hexString: challengeRaw),
+                  challengeBytes.count % kCCBlockSizeAES128 == 0,
+                  let decrypted = try? PronoteCrypto.aesCBCDecrypt(data: challengeBytes, key: challengeKey, iv: aesIV),
+                  let decStr = String(data: decrypted, encoding: .utf8),
+                  !decStr.isEmpty,
+                  !decStr.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            let unscrambled = String(decStr.enumerated().compactMap { $0.offset % 2 == 0 ? $0.element : nil })
+            challengeInputData = Data(unscrambled.utf8)
+        } else {
+            // Repli direct (instances 2026.2.5+ dont la versionPN n'est pas explicitee)
+            challengeInputData = Data(challengeRaw.utf8)
+        }
+
+        let encrypted = try PronoteCrypto.aesCBCEncrypt(data: challengeInputData, key: challengeKey, iv: aesIV)
+        let hex = encrypted.hexEncodedString()
+        return useModernProtocol ? hex : hex.uppercased()
+    }
+
+    private static func isPronoteVersionAtLeast(_ version: String?, target: [Int]) -> Bool {
+        guard let version = version?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !version.isEmpty else {
+            return false
+        }
+        let parts = version.split(separator: ".").compactMap { Int($0) }
+        guard !parts.isEmpty else { return false }
+        let count = max(parts.count, target.count)
+        for idx in 0..<count {
+            let lhs = idx < parts.count ? parts[idx] : 0
+            let rhs = idx < target.count ? target[idx] : 0
+            if lhs != rhs {
+                return lhs > rhs
+            }
+        }
+        return true
     }
 
     // MARK: - Parseurs Pronote HTML / Leçons / Dates
@@ -677,9 +804,10 @@ enum PronoteQRClient {
 
         var pathParts = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         var last = pathParts.last ?? ""
+        let lowerLast = last.lowercased()
 
-        if last.hasSuffix(".html") {
-            if !last.hasPrefix("mobile.") {
+        if lowerLast.hasSuffix(".html") {
+            if !lowerLast.hasPrefix("mobile.") {
                 last = "mobile." + last
                 pathParts[pathParts.count - 1] = last
             }
@@ -688,7 +816,7 @@ enum PronoteQRClient {
             pathParts.append(last)
         }
 
-        let accountTypeID = accountMappings.first(where: { $0.mobileFile == last })?.id ?? 6
+        let accountTypeID = accountMappings.first(where: { $0.mobileFile == last.lowercased() })?.id ?? 6
         let rootParts = pathParts.dropLast()
         let rootPath = rootParts.isEmpty ? "" : "/" + rootParts.joined(separator: "/")
         let portPart = url.port.map { ":\($0)" } ?? ""
@@ -716,6 +844,7 @@ enum PronoteQRClient {
 
         let compact = html
             .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\t", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\r", with: "")
 
@@ -916,6 +1045,7 @@ private final class PronoteWireState {
     let rootURLString: String
     let sessionID: Int
     let accountTypeID: Int
+    let useModernProtocol: Bool
     let skipEncryption: Bool
     let skipCompression: Bool
     let useRSAForIV: Bool
@@ -931,6 +1061,7 @@ private final class PronoteWireState {
         rootURLString: String,
         sessionID: Int,
         accountTypeID: Int,
+        useModernProtocol: Bool,
         skipEncryption: Bool,
         skipCompression: Bool,
         useRSAForIV: Bool,
@@ -941,6 +1072,7 @@ private final class PronoteWireState {
         self.rootURLString = rootURLString
         self.sessionID = sessionID
         self.accountTypeID = accountTypeID
+        self.useModernProtocol = useModernProtocol
         self.skipEncryption = skipEncryption
         self.skipCompression = skipCompression
         self.useRSAForIV = useRSAForIV
@@ -954,9 +1086,11 @@ private final class PronoteWireState {
         order += 1
         let activeIV = (order == 1) ? Data() : aesIV
 
-        var innerDict: [String: Any] = ["donnees": donnees]
+        let dataKey = useModernProtocol ? "data" : "donnees"
+        let sigKey = useModernProtocol ? "Signature" : "_Signature_"
+        var innerDict: [String: Any] = [dataKey: donnees]
         if let onglet {
-            innerDict["_Signature_"] = ["onglet": onglet]
+            innerDict[sigKey] = ["onglet": onglet]
         }
 
         let jsonData = try JSONSerialization.data(withJSONObject: innerDict)
@@ -978,28 +1112,39 @@ private final class PronoteWireState {
             payloadObj = innerDict
         }
 
-        let orderEncHex = try PronoteCrypto.aesCBCEncrypt(
+        let orderRawHex = try PronoteCrypto.aesCBCEncrypt(
             data: Data("\(order)".utf8),
             key: aesKey,
             iv: activeIV
-        ).hexEncodedString().uppercased()
+        ).hexEncodedString()
+        let orderEncHex = useModernProtocol ? orderRawHex : orderRawHex.uppercased()
 
         let endpointString = "\(rootURLString)/appelfonction/\(accountTypeID)/\(sessionID)/\(orderEncHex)"
         guard let url = URL(string: endpointString) else {
             throw PronoteQRError.invalidQRCodeData
         }
 
-        let envelope: [String: Any] = [
-            "session": sessionID,
-            "numeroOrdre": orderEncHex,
-            "nom": functionName,
-            "donneesSec": payloadObj
-        ]
+        let envelope: [String: Any]
+        if useModernProtocol {
+            envelope = [
+                "session": sessionID,
+                "no": orderEncHex,
+                "id": functionName,
+                "dataSec": payloadObj
+            ]
+        } else {
+            envelope = [
+                "session": sessionID,
+                "numeroOrdre": orderEncHex,
+                "nom": functionName,
+                "donneesSec": payloadObj
+            ]
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        req.setValue(PronoteQRClient.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: envelope)
 
         let (respData, response): (Data, URLResponse)
@@ -1014,26 +1159,34 @@ private final class PronoteWireState {
             throw PronoteQRError.pronoteAPIError("HTTP \(status)")
         }
 
-        if let rawText = String(data: respData, encoding: .utf8) {
-            if rawText.contains("La page a expir") { throw PronoteQRError.qrCodeExpired }
-            if rawText.contains("adresse IP a") || rawText.contains("adresse IP est") {
-                throw PronoteQRError.serverSuspendedOrUnavailable("Adresse IP bloquee par Pronote.")
+        guard let rootJSON = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+            if let rawText = String(data: respData, encoding: .utf8) {
+                if rawText.contains("adresse IP a") || rawText.contains("adresse IP est") {
+                    throw PronoteQRError.serverSuspendedOrUnavailable("Adresse IP bloquee par Pronote.")
+                }
+                if rawText.contains("La page a expir") {
+                    throw PronoteQRError.sessionExpiredOrProtocolMismatch(
+                        usedModern: useModernProtocol,
+                        message: "Session Pronote expiree"
+                    )
+                }
             }
-        }
-
-        guard let rootJSON = try JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
             throw PronoteQRError.invalidResponse("JSON non valide")
         }
 
         if let errObj = rootJSON["Erreur"] as? [String: Any] {
+            let errCode = errObj["G"] as? Int
             let titre = errObj["Titre"] as? String ?? "Erreur serveur Pronote"
+            if errCode == 11 || titre.contains("La page a expir") {
+                throw PronoteQRError.sessionExpiredOrProtocolMismatch(usedModern: useModernProtocol, message: titre)
+            }
             throw PronoteQRError.pronoteAPIError(titre)
         }
 
         order += 1
         let responseIV = (order == 1) ? Data() : aesIV
 
-        let rawSec = rootJSON["donneesSec"] ?? rootJSON["dataSec"]
+        let rawSec = rootJSON["dataSec"] ?? rootJSON["donneesSec"]
         if let dictSec = rawSec as? [String: Any] {
             return dictSec
         }
