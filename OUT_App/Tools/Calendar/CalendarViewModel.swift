@@ -26,10 +26,31 @@ final class CalendarViewModel: ObservableObject {
     @Published private(set) var deduplicatedEvents: [CalendarUnifiedEvent] = []
     @Published private(set) var hiddenDuplicatesCount: Int = 0
     @Published private(set) var conflictEventIDs: Set<String> = []
+    @Published private(set) var weekTableLayout: CalendarWeekTableLayout = .empty
 
-    @Published var selectedDate: Date = Date()
-    @Published var viewMode: CalendarViewMode = .day
-    @Published var searchText: String = ""
+    @Published var selectedDate: Date = Date() {
+        didSet {
+            let cal = CalendarWeekTableLayout.mondayCalendar
+            if !cal.isDate(oldValue, equalTo: selectedDate, toGranularity: .weekOfYear) {
+                rebuildWeekTableLayout()
+            }
+        }
+    }
+    @Published var viewMode: CalendarViewMode = .table
+    @Published var tableWeekendPreference: Bool? = nil {
+        didSet {
+            if tableWeekendPreference != oldValue {
+                rebuildWeekTableLayout()
+            }
+        }
+    }
+    @Published var searchText: String = "" {
+        didSet {
+            if searchText != oldValue {
+                rebuildWeekTableLayout()
+            }
+        }
+    }
     @Published private(set) var isRefreshing: Bool = false
     @Published var statusNotice: String?
     @Published var errorMessage: String?
@@ -156,6 +177,24 @@ final class CalendarViewModel: ObservableObject {
 
     func jumpToToday() {
         selectedDate = Date()
+        AppHaptics.selection()
+    }
+
+    func shiftSelectedWeek(by deltaWeeks: Int) {
+        let cal = CalendarWeekTableLayout.mondayCalendar
+        if let next = cal.date(byAdding: .day, value: deltaWeeks * 7, to: selectedDate) {
+            selectedDate = next
+            AppHaptics.selection()
+        }
+    }
+
+    func selectDayFromTable(_ date: Date) {
+        selectedDate = date
+        AppHaptics.selection()
+    }
+
+    func toggleTableWeekend() {
+        tableWeekendPreference = !weekTableLayout.showingWeekend
         AppHaptics.selection()
     }
 
@@ -787,6 +826,16 @@ final class CalendarViewModel: ObservableObject {
         deduplicatedEvents = result.visibleEvents
         hiddenDuplicatesCount = result.duplicateCount
         conflictEventIDs = result.conflictEventIDs
+        rebuildWeekTableLayout()
+    }
+
+    private func rebuildWeekTableLayout() {
+        weekTableLayout = CalendarWeekTableLayout.build(
+            for: selectedDate,
+            events: filteredEvents,
+            conflictEventIDs: conflictEventIDs,
+            weekendPreference: tableWeekendPreference
+        )
     }
 
     func syncWidgetSummary() {

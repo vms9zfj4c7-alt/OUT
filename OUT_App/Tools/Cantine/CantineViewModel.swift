@@ -31,7 +31,13 @@ final class CantineViewModel: ObservableObject {
     @Published private(set) var discoveredDocsCount: Int = 0
     @Published private(set) var lastExploredNearbySchools: [SchoolSuggestion] = []
     @Published private(set) var lastSectorZoneLabel: String?
-    @Published private(set) var menuResult: CantineMenuResult?
+    @Published private(set) var menuResult: CantineMenuResult? {
+        didSet {
+            rebuildMenuTableLayout()
+        }
+    }
+    @Published private(set) var menuTableLayout: CantineMenuTableLayout?
+    @Published var displayMode: CantineDisplayMode = .table
 
     @Published var statusNotice: String?
     @Published var errorMessage: String?
@@ -88,11 +94,17 @@ final class CantineViewModel: ObservableObject {
         if let resData = UserDefaults.standard.data(forKey: cachedResultKey),
            let decodedRes = try? JSONDecoder().decode(CantineMenuResult.self, from: resData) {
             self.menuResult = decodedRes
+            self.menuTableLayout = CantineMenuTableLayout.build(from: decodedRes)
         } else {
             self.menuResult = nil
+            self.menuTableLayout = nil
         }
 
         bindSchoolAutocomplete()
+    }
+
+    private func rebuildMenuTableLayout() {
+        menuTableLayout = menuResult.flatMap { CantineMenuTableLayout.build(from: $0) }
     }
 
     var hasConfiguredAPIKey: Bool {

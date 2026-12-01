@@ -273,3 +273,18 @@ struct CantineExtractedDocument: Identifiable, Equatable, Sendable {
         self.preScore = preScore
     }
 }
+
+/// Mode d'affichage des menus de cantine dans OUT.
+enum CantineDisplayMode: String, CaseIterable, Identifiable {
+    case table
+    case list
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .table: return "Tableau"
+        case .list: return "Liste"
+        }
+    }
+}

@@ -12,13 +12,19 @@ struct CalendarToolView: View {
     var body: some View {
         List {
             controlsSection
-            insightSection
 
-            if viewModel.viewMode == .day {
-                datePickerSection
-                selectedDayEventsSection
+            if viewModel.viewMode == .table {
+                compactTableInsightSection
+                weekTableSection
             } else {
-                upcomingEventsSections
+                insightSection
+
+                if viewModel.viewMode == .day {
+                    datePickerSection
+                    selectedDayEventsSection
+                } else {
+                    upcomingEventsSections
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -198,6 +204,110 @@ struct CalendarToolView: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+
+    private var compactTableInsightSection: some View {
+        let insight = viewModel.selectedDayInsight
+        let isToday = Calendar.current.isDateInToday(viewModel.selectedDate)
+
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: insight.absentCount > 0 ? "exclamationmark.triangle.fill" : "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(insight.absentCount > 0 ? .orange : .red)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !isToday {
+                            Text(selectedDateTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.red)
+                        }
+                        Text(insight.liveStatusHeadline)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        AppHaptics.selection()
+                        showRangeChecker = true
+                    } label: {
+                        Label("Créneau", systemImage: "clock.badge.questionmark")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+
+                if insight.firstActiveCourseText != nil || insight.absentCount > 0 || viewModel.hiddenDuplicatesCount > 0 {
+                    HStack(spacing: 6) {
+                        if let first = insight.firstActiveCourseText {
+                            Text(first)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if viewModel.hiddenDuplicatesCount > 0 {
+                            Text("\(viewModel.hiddenDuplicatesCount) fusionné(s)")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.teal.opacity(0.14), in: Capsule())
+                                .foregroundColor(.teal)
+                        }
+
+                        if insight.absentCount > 0 {
+                            Text("\(insight.absentCount) absent/annulé")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.16), in: Capsule())
+                                .foregroundColor(.orange)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var weekTableSection: some View {
+        Section {
+            CalendarWeekTableView(
+                layout: viewModel.weekTableLayout,
+                selectedDate: viewModel.selectedDate,
+                hasAnySourceConfigured: !viewModel.services.isEmpty || viewModel.phoneAuthStatus.canReadEvents,
+                onShiftWeek: { delta in
+                    viewModel.shiftSelectedWeek(by: delta)
+                },
+                onJumpToToday: {
+                    viewModel.jumpToToday()
+                },
+                onToggleWeekend: {
+                    viewModel.toggleTableWeekend()
+                },
+                onSelectDay: { day in
+                    viewModel.selectDayFromTable(day)
+                },
+                onSelectEvent: { event in
+                    inspectedEvent = event
+                },
+                onOpenServices: {
+                    showServicesSheet = true
+                },
+                onCreateEvent: {
+                    showEventEditor = true
+                }
+            )
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
     }
 

@@ -414,6 +414,7 @@ enum PhoneCalendarAuthStatus: Equatable {
 
 /// Mode d'affichage de l'outil Calendrier OUT.
 enum CalendarViewMode: String, CaseIterable, Identifiable {
+    case table
     case day
     case upcoming
 
@@ -421,6 +422,7 @@ enum CalendarViewMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .table: return "Tableau"
         case .day: return "Par jour"
         case .upcoming: return "À venir"
         }

@@ -11,20 +11,33 @@ struct CantineToolView: View {
     @State private var showLastMealQuestion = false
     @State private var showPDFImporter = false
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var inspectedDay: CantineDayMenu?
+    @State private var isConfigExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         List {
-            configurationSection
-
-            if viewModel.isSearchingMenus {
-                loadingSection
-            }
-
             if let result = viewModel.menuResult {
-                menuHeaderSection(result)
+                compactControlsSection(result)
+
+                if isConfigExpanded {
+                    configurationSection
+                }
+
+                if viewModel.isSearchingMenus {
+                    loadingSection
+                }
+
                 menuDaysSection(result)
-            } else if !viewModel.isSearchingMenus {
-                emptyMenuGuideSection
+                menuHeaderSection(result)
+            } else {
+                configurationSection
+
+                if viewModel.isSearchingMenus {
+                    loadingSection
+                } else {
+                    emptyMenuGuideSection
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -59,6 +72,9 @@ struct CantineToolView: View {
                     await viewModel.searchOnlineAndAnalyzeWithAI()
                 }
             }
+        }
+        .sheet(item: $inspectedDay) { day in
+            CantineDayDetailSheet(day: day)
         }
         .fileImporter(
             isPresented: $showPDFImporter,
@@ -111,6 +127,100 @@ struct CantineToolView: View {
                         viewModel.statusNotice = nil
                     }
                 }
+            }
+        }
+    }
+
+    private func compactControlsSection(_ result: CantineMenuResult) -> some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "building.columns.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.orange)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(result.schoolName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if let week = result.weekSummary, !week.isEmpty {
+                        Text(week)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    AppHaptics.selection()
+                    withAnimation(AppleMotion.adaptive(AppleMotion.fluidSpring, reduceMotion: reduceMotion)) {
+                        isConfigExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isConfigExpanded ? "Masquer" : "Options")
+                        Image(systemName: isConfigExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.medium()
+                    if !viewModel.hasConfiguredAPIKey {
+                        showAISettings = true
+                    } else if !viewModel.hasSchoolSelected {
+                        showSchoolPicker = true
+                    } else {
+                        showLastMealQuestion = true
+                    }
+                } label: {
+                    Label("Actualiser", systemImage: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.borderless)
+                .disabled(viewModel.isSearchingMenus)
+
+                Button {
+                    AppHaptics.selection()
+                    if !viewModel.hasConfiguredAPIKey {
+                        showAISettings = true
+                    } else {
+                        showPDFImporter = true
+                    }
+                } label: {
+                    Label("PDF", systemImage: "doc.richtext.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.borderless)
+                .disabled(viewModel.isSearchingMenus)
+
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    Label("Photo", systemImage: "photo.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.borderless)
+                .disabled(viewModel.isSearchingMenus)
             }
         }
     }
@@ -262,21 +372,24 @@ struct CantineToolView: View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Text(result.schoolName)
-                        .font(.headline)
+                    Label(result.sourceTitle, systemImage: "doc.text")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
                     Spacer()
+
+                    if let rawURL = result.sourceURLString, let url = URL(string: rawURL) {
+                        Link("Source", destination: url)
+                            .font(.caption.weight(.semibold))
+                    }
+
                     Button("Effacer") {
                         viewModel.clearCachedMenu()
                     }
                     .font(.caption)
                     .buttonStyle(.borderless)
                     .foregroundColor(.secondary)
-                }
-
-                if let week = result.weekSummary, !week.isEmpty {
-                    Text(week)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.orange)
                 }
 
                 if let matched = result.matchedViaSchool, !matched.isEmpty {
@@ -296,24 +409,10 @@ struct CantineToolView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-
-                HStack(spacing: 8) {
-                    Label(result.sourceTitle, systemImage: "doc.text")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    if let rawURL = result.sourceURLString, let url = URL(string: rawURL) {
-                        Link("Source", destination: url)
-                            .font(.caption2.weight(.semibold))
-                    }
-                }
             }
             .padding(.vertical, 4)
         } header: {
-            Text("Analyse IA")
+            Text("Source et analyse IA")
         }
     }
 
@@ -326,9 +425,34 @@ struct CantineToolView: View {
                     .foregroundColor(.secondary)
             }
         } else {
-            Section("Menus de la semaine (\(result.days.count))") {
-                ForEach(result.days) { day in
-                    CantineDayRowView(day: day)
+            Section {
+                Picker("Affichage", selection: $viewModel.displayMode) {
+                    ForEach(CantineDisplayMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                if viewModel.displayMode == .table, let tableLayout = viewModel.menuTableLayout {
+                    CantineMenuTableView(layout: tableLayout) { selectedDay in
+                        inspectedDay = selectedDay
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                } else {
+                    ForEach(result.days) { day in
+                        CantineDayRowView(day: day)
+                    }
+                }
+            } header: {
+                Text("Menus de la semaine (\(result.days.count))")
+            } footer: {
+                if viewModel.displayMode == .table {
+                    Text("Touche un jour ou un plat pour afficher la fiche complète et la partager.")
                 }
             }
         }
