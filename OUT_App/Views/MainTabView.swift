@@ -6,8 +6,10 @@ struct MainTabView: View {
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
+    @ObservedObject var calendarViewModel: CalendarViewModel
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
+    @State private var openCalendarRequested = false
 
     private var selectedTabBinding: Binding<OUTTab> {
         Binding(
@@ -23,6 +25,8 @@ struct MainTabView: View {
                 localFilesViewModel: localFilesViewModel,
                 localNetworkManager: localNetworkManager,
                 widgetCenterStore: widgetCenterStore,
+                calendarViewModel: calendarViewModel,
+                openCalendarRequested: $openCalendarRequested,
                 onOpenTab: switchTab(to:)
             )
             .modifier(
@@ -88,6 +92,9 @@ struct MainTabView: View {
                 switchTab(to: .files)
             case "tools":
                 switchTab(to: .tools)
+            case "calendar":
+                switchTab(to: .tools)
+                openCalendarRequested = true
             default:
                 break
             }

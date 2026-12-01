@@ -42,6 +42,7 @@ targets:
       - sdk: AppIntents.framework
       - sdk: ActivityKit.framework
         weak: true
+      - sdk: EventKit.framework
     info:
       path: Config/Info.plist
       properties:
@@ -61,6 +62,8 @@ targets:
         NSBonjourServices:
           - _ftp._tcp
         NSPhotoLibraryUsageDescription: "OUT accède uniquement aux photos ou vidéos que vous choisissez pour les envoyer par FTP ou les enregistrer."
+        NSCalendarsUsageDescription: "OUT accède à vos calendriers iPhone pour afficher vos événements et synchroniser vos emplois du temps (Pronote, Mon Bureau Numérique, ENT)."
+        NSCalendarsFullAccessUsageDescription: "OUT accède à vos calendriers iPhone pour lire vos événements existants et synchroniser vos emplois du temps."
 
   OUTLiveActivity:
     type: app-extension

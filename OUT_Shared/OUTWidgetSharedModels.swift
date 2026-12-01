@@ -106,6 +106,7 @@ enum OUTWidgetDensity: String, CaseIterable, Codable, Hashable, Identifiable {
 enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiable {
     case liveTransfer
     case activityFeed
+    case calendarUpcoming
     case networkServer
     case localVault
 
@@ -115,6 +116,7 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
         switch self {
         case .liveTransfer: return "Transfert en direct"
         case .activityFeed: return "Activités récentes"
+        case .calendarUpcoming: return "Agenda et cours"
         case .networkServer: return "Réseau et serveur FTP"
         case .localVault: return "Coffre local OUT"
         }
@@ -124,6 +126,7 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
         switch self {
         case .liveTransfer: return "Progression, débit, ETA et test écran verrouillé"
         case .activityFeed: return "Historique des transferts, connexions et erreurs"
+        case .calendarUpcoming: return "Prochains événements Pronote, MBN et Calendrier iPhone"
         case .networkServer: return "Wi-Fi local, VPN et état de session FTP"
         case .localVault: return "Nombre de fichiers, volume et dernier ajout"
         }
@@ -133,6 +136,7 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
         switch self {
         case .liveTransfer: return "arrow.up.arrow.down.circle.fill"
         case .activityFeed: return "clock.arrow.circlepath"
+        case .calendarUpcoming: return "calendar"
         case .networkServer: return "wifi"
         case .localVault: return "internaldrive.fill"
         }
@@ -147,6 +151,7 @@ struct OUTActivityEventItem: Identifiable, Codable, Equatable, Hashable {
         case connection
         case vault
         case liveActivityTest
+        case calendar
     }
 
     enum Status: String, Codable, Hashable {
@@ -211,6 +216,8 @@ struct OUTActivityEventItem: Identifiable, Codable, Equatable, Hashable {
                 return "folder.fill"
             case .liveActivityTest:
                 return "iphone.gen3"
+            case .calendar:
+                return "calendar"
             }
         }
     }
@@ -228,8 +235,26 @@ struct OUTWidgetCustomization: Codable, Equatable {
     var showServer: Bool = true
     var showQueue: Bool = true
     var maxHistoryCount: Int = 4
+    var schemaVersion: Int = 2
 
     static let `default` = OUTWidgetCustomization()
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        orderedKinds = try c.decodeIfPresent([OUTActivityWidgetKind].self, forKey: .orderedKinds) ?? OUTActivityWidgetKind.allCases
+        enabledKinds = try c.decodeIfPresent([OUTActivityWidgetKind].self, forKey: .enabledKinds) ?? OUTActivityWidgetKind.allCases
+        accentTheme = try c.decodeIfPresent(OUTWidgetAccentTheme.self, forKey: .accentTheme) ?? .ocean
+        surfaceStyle = try c.decodeIfPresent(OUTWidgetSurfaceStyle.self, forKey: .surfaceStyle) ?? .frosted
+        density = try c.decodeIfPresent(OUTWidgetDensity.self, forKey: .density) ?? .standard
+        showSpeed = try c.decodeIfPresent(Bool.self, forKey: .showSpeed) ?? true
+        showETA = try c.decodeIfPresent(Bool.self, forKey: .showETA) ?? true
+        showServer = try c.decodeIfPresent(Bool.self, forKey: .showServer) ?? true
+        showQueue = try c.decodeIfPresent(Bool.self, forKey: .showQueue) ?? true
+        maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 4
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+    }
 
     func isEnabled(_ kind: OUTActivityWidgetKind) -> Bool {
         enabledKinds.contains(kind)
@@ -265,6 +290,12 @@ struct OUTWidgetCustomization: Codable, Equatable {
 
     mutating func normalizeKinds() {
         orderedKinds = normalizedOrderedKinds
+        if schemaVersion < 2 {
+            if !enabledKinds.contains(.calendarUpcoming) {
+                enabledKinds.append(.calendarUpcoming)
+            }
+            schemaVersion = 2
+        }
         maxHistoryCount = min(max(maxHistoryCount, 2), 6)
     }
 }
@@ -283,6 +314,15 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         var queueSummary: String?
     }
 
+    struct UpcomingCalendarSummary: Identifiable, Codable, Equatable {
+        var id: String
+        var title: String
+        var timeText: String
+        var location: String?
+        var sourceName: String
+        var isHappeningNow: Bool
+    }
+
     var updatedAt: Date
     var isFTPConnected: Bool
     var ftpServerLabel: String
@@ -293,6 +333,48 @@ struct OUTWidgetSnapshot: Codable, Equatable {
     var latestLocalFilename: String?
     var activeTransfer: ActiveTransferSummary?
     var recentEvents: [OUTActivityEventItem]
+    var nextCalendarEvents: [UpcomingCalendarSummary] = []
+
+    init(
+        updatedAt: Date,
+        isFTPConnected: Bool,
+        ftpServerLabel: String,
+        wifiIPv4: String?,
+        isVPNActive: Bool,
+        localFilesCount: Int,
+        localTotalSizeText: String,
+        latestLocalFilename: String?,
+        activeTransfer: ActiveTransferSummary?,
+        recentEvents: [OUTActivityEventItem],
+        nextCalendarEvents: [UpcomingCalendarSummary] = []
+    ) {
+        self.updatedAt = updatedAt
+        self.isFTPConnected = isFTPConnected
+        self.ftpServerLabel = ftpServerLabel
+        self.wifiIPv4 = wifiIPv4
+        self.isVPNActive = isVPNActive
+        self.localFilesCount = localFilesCount
+        self.localTotalSizeText = localTotalSizeText
+        self.latestLocalFilename = latestLocalFilename
+        self.activeTransfer = activeTransfer
+        self.recentEvents = recentEvents
+        self.nextCalendarEvents = nextCalendarEvents
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        isFTPConnected = try c.decodeIfPresent(Bool.self, forKey: .isFTPConnected) ?? false
+        ftpServerLabel = try c.decodeIfPresent(String.self, forKey: .ftpServerLabel) ?? "Prêt à connecter"
+        wifiIPv4 = try c.decodeIfPresent(String.self, forKey: .wifiIPv4)
+        isVPNActive = try c.decodeIfPresent(Bool.self, forKey: .isVPNActive) ?? false
+        localFilesCount = try c.decodeIfPresent(Int.self, forKey: .localFilesCount) ?? 0
+        localTotalSizeText = try c.decodeIfPresent(String.self, forKey: .localTotalSizeText) ?? "0 o"
+        latestLocalFilename = try c.decodeIfPresent(String.self, forKey: .latestLocalFilename)
+        activeTransfer = try c.decodeIfPresent(ActiveTransferSummary.self, forKey: .activeTransfer)
+        recentEvents = try c.decodeIfPresent([OUTActivityEventItem].self, forKey: .recentEvents) ?? []
+        nextCalendarEvents = try c.decodeIfPresent([UpcomingCalendarSummary].self, forKey: .nextCalendarEvents) ?? []
+    }
 
     static let placeholder = OUTWidgetSnapshot(
         updatedAt: Date(),
@@ -304,7 +386,8 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         localTotalSizeText: "0 o",
         latestLocalFilename: nil,
         activeTransfer: nil,
-        recentEvents: []
+        recentEvents: [],
+        nextCalendarEvents: []
     )
 }
 

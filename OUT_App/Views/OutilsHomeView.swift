@@ -6,9 +6,12 @@ struct OutilsHomeView: View {
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
+    @ObservedObject var calendarViewModel: CalendarViewModel
+    @Binding var openCalendarRequested: Bool
     let onOpenTab: (OUTTab) -> Void
 
     @State private var isShowingWidgetCustomizer = false
+    @State private var isShowingCalendarTool = false
     @State private var showFeatureNotes: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -82,8 +85,10 @@ struct OutilsHomeView: View {
                         transferState: ftpViewModel.transferState,
                         localFilesService: localFilesViewModel.service,
                         localNetworkManager: localNetworkManager,
+                        calendarViewModel: calendarViewModel,
                         onOpenFTP: { onOpenTab(.ftp) },
                         onOpenLocalFiles: { onOpenTab(.files) },
+                        onOpenCalendar: { isShowingCalendarTool = true },
                         onOpenCustomizer: { isShowingWidgetCustomizer = true }
                     )
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
@@ -190,9 +195,18 @@ struct OutilsHomeView: View {
             .sheet(isPresented: $showFeatureNotes) {
                 OUTFeatureNotesView()
             }
+            .navigationDestination(isPresented: $isShowingCalendarTool) {
+                CalendarToolView(viewModel: calendarViewModel)
+            }
+            .onChange(of: openCalendarRequested) { requested in
+                guard requested else { return }
+                openCalendarRequested = false
+                isShowingCalendarTool = true
+            }
             .onAppear {
                 localNetworkManager.refreshSnapshot()
                 ftpViewModel.refreshLiveActivityStatus()
+                calendarViewModel.refreshOnAppear()
             }
         }
     }
@@ -275,6 +289,8 @@ struct OutilsHomeView: View {
     @ViewBuilder
     private func destinationView(for id: OUTToolID) -> some View {
         switch id {
+        case .calendar:
+            CalendarToolView(viewModel: calendarViewModel)
         case .networkProbe:
             NetworkProbeView(
                 initialHost: ftpViewModel.host,
@@ -291,6 +307,12 @@ struct OutilsHomeView: View {
             return ftpViewModel.isConnected ? "Connecté" : "\(ftpViewModel.savedProfiles.count) favori(s)"
         case .localFiles:
             return "\(localFilesViewModel.service.items.count) fichier(s)"
+        case .calendar:
+            let todayCount = calendarViewModel.eventsForSelectedDate.count
+            if todayCount > 0 {
+                return "\(todayCount) aujourd'hui"
+            }
+            return calendarViewModel.services.isEmpty ? "Services" : "\(calendarViewModel.services.count) service(s)"
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         }

@@ -9,12 +9,14 @@ struct OUTApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var widgetCenterStore: OUTWidgetCenterStore
+    @StateObject private var calendarViewModel: CalendarViewModel
 
     init() {
         let netManager = LocalNetworkManager()
         let localService = LocalFilesService()
         let store = OUTWidgetCenterStore()
         _widgetCenterStore = StateObject(wrappedValue: store)
+        _calendarViewModel = StateObject(wrappedValue: CalendarViewModel(widgetCenterStore: store))
         _localNetworkManager = StateObject(wrappedValue: netManager)
         _ftpViewModel = StateObject(
             wrappedValue: FTPViewModel(
@@ -41,10 +43,14 @@ struct OUTApp: App {
                 ftpViewModel: ftpViewModel,
                 localFilesViewModel: localFilesViewModel,
                 localNetworkManager: localNetworkManager,
-                widgetCenterStore: widgetCenterStore
+                widgetCenterStore: widgetCenterStore,
+                calendarViewModel: calendarViewModel
             )
             .onChange(of: scenePhase) { newPhase in
                 ftpViewModel.handleScenePhase(newPhase)
+                if newPhase == .active {
+                    calendarViewModel.refreshOnAppear()
+                }
             }
         }
     }

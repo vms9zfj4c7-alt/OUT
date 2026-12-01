@@ -77,8 +77,10 @@ struct OUTActivityWidgetsSection: View {
     @ObservedObject var transferState: FTPTransferState
     @ObservedObject var localFilesService: LocalFilesService
     @ObservedObject var localNetworkManager: LocalNetworkManager
+    @ObservedObject var calendarViewModel: CalendarViewModel
     let onOpenFTP: () -> Void
     let onOpenLocalFiles: () -> Void
+    let onOpenCalendar: () -> Void
     let onOpenCustomizer: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -126,6 +128,12 @@ struct OUTActivityWidgetsSection: View {
                     AppHaptics.light()
                     widgetStore.clearHistory()
                 }
+            )
+        case .calendarUpcoming:
+            OUTCalendarWidgetCard(
+                customization: customization,
+                calendarViewModel: calendarViewModel,
+                onOpenCalendar: onOpenCalendar
             )
         case .networkServer:
             OUTNetworkServerWidgetCard(
@@ -659,6 +667,112 @@ private struct OUTLocalVaultWidgetCard: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(theme.primaryColor)
+            }
+        }
+    }
+}
+
+/// Widget 5 : Agenda et prochains cours / événements (Pronote, MBN, Calendrier iPhone).
+private struct OUTCalendarWidgetCard: View {
+    let customization: OUTWidgetCustomization
+    @ObservedObject var calendarViewModel: CalendarViewModel
+    let onOpenCalendar: () -> Void
+
+    private var secondaryColor: Color {
+        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+    }
+
+    private var theme: OUTWidgetAccentTheme {
+        customization.accentTheme
+    }
+
+    private var maxVisible: Int {
+        switch customization.density {
+        case .compact: return 1
+        case .standard: return 2
+        case .detailed: return 3
+        }
+    }
+
+    var body: some View {
+        OUTWidgetCardContainer(
+            theme: theme,
+            surfaceStyle: customization.surfaceStyle,
+            density: customization.density
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "calendar")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(theme.primaryColor)
+
+                    Text("Agenda et cours")
+                        .font(.subheadline.weight(.semibold))
+
+                    Spacer()
+
+                    Button {
+                        AppHaptics.selection()
+                        onOpenCalendar()
+                    } label: {
+                        Text("Ouvrir")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(theme.primaryColor)
+                }
+
+                let upcoming = Array(calendarViewModel.nextEventsForWidget.prefix(maxVisible))
+                if upcoming.isEmpty {
+                    Text(
+                        calendarViewModel.services.isEmpty && !calendarViewModel.phoneAuthStatus.canReadEvents
+                            ? "Ajoute Pronote, Mon Bureau Numérique ou connecte le calendrier iPhone."
+                            : "Aucun cours ou événement à venir."
+                    )
+                    .font(.caption)
+                    .foregroundColor(secondaryColor)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(upcoming) { ev in
+                            HStack(spacing: 8) {
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(ev.source.accentColor)
+                                    .frame(width: 3, height: 22)
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(ev.title)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+
+                                    let details = [
+                                        ev.formattedTimeRange,
+                                        ev.location,
+                                        customization.density == .detailed ? ev.source.displayLabel : nil
+                                    ]
+                                    .compactMap { $0 }
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " • ")
+
+                                    Text(details)
+                                        .font(.caption2)
+                                        .foregroundColor(ev.isHappeningNow ? theme.primaryColor : secondaryColor)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                if ev.isHappeningNow {
+                                    Text("En cours")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(theme.primaryColor.opacity(0.18), in: Capsule())
+                                        .foregroundColor(theme.primaryColor)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

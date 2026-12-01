@@ -119,14 +119,20 @@ private struct OUTHomeActivityWidgetView: View {
                 smallView
             }
         }
-        .widgetURL(URL(string: snapshot.activeTransfer != nil ? "out://ftp" : "out://tools"))
+        .widgetURL(
+            URL(
+                string: snapshot.activeTransfer != nil
+                    ? "out://ftp"
+                    : (!snapshot.nextCalendarEvents.isEmpty ? "out://calendar" : "out://tools")
+            )
+        )
         .modifier(OUTWidgetBackgroundModifier(theme: theme, surface: surface))
     }
 
     private var smallView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: snapshot.activeTransfer != nil ? "arrow.up.arrow.down.circle.fill" : "shippingbox.fill")
+                Image(systemName: snapshot.activeTransfer != nil ? "arrow.up.arrow.down.circle.fill" : (!snapshot.nextCalendarEvents.isEmpty ? "calendar" : "shippingbox.fill"))
                     .font(.caption.weight(.bold))
                     .foregroundColor(theme.primaryColor)
                 Text("OUT")
@@ -158,6 +164,19 @@ private struct OUTHomeActivityWidgetView: View {
                             .foregroundColor(theme.primaryColor)
                     }
                 }
+            } else if let nextCourse = snapshot.nextCalendarEvents.first {
+                Spacer(minLength: 0)
+                Text(nextCourse.title)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(2)
+                Text([nextCourse.timeText, nextCourse.location].compactMap { $0 }.joined(separator: " • "))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(nextCourse.isHappeningNow ? theme.primaryColor : secondaryForeground)
+                    .lineLimit(1)
+                Text(nextCourse.sourceName)
+                    .font(.caption2)
+                    .foregroundColor(secondaryForeground)
+                    .lineLimit(1)
             } else {
                 Spacer(minLength: 0)
                 if let last = snapshot.recentEvents.first {
@@ -212,6 +231,14 @@ private struct OUTHomeActivityWidgetView: View {
                                 .foregroundColor(theme.primaryColor)
                         }
                     }
+                } else if let nextCourse = snapshot.nextCalendarEvents.first {
+                    Text(nextCourse.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Text([nextCourse.timeText, nextCourse.location].compactMap { $0 }.joined(separator: " • "))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(nextCourse.isHappeningNow ? theme.primaryColor : secondaryForeground)
+                        .lineLimit(1)
                 } else {
                     Text(snapshot.isFTPConnected ? "Connecté : \(snapshot.ftpServerLabel)" : "FTP prêt")
                         .font(.caption.weight(.semibold))
@@ -278,6 +305,19 @@ private struct OUTHomeActivityWidgetView: View {
                 }
                 Text(entry.customization.showSpeed && !transfer.speedText.isEmpty ? transfer.speedText : transfer.bytesText)
                     .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+            } else if let nextCourse = snapshot.nextCalendarEvents.first {
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar")
+                    Text(nextCourse.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                Text([nextCourse.timeText, nextCourse.location].compactMap { $0 }.joined(separator: " • "))
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                Text(nextCourse.sourceName)
+                    .font(.caption2)
                     .lineLimit(1)
             } else {
                 HStack(spacing: 4) {

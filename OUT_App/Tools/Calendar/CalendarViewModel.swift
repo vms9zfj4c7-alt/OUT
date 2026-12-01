@@ -1,0 +1,590 @@
+import Foundation
+import Combine
+import SwiftUI
+import UIKit
+
+/// ViewModel central de l'outil Calendrier & Services (Pronote, MBN, iCal, EventKit iPhone).
+@MainActor
+final class CalendarViewModel: ObservableObject {
+    @Published private(set) var services: [CalendarServiceAccount] = []
+    @Published var selectedPhoneCalendarIDs: Set<String> = []
+    @Published var showPhoneEvents: Bool = true {
+        didSet {
+            UserDefaults.standard.set(showPhoneEvents, forKey: showPhoneKey)
+            syncWidgetSummary()
+        }
+    }
+    @Published private(set) var phoneAuthStatus: PhoneCalendarAuthStatus
+    @Published private(set) var phoneCalendars: [PhoneCalendarInfo] = []
+    @Published private(set) var phoneEvents: [CalendarUnifiedEvent] = []
+
+    @Published var selectedDate: Date = Date()
+    @Published var viewMode: CalendarViewMode = .day
+    @Published var searchText: String = ""
+    @Published private(set) var isRefreshing: Bool = false
+    @Published var statusNotice: String?
+    @Published var errorMessage: String?
+
+    private let phoneService = PhoneCalendarService()
+    private weak var widgetCenterStore: OUTWidgetCenterStore?
+
+    private let servicesStorageKey = "out_calendar_services_v1"
+    private let selectedPhoneCalendarsKey = "out_calendar_selected_phone_ids_v1"
+    private let phoneSelectionCustomizedKey = "out_calendar_phone_customized_v1"
+    private let showPhoneKey = "out_calendar_show_phone_v1"
+
+    init(widgetCenterStore: OUTWidgetCenterStore? = nil) {
+        self.widgetCenterStore = widgetCenterStore
+        self.phoneAuthStatus = phoneService.currentAuthStatus()
+        if UserDefaults.standard.object(forKey: showPhoneKey) != nil {
+            self.showPhoneEvents = UserDefaults.standard.bool(forKey: showPhoneKey)
+        }
+        loadServices()
+        loadPhoneCalendarSelection()
+        if phoneAuthStatus.canReadEvents {
+            refreshPhoneCalendarsAndEvents()
+        }
+        syncWidgetSummary()
+    }
+
+    var writablePhoneCalendars: [PhoneCalendarInfo] {
+        phoneCalendars.filter(\.allowsContentModifications)
+    }
+
+    var allCombinedEvents: [CalendarUnifiedEvent] {
+        var combined: [CalendarUnifiedEvent] = []
+        for service in services where service.isEnabled {
+            combined.append(contentsOf: service.cachedEvents)
+        }
+        if showPhoneEvents && phoneAuthStatus.canReadEvents {
+            // Évite les doublons visuels si un service est aussi synchronisé sur un calendrier dédié "OUT - ..."
+            let syncedCalendarIDs = Set(services.filter(\.isEnabled).compactMap(\.targetPhoneCalendarID))
+            let filteredPhone = phoneEvents.filter { ev in
+                if case .phone(let calID, _, _, _, _, _) = ev.source {
+                    return !syncedCalendarIDs.contains(calID)
+                }
+                return true
+            }
+            combined.append(contentsOf: filteredPhone)
+        }
+        return combined.sorted { $0.startDate < $1.startDate }
+    }
+
+    var filteredEvents: [CalendarUnifiedEvent] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return allCombinedEvents }
+        return allCombinedEvents.filter { ev in
+            ev.title.localizedCaseInsensitiveContains(query)
+                || (ev.location?.localizedCaseInsensitiveContains(query) ?? false)
+                || (ev.notes?.localizedCaseInsensitiveContains(query) ?? false)
+                || ev.source.displayLabel.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var eventsForSelectedDate: [CalendarUnifiedEvent] {
+        let cal = Calendar.current
+        let dayStart = cal.startOfDay(for: selectedDate)
+        guard let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) else { return [] }
+        return filteredEvents.filter { ev in
+            ev.startDate < dayEnd && ev.endDate > dayStart
+        }
+    }
+
+    var upcomingGroupedDays: [(dayStart: Date, label: String, events: [CalendarUnifiedEvent])] {
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        guard let endHorizon = cal.date(byAdding: .day, value: 21, to: todayStart) else { return [] }
+
+        let relevant = filteredEvents.filter { $0.endDate >= Date() && $0.startDate < endHorizon }
+        var buckets: [Date: [CalendarUnifiedEvent]] = [:]
+        for ev in relevant {
+            let bucketDay = max(todayStart, cal.startOfDay(for: ev.startDate))
+            buckets[bucketDay, default: []].append(ev)
+        }
+
+        return buckets.keys.sorted().map { day in
+            let label = relativeDayLabel(for: day)
+            let dayEvents = (buckets[day] ?? []).sorted { $0.startDate < $1.startDate }
+            return (day, label, dayEvents)
+        }
+    }
+
+    var nextEventsForWidget: [CalendarUnifiedEvent] {
+        let now = Date()
+        return allCombinedEvents
+            .filter { $0.endDate >= now && !$0.isCancelled }
+            .prefix(4)
+            .map { $0 }
+    }
+
+    func refreshOnAppear() {
+        phoneAuthStatus = phoneService.currentAuthStatus()
+        if phoneAuthStatus.canReadEvents {
+            refreshPhoneCalendarsAndEvents()
+        }
+        syncWidgetSummary()
+    }
+
+    func jumpToToday() {
+        selectedDate = Date()
+        AppHaptics.selection()
+    }
+
+    func connectPhoneCalendar() async {
+        let status = await phoneService.requestAccess()
+        phoneAuthStatus = status
+        if status.canReadEvents {
+            refreshPhoneCalendarsAndEvents()
+            statusNotice = "Calendrier iPhone connecté."
+            widgetCenterStore?.recordActivity(
+                title: "Calendrier iPhone connecté",
+                subtitle: "\(phoneCalendars.count) calendrier(s) disponible(s)",
+                category: .calendar,
+                status: .completed
+            )
+            AppHaptics.success()
+        } else if status == .writeOnly {
+            statusNotice = "Accès écriture seule accordé."
+            AppHaptics.selection()
+        } else {
+            errorMessage = PhoneCalendarError.permissionDenied.localizedDescription
+            widgetCenterStore?.recordActivity(
+                title: "Accès Calendrier refusé",
+                subtitle: "Réglages > OUT requis",
+                category: .calendar,
+                status: .failed
+            )
+            AppHaptics.warning()
+        }
+    }
+
+    func refreshPhoneCalendarsAndEvents() {
+        phoneAuthStatus = phoneService.currentAuthStatus()
+        guard phoneAuthStatus.canReadEvents else {
+            phoneCalendars = []
+            phoneEvents = []
+            syncWidgetSummary()
+            return
+        }
+
+        let cals = phoneService.fetchPhoneCalendars()
+        phoneCalendars = cals
+        if !UserDefaults.standard.bool(forKey: phoneSelectionCustomizedKey) {
+            selectedPhoneCalendarIDs = Set(cals.map(\.id))
+            savePhoneCalendarSelection()
+        }
+
+        phoneEvents = phoneService.fetchEvents(selectedCalendarIDs: selectedPhoneCalendarIDs)
+        syncWidgetSummary()
+    }
+
+    func togglePhoneCalendar(id: String) {
+        if selectedPhoneCalendarIDs.contains(id) {
+            selectedPhoneCalendarIDs.remove(id)
+        } else {
+            selectedPhoneCalendarIDs.insert(id)
+        }
+        UserDefaults.standard.set(true, forKey: phoneSelectionCustomizedKey)
+        savePhoneCalendarSelection()
+        refreshPhoneCalendarsAndEvents()
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    func addOrUpdateService(
+        existingID: UUID?,
+        provider: CalendarServiceProvider,
+        name: String,
+        feedURL: String,
+        color: CalendarColorToken,
+        syncToPhone: Bool
+    ) async {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? provider.defaultServiceName : trimmedName
+        let trimmedURL = feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let serviceID: UUID
+        if let existingID, let idx = services.firstIndex(where: { $0.id == existingID }) {
+            services[idx].provider = provider
+            services[idx].name = resolvedName
+            services[idx].feedURLString = trimmedURL
+            services[idx].color = color
+            services[idx].syncToPhoneCalendar = syncToPhone
+            serviceID = existingID
+        } else {
+            let created = CalendarServiceAccount(
+                name: resolvedName,
+                provider: provider,
+                feedURLString: trimmedURL,
+                color: color,
+                isEnabled: true,
+                syncToPhoneCalendar: syncToPhone
+            )
+            services.append(created)
+            serviceID = created.id
+        }
+
+        saveServices()
+
+        if !trimmedURL.isEmpty {
+            await refreshService(serviceID)
+        } else {
+            statusNotice = "Service enregistré : \(resolvedName)"
+            AppHaptics.success()
+        }
+    }
+
+    func importICSFile(
+        at url: URL,
+        provider: CalendarServiceProvider,
+        name: String,
+        color: CalendarColorToken,
+        syncToPhone: Bool
+    ) async {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? url.deletingPathExtension().lastPathComponent : trimmedName
+        let account = CalendarServiceAccount(
+            name: resolvedName.isEmpty ? provider.defaultServiceName : resolvedName,
+            provider: provider,
+            feedURLString: "",
+            color: color,
+            isEnabled: true,
+            syncToPhoneCalendar: syncToPhone
+        )
+
+        let source = CalendarEventSource.service(
+            serviceID: account.id,
+            serviceName: account.name,
+            provider: account.provider,
+            color: account.color
+        )
+
+        do {
+            let parsed = try ICSParser.parseLocalFile(at: url, source: source)
+            var updated = account
+            updated.cachedEvents = parsed
+            updated.lastSyncDate = Date()
+            updated.lastError = nil
+            services.append(updated)
+            saveServices()
+
+            if syncToPhone {
+                syncServiceNowToPhone(updated.id)
+            } else {
+                statusNotice = "\(updated.name) : \(parsed.count) événement(s) importé(s)."
+                widgetCenterStore?.recordActivity(
+                    title: "Import iCal : \(updated.name)",
+                    subtitle: "\(parsed.count) événement(s)",
+                    category: .calendar,
+                    status: .completed
+                )
+                AppHaptics.success()
+            }
+            syncWidgetSummary()
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
+    func refreshAllServices(syncToPhoneWhenEnabled: Bool = true) async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        var fetchedCount = 0
+        for index in services.indices where services[index].isEnabled && services[index].hasRemoteFeed {
+            await performRefresh(at: index, syncIfNeeded: syncToPhoneWhenEnabled)
+            fetchedCount += 1
+        }
+        refreshPhoneCalendarsAndEvents()
+
+        if fetchedCount > 0 {
+            statusNotice = "Agendas actualisés (\(fetchedCount) service(s))."
+        }
+        syncWidgetSummary()
+    }
+
+    func refreshService(_ serviceID: UUID) async {
+        guard let idx = services.firstIndex(where: { $0.id == serviceID }) else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        await performRefresh(at: idx, syncIfNeeded: services[idx].syncToPhoneCalendar)
+        syncWidgetSummary()
+    }
+
+    private func performRefresh(at index: Int, syncIfNeeded: Bool) async {
+        let account = services[index]
+        guard let url = account.normalizedHTTPURL else {
+            services[index].lastError = ICSParserError.invalidURL.localizedDescription
+            saveServices()
+            return
+        }
+
+        let source = CalendarEventSource.service(
+            serviceID: account.id,
+            serviceName: account.name,
+            provider: account.provider,
+            color: account.color
+        )
+
+        do {
+            let parsed = try await ICSParser.fetchAndParse(from: url, source: source)
+            services[index].cachedEvents = parsed
+            services[index].lastSyncDate = Date()
+            services[index].lastError = nil
+            saveServices()
+
+            widgetCenterStore?.recordActivity(
+                title: "Agenda actualisé : \(account.name)",
+                subtitle: "\(parsed.count) événement(s)",
+                category: .calendar,
+                status: .completed
+            )
+
+            if syncIfNeeded {
+                syncServiceNowToPhone(account.id, silent: true)
+            } else {
+                statusNotice = "\(account.name) : \(parsed.count) événement(s) récupéré(s)."
+                AppHaptics.success()
+            }
+        } catch {
+            services[index].lastError = error.localizedDescription
+            saveServices()
+            errorMessage = "\(account.name) : \(error.localizedDescription)"
+            widgetCenterStore?.recordActivity(
+                title: "Échec synchro \(account.name)",
+                subtitle: error.localizedDescription,
+                category: .calendar,
+                status: .failed
+            )
+            AppHaptics.warning()
+        }
+    }
+
+    func syncServiceNowToPhone(_ serviceID: UUID, silent: Bool = false) {
+        guard let idx = services.firstIndex(where: { $0.id == serviceID }) else { return }
+        if !phoneAuthStatus.canWriteEvents {
+            Task {
+                await connectPhoneCalendar()
+                if phoneAuthStatus.canWriteEvents {
+                    syncServiceNowToPhone(serviceID, silent: silent)
+                }
+            }
+            return
+        }
+
+        do {
+            let result = try phoneService.syncServiceToPhoneCalendar(services[idx])
+            services[idx].syncToPhoneCalendar = true
+            services[idx].targetPhoneCalendarID = result.calendarID
+            services[idx].lastError = nil
+            saveServices()
+            refreshPhoneCalendarsAndEvents()
+            statusNotice = "\(services[idx].name) : \(result.syncedCount) événement(s) dans Calendrier iPhone."
+            widgetCenterStore?.recordActivity(
+                title: "Synchro iPhone : \(services[idx].name)",
+                subtitle: "\(result.syncedCount) événement(s) écrits",
+                category: .calendar,
+                status: .completed
+            )
+            if !silent {
+                AppHaptics.success()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
+    func toggleServiceEnabled(_ serviceID: UUID) {
+        guard let idx = services.firstIndex(where: { $0.id == serviceID }) else { return }
+        services[idx].isEnabled.toggle()
+        saveServices()
+        syncWidgetSummary()
+        AppHaptics.selection()
+    }
+
+    func deleteService(_ serviceID: UUID) {
+        services.removeAll { $0.id == serviceID }
+        saveServices()
+        syncWidgetSummary()
+    }
+
+    func addSingleEventToPhone(_ event: CalendarUnifiedEvent, calendarID: String?) {
+        if !phoneAuthStatus.canWriteEvents {
+            Task {
+                await connectPhoneCalendar()
+                if phoneAuthStatus.canWriteEvents {
+                    addSingleEventToPhone(event, calendarID: calendarID)
+                }
+            }
+            return
+        }
+
+        do {
+            let calName = try phoneService.saveSingleEvent(
+                title: event.title,
+                startDate: event.startDate,
+                endDate: event.endDate,
+                isAllDay: event.isAllDay,
+                location: event.location,
+                notes: [event.notes, "Ajouté depuis OUT (\(event.source.displayLabel))"]
+                    .compactMap { $0 }
+                    .joined(separator: "\n\n"),
+                calendarID: calendarID
+            )
+            refreshPhoneCalendarsAndEvents()
+            statusNotice = "Ajouté au calendrier « \(calName) »."
+            widgetCenterStore?.recordActivity(
+                title: "Ajouté à l'iPhone : \(event.title)",
+                subtitle: calName,
+                category: .calendar,
+                status: .completed
+            )
+            AppHaptics.success()
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
+    func createCustomPhoneEvent(
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        isAllDay: Bool,
+        location: String?,
+        notes: String?,
+        calendarID: String?
+    ) {
+        if !phoneAuthStatus.canWriteEvents {
+            Task {
+                await connectPhoneCalendar()
+                if phoneAuthStatus.canWriteEvents {
+                    createCustomPhoneEvent(
+                        title: title,
+                        startDate: startDate,
+                        endDate: endDate,
+                        isAllDay: isAllDay,
+                        location: location,
+                        notes: notes,
+                        calendarID: calendarID
+                    )
+                }
+            }
+            return
+        }
+
+        do {
+            let calName = try phoneService.saveSingleEvent(
+                title: title,
+                startDate: startDate,
+                endDate: endDate,
+                isAllDay: isAllDay,
+                location: location,
+                notes: notes,
+                calendarID: calendarID
+            )
+            refreshPhoneCalendarsAndEvents()
+            statusNotice = "Événement enregistré dans « \(calName) »."
+            widgetCenterStore?.recordActivity(
+                title: "Nouvel événement : \(title)",
+                subtitle: calName,
+                category: .calendar,
+                status: .completed
+            )
+            AppHaptics.success()
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
+    func deletePhoneEvent(_ event: CalendarUnifiedEvent) {
+        guard let uid = event.uid else { return }
+        do {
+            try phoneService.deletePhoneEvent(eventIdentifier: uid)
+            refreshPhoneCalendarsAndEvents()
+            statusNotice = "Événement supprimé du calendrier iPhone."
+            AppHaptics.medium()
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
+    func syncWidgetSummary() {
+        let summaries = nextEventsForWidget.map { ev in
+            let prefix = Calendar.current.isDateInToday(ev.startDate)
+                ? ""
+                : "\(Self.shortDayFormatter.string(from: ev.startDate)) • "
+            return OUTWidgetSnapshot.UpcomingCalendarSummary(
+                id: ev.id,
+                title: ev.title,
+                timeText: prefix + ev.formattedTimeRange,
+                location: ev.location,
+                sourceName: ev.source.displayLabel,
+                isHappeningNow: ev.isHappeningNow
+            )
+        }
+        widgetCenterStore?.syncUpcomingCalendarEvents(summaries)
+    }
+
+    private func relativeDayLabel(for day: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(day) {
+            return "Aujourd'hui • \(Self.mediumDateFormatter.string(from: day))"
+        }
+        if cal.isDateInTomorrow(day) {
+            return "Demain • \(Self.mediumDateFormatter.string(from: day))"
+        }
+        return Self.fullDayFormatter.string(from: day).capitalized
+    }
+
+    private func loadServices() {
+        guard let data = UserDefaults.standard.data(forKey: servicesStorageKey),
+              let decoded = try? JSONDecoder().decode([CalendarServiceAccount].self, from: data) else {
+            services = []
+            return
+        }
+        services = decoded
+    }
+
+    private func saveServices() {
+        guard let data = try? JSONEncoder().encode(services) else { return }
+        UserDefaults.standard.set(data, forKey: servicesStorageKey)
+    }
+
+    private func loadPhoneCalendarSelection() {
+        let array = UserDefaults.standard.stringArray(forKey: selectedPhoneCalendarsKey) ?? []
+        selectedPhoneCalendarIDs = Set(array)
+    }
+
+    private func savePhoneCalendarSelection() {
+        UserDefaults.standard.set(Array(selectedPhoneCalendarIDs), forKey: selectedPhoneCalendarsKey)
+    }
+
+    private static let shortDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "E d"
+        return f
+    }()
+
+    private static let mediumDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "d MMMM"
+        return f
+    }()
+
+    private static let fullDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "EEEE d MMMM"
+        return f
+    }()
+}

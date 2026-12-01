@@ -11,6 +11,7 @@ enum OUTTab: Int, CaseIterable, Hashable {
 enum OUTToolID: String, CaseIterable, Identifiable {
     case ftpClient
     case localFiles
+    case calendar
     case networkProbe
 
     var id: String { rawValue }
@@ -44,6 +45,14 @@ enum ToolRegistry {
             subtitle: "Fichiers récupérés, import Photos/Fichiers, aperçu QuickLook et partage",
             accentColor: .teal,
             targetTab: .files
+        ),
+        OUTToolDescriptor(
+            id: .calendar,
+            symbolName: "calendar",
+            title: "Calendrier & Services",
+            subtitle: "Pronote, Mon Bureau Numérique, flux iCal (.ics) et Calendrier iPhone",
+            accentColor: .red,
+            targetTab: nil
         ),
         OUTToolDescriptor(
             id: .networkProbe,

@@ -148,7 +148,8 @@ final class OUTWidgetCenterStore: ObservableObject {
             localTotalSizeText: OUTFormatters.formatSize(localTotalBytes),
             latestLocalFilename: sortedRecentLocal.first?.name,
             activeTransfer: activeSummary,
-            recentEvents: Array(recentActivities.prefix(6))
+            recentEvents: Array(recentActivities.prefix(6)),
+            nextCalendarEvents: liveSnapshot.nextCalendarEvents
         )
 
         guard next != liveSnapshot else { return }
@@ -157,6 +158,14 @@ final class OUTWidgetCenterStore: ObservableObject {
             || liveSnapshot.localFilesCount != next.localFilesCount
         liveSnapshot = next
         persistSnapshot(forceReload: transferPhaseChanged)
+    }
+
+    func syncUpcomingCalendarEvents(_ summaries: [OUTWidgetSnapshot.UpcomingCalendarSummary]) {
+        let trimmed = Array(summaries.prefix(4))
+        guard liveSnapshot.nextCalendarEvents != trimmed else { return }
+        liveSnapshot.nextCalendarEvents = trimmed
+        liveSnapshot.updatedAt = Date()
+        persistSnapshot(forceReload: true)
     }
 
     private func persistCustomizationAndNotify() {

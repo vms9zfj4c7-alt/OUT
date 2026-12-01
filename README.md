@@ -33,13 +33,17 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
   - `OUTWidgetCenterStore` centralise les préférences utilisateur (`OUTWidgetCustomization`), le journal des activités (`OUTActivityEventItem`) et l'instantané partagé (`OUTWidgetSnapshot`).
   - Tableau de bord in-app (`OUTActivityWidgetsSection` dans `OutilsHomeView`) avec 4 widgets personnalisables et réordonnables : **Transfert en direct**, **Activités récentes**, **Réseau et serveur FTP**, **Coffre local OUT**.
   - Studio de personnalisation (`OUTWidgetCustomizerView`) : 6 thèmes d'accentuation (`Océan`, `Émeraude`, `Indigo`, `Ambre`, `Corail`, `Ardoise`), 3 styles de surface (`Verre`, `Teinté`, `Contrasté`), 3 densités (`Compact`, `Standard`, `Détaillé`), nombre d'activités, activation/réorganisation et visibilité des métriques (`débit`, `ETA`, `serveur`, `file`).
-  - Les préférences sont propagées directement via `FTPTransferActivityAttributes.ContentState` à la Live Activity Dynamic Island / écran verrouillé (`OUTTransferLiveActivity`), ainsi qu'aux widgets WidgetKit (`OUTHomeActivityWidget` pour `.systemSmall`, `.systemMedium`, `.accessoryRectangular`, `.accessoryCircular`) avec liens profonds `out://ftp`, `out://files` et `out://tools`.
+  - Les préférences sont propagées directement via `FTPTransferActivityAttributes.ContentState` à la Live Activity Dynamic Island / écran verrouillé (`OUTTransferLiveActivity`), ainsi qu'aux widgets WidgetKit (`OUTHomeActivityWidget` pour `.systemSmall`, `.systemMedium`, `.accessoryRectangular`, `.accessoryCircular`) avec liens profonds `out://ftp`, `out://files`, `out://calendar` et `out://tools`.
+- **Calendrier & Services (`OUT_App/Tools/Calendar/`)** :
+  - Gestion de services externes par flux iCalendar (`https://`, `webcal://`, import de fichier `.ics` local) avec modèles préconfigurés (**Pronote**, **Mon Bureau Numérique**, **ÉcoleDirecte / ENT**, **Université ADE/Celcat**, **Autre / iCal**) et parseur RFC 5545 complet (`ICSParser`).
+  - Connexion native au calendrier du téléphone via `EventKit` (`PhoneCalendarService`, permissions `NSCalendarsUsageDescription` et `NSCalendarsFullAccessUsageDescription`) : lecture filtrée des calendriers Apple/iCloud/Gmail, ajout d'événements, et synchronisation bidirectionnelle sans doublon des emplois du temps externes vers l'app Calendrier d'Apple (`OUT - <Service>`).
+  - Intégration directe avec `OUTWidgetCenterStore` pour afficher les prochains cours et événements dans le widget personnalisable **Agenda et cours** (`OUTActivityWidgetKind.calendarUpcoming`).
 
 ---
 
 ## 2. Arborescence des fichiers
 
-- `project.yml` : configuration XcodeGen (`OUT` iOS `16.0` + extension `OUTLiveActivity` iOS `16.2`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`, `AppIntents`, `ActivityKit`, `WidgetKit`).
+- `project.yml` : configuration XcodeGen (`OUT` iOS `16.0` + extension `OUTLiveActivity` iOS `16.2`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`, `AppIntents`, `ActivityKit`, `WidgetKit`, `EventKit`).
 - `.github/workflows/build-ipa.yml` : workflow CI macOS (`xcodegen generate`, `xcodebuild` Release sans signature, empaquetage `OUT-unsigned.ipa`, publication Release `latest`).
 - `OUT_Shared/` : code partagé entre l'app et l'extension (`FTPTransferActivityAttributes.swift`, `OUTWidgetSharedModels.swift`).
 - `OUT_LiveActivity/` : extension WidgetKit (`OUTTransferLiveActivity.swift`, `OUTHomeActivityWidget.swift`).
