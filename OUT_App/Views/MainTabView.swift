@@ -5,6 +5,7 @@ struct MainTabView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
+    @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
 
@@ -21,6 +22,7 @@ struct MainTabView: View {
                 ftpViewModel: ftpViewModel,
                 localFilesViewModel: localFilesViewModel,
                 localNetworkManager: localNetworkManager,
+                widgetCenterStore: widgetCenterStore,
                 onOpenTab: switchTab(to:)
             )
             .modifier(
@@ -76,6 +78,19 @@ struct MainTabView: View {
         }
         .onChange(of: selectedTabRaw) { _ in
             isSearchFocused = false
+        }
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "out" else { return }
+            switch url.host?.lowercased() {
+            case "ftp":
+                switchTab(to: .ftp)
+            case "files":
+                switchTab(to: .files)
+            case "tools":
+                switchTab(to: .tools)
+            default:
+                break
+            }
         }
         .onAppear {
             localNetworkManager.requestPermissionIfNeeded()

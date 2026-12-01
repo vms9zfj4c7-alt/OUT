@@ -8,17 +8,31 @@ struct OUTApp: App {
     @StateObject private var localFilesViewModel: LocalFilesViewModel
     @Environment(\.scenePhase) private var scenePhase
 
+    @StateObject private var widgetCenterStore: OUTWidgetCenterStore
+
     init() {
         let netManager = LocalNetworkManager()
         let localService = LocalFilesService()
+        let store = OUTWidgetCenterStore()
+        _widgetCenterStore = StateObject(wrappedValue: store)
         _localNetworkManager = StateObject(wrappedValue: netManager)
         _ftpViewModel = StateObject(
             wrappedValue: FTPViewModel(
                 localFilesService: localService,
-                localNetworkManager: netManager
+                localNetworkManager: netManager,
+                widgetCenterStore: store
             )
         )
-        _localFilesViewModel = StateObject(wrappedValue: LocalFilesViewModel(service: localService))
+        let localVM = LocalFilesViewModel(service: localService)
+        localVM.onVaultActivity = { [weak store] title, subtitle, status in
+            store?.recordActivity(
+                title: title,
+                subtitle: subtitle,
+                category: .vault,
+                status: status
+            )
+        }
+        _localFilesViewModel = StateObject(wrappedValue: localVM)
     }
 
     var body: some Scene {
@@ -26,7 +40,8 @@ struct OUTApp: App {
             MainTabView(
                 ftpViewModel: ftpViewModel,
                 localFilesViewModel: localFilesViewModel,
-                localNetworkManager: localNetworkManager
+                localNetworkManager: localNetworkManager,
+                widgetCenterStore: widgetCenterStore
             )
             .onChange(of: scenePhase) { newPhase in
                 ftpViewModel.handleScenePhase(newPhase)

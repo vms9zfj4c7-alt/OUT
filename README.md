@@ -29,21 +29,30 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
   - Import multiple Fichiers/Photos, sous-dossiers, recherche, tri, aperçu natif **QuickLook**, partage (`ShareLink`) et envoi direct vers le serveur FTP connecté.
 - **Testeur IP & Port (`OUT_App/Tools/NetworkProbe/`)** :
   - Affiche l'IP Wi-Fi courante (`en0` via `getifaddrs`), détecte un VPN actif (`utun`/`ipsec`/`ppp`) et teste la joignabilité TCP d'une paire `IP:Port` avec latence en `ms`.
+- **Widgets d'activité personnalisables & Live Activities (`OUT_Shared/`, `OUT_LiveActivity/`, `OUT_App/Views/Widgets/`)** :
+  - `OUTWidgetCenterStore` centralise les préférences utilisateur (`OUTWidgetCustomization`), le journal des activités (`OUTActivityEventItem`) et l'instantané partagé (`OUTWidgetSnapshot`).
+  - Tableau de bord in-app (`OUTActivityWidgetsSection` dans `OutilsHomeView`) avec 4 widgets personnalisables et réordonnables : **Transfert en direct**, **Activités récentes**, **Réseau et serveur FTP**, **Coffre local OUT**.
+  - Studio de personnalisation (`OUTWidgetCustomizerView`) : 6 thèmes d'accentuation (`Océan`, `Émeraude`, `Indigo`, `Ambre`, `Corail`, `Ardoise`), 3 styles de surface (`Verre`, `Teinté`, `Contrasté`), 3 densités (`Compact`, `Standard`, `Détaillé`), nombre d'activités, activation/réorganisation et visibilité des métriques (`débit`, `ETA`, `serveur`, `file`).
+  - Les préférences sont propagées directement via `FTPTransferActivityAttributes.ContentState` à la Live Activity Dynamic Island / écran verrouillé (`OUTTransferLiveActivity`), ainsi qu'aux widgets WidgetKit (`OUTHomeActivityWidget` pour `.systemSmall`, `.systemMedium`, `.accessoryRectangular`, `.accessoryCircular`) avec liens profonds `out://ftp`, `out://files` et `out://tools`.
 
 ---
 
 ## 2. Arborescence des fichiers
 
-- `project.yml` : configuration XcodeGen (`iOS 16.0`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`).
+- `project.yml` : configuration XcodeGen (`OUT` iOS `16.0` + extension `OUTLiveActivity` iOS `16.2`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`, `AppIntents`, `ActivityKit`, `WidgetKit`).
 - `.github/workflows/build-ipa.yml` : workflow CI macOS (`xcodegen generate`, `xcodebuild` Release sans signature, empaquetage `OUT-unsigned.ipa`, publication Release `latest`).
-- `OUT_App/App/OUTApp.swift` : point d'entrée `@main` créant `LocalNetworkManager`, `FTPViewModel` et `LocalFilesViewModel`.
+- `OUT_Shared/` : code partagé entre l'app et l'extension (`FTPTransferActivityAttributes.swift`, `OUTWidgetSharedModels.swift`).
+- `OUT_LiveActivity/` : extension WidgetKit (`OUTTransferLiveActivity.swift`, `OUTHomeActivityWidget.swift`).
+- `OUT_App/App/OUTApp.swift` : point d'entrée `@main` créant `LocalNetworkManager`, `OUTWidgetCenterStore`, `FTPViewModel` et `LocalFilesViewModel`.
 - `OUT_App/Core/DesignSystem.swift` : courbes `AppleMotion`, haptiques `AppHaptics`, formateurs en cache `OUTFormatters`, classification `OUTFileTypeClassifier`, `LivePulseBeacon`.
+- `OUT_App/Core/OUTWidgetCenterStore.swift` : stockage des préférences widgets, journal d'activité et synchronisation `WidgetCenter`.
 - `OUT_App/Core/NetworkDiagnostics.swift` : `LocalNetworkManager`, `NetworkDiagnostics` (IP Wi-Fi, détection VPN, sonde TCP, détection `localNetworkDenied`, décodage `NWError`).
 - `OUT_App/Core/MediaTransfer.swift` : `PickedMediaFile` (`Transferable` / `FileRepresentation` sur disque pour médias `PhotosPicker`).
 - `OUT_App/Tools/Registry/ToolRegistry.swift` : `OUTTab`, `OUTToolID`, `OUTToolDescriptor`, `ToolRegistry.allTools`.
-- `OUT_App/Views/MainTabView.swift` : `TabView` à 3 onglets (`Outils`, `FTP`, `Fichiers`), mémorisation de l'onglet via `@AppStorage` (défaut sur `FTP`).
-- `OUT_App/Views/OutilsHomeView.swift` : tableau de bord des outils + état réseau en direct.
-- `OUT_App/Tools/FTP/` : `FTPModels.swift`, `FTPListingParser.swift`, `FTPClient.swift`, `FTPViewModel.swift`, `FTPView.swift`.
+- `OUT_App/Views/MainTabView.swift` : `TabView` à 3 onglets (`Outils`, `FTP`, `Fichiers`), mémorisation de l'onglet via `@AppStorage` et gestion `.onOpenURL` (`out://`).
+- `OUT_App/Views/OutilsHomeView.swift` : tableau de bord avec widgets d'activité personnalisables, état réseau/écran verrouillé et outils.
+- `OUT_App/Views/Widgets/` : `OUTActivityWidgetsSection.swift`, `OUTWidgetCustomizerView.swift`.
+- `OUT_App/Tools/FTP/` : `FTPModels.swift`, `FTPListingParser.swift`, `FTPClient.swift`, `FTPLiveActivityManager.swift`, `FTPViewModel.swift`, `FTPView.swift`.
 - `OUT_App/Tools/LocalFiles/` : `LocalFilesService.swift`, `LocalFilesViewModel.swift`, `LocalFilesView.swift`, `QuickLookPreview.swift`.
 - `OUT_App/Tools/NetworkProbe/` : `NetworkProbeViewModel.swift`, `NetworkProbeView.swift`.
 - `OUT_App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` : icône opaque `1024x1024` RGB.

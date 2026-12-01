@@ -51,9 +51,33 @@ final class FTPLiveActivityManager {
     private var activeSessionID: UUID?
     private var testActivityTask: Task<Void, Never>?
     private var lastRequestError: String?
+    private var customization: OUTWidgetCustomization = OUTWidgetSharedStorage.loadCustomization()
 
     var onDiagnosticChanged: ((FTPLiveActivityDiagnostic) -> Void)?
     var onLog: ((FTPLogEntry.Direction, String) -> Void)?
+
+    /// Met à jour les préférences visuelles des widgets et rafraîchit immédiatement l'Activité en direct en cours.
+    func updateCustomization(_ next: OUTWidgetCustomization) {
+        customization = next
+        guard #available(iOS 16.2, *) else { return }
+        #if canImport(ActivityKit)
+        guard let activity = Self.activeActivity else { return }
+        if let latestTask {
+            let state = makeContentState(from: latestTask, serverLabel: latestServerLabel, phase: .transferring, statusNote: nil)
+            lastUpdateAt = CFAbsoluteTimeGetCurrent()
+            pushUpdate(state: state)
+            return
+        }
+        var current = activity.content.state
+        current.accentThemeRaw = next.accentTheme.rawValue
+        current.surfaceStyleRaw = next.surfaceStyle.rawValue
+        current.showSpeed = next.showSpeed
+        current.showETA = next.showETA
+        current.showServer = next.showServer
+        current.showQueue = next.showQueue
+        pushUpdate(state: current)
+        #endif
+    }
 
     #if canImport(ActivityKit)
     @available(iOS 16.2, *)
@@ -301,7 +325,13 @@ final class FTPLiveActivityManager {
             speedText: "",
             etaText: nil,
             phase: phase,
-            statusNote: note
+            statusNote: note,
+            accentThemeRaw: customization.accentTheme.rawValue,
+            surfaceStyleRaw: customization.surfaceStyle.rawValue,
+            showSpeed: customization.showSpeed,
+            showETA: customization.showETA,
+            showServer: customization.showServer,
+            showQueue: customization.showQueue
         )
 
         let dismissalPolicy: ActivityUIDismissalPolicy
@@ -401,7 +431,13 @@ final class FTPLiveActivityManager {
                     speedText: "",
                     etaText: nil,
                     phase: .completed,
-                    statusNote: "Affichage écran verrouillé OK"
+                    statusNote: "Affichage écran verrouillé OK",
+                    accentThemeRaw: self.customization.accentTheme.rawValue,
+                    surfaceStyleRaw: self.customization.surfaceStyle.rawValue,
+                    showSpeed: self.customization.showSpeed,
+                    showETA: self.customization.showETA,
+                    showServer: self.customization.showServer,
+                    showQueue: self.customization.showQueue
                 )
                 let content = ActivityContent(state: doneState, staleDate: nil)
                 await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(6.0)))
@@ -513,7 +549,13 @@ final class FTPLiveActivityManager {
             speedText: speedText,
             etaText: etaText,
             phase: phase,
-            statusNote: statusNote
+            statusNote: statusNote,
+            accentThemeRaw: customization.accentTheme.rawValue,
+            surfaceStyleRaw: customization.surfaceStyle.rawValue,
+            showSpeed: customization.showSpeed,
+            showETA: customization.showETA,
+            showServer: customization.showServer,
+            showQueue: customization.showQueue
         )
     }
     #endif

@@ -6,6 +6,7 @@ import WidgetKit
 struct OUTLiveActivityBundle: WidgetBundle {
     var body: some Widget {
         OUTTransferLiveActivity()
+        OUTHomeActivityWidget()
     }
 }
 
@@ -13,303 +14,297 @@ struct OUTLiveActivityBundle: WidgetBundle {
 struct OUTTransferLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: FTPTransferActivityAttributes.self) { context in
-            LockScreenTransferView(state: context.state)
-                .activityBackgroundTint(Color.black.opacity(0.78))
+            let theme = OUTWidgetAccentTheme.from(raw: context.state.accentThemeRaw)
+            let surface = OUTWidgetSurfaceStyle.from(raw: context.state.surfaceStyleRaw)
+
+            LockScreenTransferView(state: context.state, theme: theme, surface: surface)
+                .activityBackgroundTint(lockScreenTint(theme: theme, surface: surface))
                 .activitySystemActionForegroundColor(Color.white)
+                .widgetURL(URL(string: "out://ftp"))
         } dynamicIsland: { context in
             let state = context.state
-            let tint = accentColor(for: state)
+            let theme = OUTWidgetAccentTheme.from(raw: state.accentThemeRaw)
+            let accent = dynamicAccentColor(phase: state.phase, theme: theme)
 
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
-                        directionBadge(for: state, size: 30)
-                        if let q = state.queueSummary {
-                            Text(q)
-                                .font(.caption2.weight(.bold))
-                                .monospacedDigit()
+                        Image(systemName: phaseSymbol(state: state))
+                            .font(.title3.weight(.semibold))
+                            .foregroundColor(accent)
+                        if state.showQueue, let queue = state.queueSummary, !queue.isEmpty {
+                            Text(queue)
+                                .font(.caption2.weight(.bold).monospacedDigit())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(tint.opacity(0.22))
-                                .foregroundStyle(tint)
-                                .clipShape(Capsule())
+                                .background(accent.opacity(0.24), in: Capsule())
+                                .foregroundColor(accent)
                         }
                     }
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    if let pct = state.progressPercent {
+                    if let pct = state.progressPercent, state.phase == .transferring {
                         Text("\(pct)%")
-                            .font(.title3.weight(.bold))
-                            .monospacedDigit()
-                            .foregroundStyle(tint)
-                    } else if state.phase == .completed {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.green)
+                            .font(.headline.weight(.bold).monospacedDigit())
+                            .foregroundColor(accent)
                     } else {
-                        ProgressView()
-                            .tint(tint)
+                        Text(phaseBadgeText(state.phase))
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(accent)
                     }
+                }
+
+                DynamicIslandExpandedRegion(.center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.filename)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if state.showServer, !state.serverLabel.isEmpty {
+                            Text(state.serverLabel)
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.72))
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(state.filename)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Text(state.isUpload ? "Envoi" : "Téléch.")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(tint)
+                        if let progress = state.progress, state.phase == .transferring {
+                            ProgressView(value: min(max(progress, 0.0), 1.0))
+                                .tint(accent)
                         }
-
-                        progressBar(for: state, tint: tint)
 
                         HStack(spacing: 8) {
-                            Text(state.statusNote ?? state.bytesText)
+                            Text(state.bytesText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.84))
                                 .lineLimit(1)
-                            Spacer(minLength: 6)
+
+                            Spacer(minLength: 4)
+
                             if state.phase == .transferring {
-                                Text(metricsSummary(for: state))
+                                if state.showSpeed, !state.speedText.isEmpty {
+                                    Text(state.speedText)
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundColor(accent)
+                                }
+                                if state.showETA, let eta = state.etaText, !eta.isEmpty {
+                                    Text(eta)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.white.opacity(0.75))
+                                }
+                            } else if let note = state.statusNote, !note.isEmpty {
+                                Text(note)
+                                    .font(.caption2)
+                                    .foregroundColor(.white.opacity(0.78))
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
                             }
                         }
-                        .font(.caption2.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.78))
                     }
                     .padding(.top, 2)
                 }
             } compactLeading: {
-                Image(systemName: compactSymbol(for: state))
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(tint)
+                Image(systemName: phaseSymbol(state: state))
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(accent)
             } compactTrailing: {
-                if let pct = state.progressPercent {
+                if state.phase == .transferring, let pct = state.progressPercent {
                     Text("\(pct)%")
-                        .font(.caption2.weight(.bold))
-                        .monospacedDigit()
-                        .foregroundStyle(tint)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(accent)
                 } else {
-                    Text(state.isUpload ? "UP" : "DL")
+                    Text(phaseShortText(state.phase))
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(tint)
+                        .foregroundColor(accent)
                 }
             } minimal: {
-                if let prog = state.progress {
-                    Gauge(value: prog) {
-                        Image(systemName: compactSymbol(for: state))
-                    }
-                    .gaugeStyle(.accessoryCircularCapacity)
-                    .tint(tint)
-                } else {
-                    Image(systemName: compactSymbol(for: state))
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(tint)
-                }
+                Image(systemName: phaseSymbol(state: state))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(accent)
             }
-            .keylineTint(tint)
+            .widgetURL(URL(string: "out://ftp"))
+            .keylineTint(accent)
         }
     }
 
-    @ViewBuilder
-    private func progressBar(for state: FTPTransferActivityAttributes.ContentState, tint: Color) -> some View {
-        if let prog = state.progress {
-            ProgressView(value: prog)
-                .tint(tint)
-        } else {
-            ProgressView()
-                .tint(tint)
+    private func lockScreenTint(theme: OUTWidgetAccentTheme, surface: OUTWidgetSurfaceStyle) -> Color {
+        switch surface {
+        case .frosted:
+            return Color.black.opacity(0.72)
+        case .tinted:
+            return theme.primaryColor.opacity(0.68)
+        case .solid:
+            return Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.92)
         }
     }
 
-    private func directionBadge(for state: FTPTransferActivityAttributes.ContentState, size: CGFloat) -> some View {
-        let tint = accentColor(for: state)
-        return ZStack {
-            Circle()
-                .fill(tint.opacity(0.22))
-                .frame(width: size, height: size)
-            Image(systemName: badgeIcon(for: state))
-                .font(.system(size: size * 0.42, weight: .bold))
-                .foregroundStyle(tint)
+    private func dynamicAccentColor(phase: FTPTransferActivityPhase, theme: OUTWidgetAccentTheme) -> Color {
+        switch phase {
+        case .transferring: return theme.secondaryColor
+        case .completed: return .green
+        case .cancelled: return .orange
+        case .failed: return .red
         }
     }
 
-    private func accentColor(for state: FTPTransferActivityAttributes.ContentState) -> Color {
+    private func phaseSymbol(state: FTPTransferActivityAttributes.ContentState) -> String {
         switch state.phase {
-        case .completed:
-            return .green
-        case .cancelled:
-            return .orange
-        case .failed:
-            return .red
         case .transferring:
-            return state.isUpload ? .blue : .teal
-        }
-    }
-
-    private func badgeIcon(for state: FTPTransferActivityAttributes.ContentState) -> String {
-        switch state.phase {
-        case .completed:
-            return "checkmark"
-        case .cancelled:
-            return "xmark"
-        case .failed:
-            return "exclamationmark"
-        case .transferring:
-            return state.isUpload ? "arrow.up" : "arrow.down"
-        }
-    }
-
-    private func compactSymbol(for state: FTPTransferActivityAttributes.ContentState) -> String {
-        switch state.phase {
+            return state.isUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill"
         case .completed:
             return "checkmark.circle.fill"
         case .cancelled:
             return "xmark.circle.fill"
         case .failed:
             return "exclamationmark.triangle.fill"
-        case .transferring:
-            return state.isUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill"
         }
     }
 
-    private func metricsSummary(for state: FTPTransferActivityAttributes.ContentState) -> String {
-        var parts: [String] = []
-        if !state.speedText.isEmpty {
-            parts.append(state.speedText)
+    private func phaseBadgeText(_ phase: FTPTransferActivityPhase) -> String {
+        switch phase {
+        case .transferring: return "En cours"
+        case .completed: return "Terminé"
+        case .cancelled: return "Annulé"
+        case .failed: return "Échec"
         }
-        if let eta = state.etaText {
-            parts.append(eta)
+    }
+
+    private func phaseShortText(_ phase: FTPTransferActivityPhase) -> String {
+        switch phase {
+        case .transferring: return "..."
+        case .completed: return "OK"
+        case .cancelled: return "--"
+        case .failed: return "!"
         }
-        return parts.isEmpty ? (state.isUpload ? "Envoi..." : "Récupération...") : parts.joined(separator: " • ")
     }
 }
 
+/// Bannière écran verrouillé pour le suivi des transferts FTP en arrière-plan.
 private struct LockScreenTransferView: View {
     let state: FTPTransferActivityAttributes.ContentState
+    let theme: OUTWidgetAccentTheme
+    let surface: OUTWidgetSurfaceStyle
 
-    private var tint: Color {
+    private var accentColor: Color {
         switch state.phase {
+        case .transferring: return surface == .tinted ? Color.white : theme.secondaryColor
         case .completed: return .green
         case .cancelled: return .orange
         case .failed: return .red
-        case .transferring: return state.isUpload ? .blue : .teal
         }
     }
 
-    private var iconName: String {
+    private var symbolName: String {
         switch state.phase {
-        case .completed: return "checkmark"
-        case .cancelled: return "xmark"
-        case .failed: return "exclamationmark"
-        case .transferring: return state.isUpload ? "arrow.up" : "arrow.down"
+        case .transferring:
+            return state.isUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill"
+        case .completed:
+            return "checkmark.circle.fill"
+        case .cancelled:
+            return "xmark.circle.fill"
+        case .failed:
+            return "exclamationmark.triangle.fill"
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 11) {
-                ZStack {
-                    Circle()
-                        .fill(tint.opacity(0.20))
-                        .frame(width: 34, height: 34)
-                    Circle()
-                        .strokeBorder(tint.opacity(0.35), lineWidth: 1)
-                        .frame(width: 34, height: 34)
-                    Image(systemName: iconName)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(tint)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: symbolName)
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(accentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        if let q = state.queueSummary {
-                            Text(q)
-                                .font(.caption2.weight(.bold))
-                                .monospacedDigit()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(tint.opacity(0.22))
-                                .foregroundStyle(tint)
-                                .clipShape(Capsule())
-                        }
-                        Text(state.filename)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-
-                    Text(subtitleText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.68))
+                    Text(state.filename)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 6) {
+                        Text(state.isUpload ? "Envoi FTP" : "Récupération FTP")
+                        if state.showServer, !state.serverLabel.isEmpty {
+                            Text("•")
+                            Text(state.serverLabel)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.76))
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 6)
 
-                if let pct = state.progressPercent {
+                if state.showQueue, let queue = state.queueSummary, !queue.isEmpty {
+                    Text(queue)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .foregroundColor(.white)
+                }
+
+                if let pct = state.progressPercent, state.phase == .transferring {
                     Text("\(pct)%")
-                        .font(.headline.weight(.bold))
-                        .monospacedDigit()
-                        .foregroundStyle(tint)
+                        .font(.headline.weight(.bold).monospacedDigit())
+                        .foregroundColor(accentColor)
                 }
             }
 
-            if let prog = state.progress {
-                ProgressView(value: prog)
-                    .tint(tint)
-            } else {
-                ProgressView()
-                    .tint(tint)
+            if let progress = state.progress, state.phase == .transferring {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.20))
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [accentColor, theme.primaryColor],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(8, proxy.size.width * CGFloat(min(max(progress, 0.0), 1.0))), height: 6)
+                    }
+                }
+                .frame(height: 6)
             }
 
             HStack(spacing: 8) {
-                Text(state.statusNote ?? state.bytesText)
+                Text(state.bytesText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.84))
                     .lineLimit(1)
-                Spacer(minLength: 8)
+
+                Spacer(minLength: 6)
+
                 if state.phase == .transferring {
-                    Text(speedAndETA)
+                    if state.showSpeed, !state.speedText.isEmpty {
+                        Text(state.speedText)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundColor(accentColor)
+                    }
+                    if state.showETA, let eta = state.etaText, !eta.isEmpty {
+                        Text("• \(eta)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.76))
+                    }
+                } else if let note = state.statusNote, !note.isEmpty {
+                    Text(note)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.white.opacity(0.88))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.82)
                 }
             }
-            .font(.caption.weight(.medium))
-            .monospacedDigit()
-            .foregroundStyle(.white.opacity(0.85))
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-
-    private var subtitleText: String {
-        switch state.phase {
-        case .completed:
-            return state.serverLabel.isEmpty ? "Transfert terminé" : "Terminé • \(state.serverLabel)"
-        case .cancelled:
-            return "Transfert annulé"
-        case .failed:
-            return "Échec du transfert"
-        case .transferring:
-            let dir = state.isUpload ? "Envoi FTP" : "Téléchargement FTP"
-            return state.serverLabel.isEmpty ? dir : "\(dir) • \(state.serverLabel)"
-        }
-    }
-
-    private var speedAndETA: String {
-        var parts: [String] = []
-        if !state.speedText.isEmpty {
-            parts.append(state.speedText)
-        }
-        if let eta = state.etaText {
-            parts.append(eta)
-        }
-        return parts.isEmpty ? "Analyse..." : parts.joined(separator: " • ")
+        .padding(.vertical, 14)
     }
 }

@@ -19,6 +19,7 @@ final class LocalFilesViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     let service: LocalFilesService
+    var onVaultActivity: ((String, String, OUTActivityEventItem.Status) -> Void)?
     private var cancellables: Set<AnyCancellable> = []
 
     init(service: LocalFilesService) {
@@ -115,14 +116,23 @@ final class LocalFilesViewModel: ObservableObject {
 
     func createFolder(named name: String) {
         service.createFolder(named: name)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            onVaultActivity?("Dossier créé : \(trimmed)", "Coffre local OUT", .completed)
+        }
     }
 
     func renameItem(_ item: LocalFileItem, to newName: String) {
         service.rename(item: item, to: newName)
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            onVaultActivity?("Renommé : \(trimmed)", "Ancien : \(item.name)", .info)
+        }
     }
 
     func deleteItem(_ item: LocalFileItem) {
         service.delete(item: item)
+        onVaultActivity?("Supprimé : \(item.name)", "Coffre local OUT", .info)
     }
 
     func importPickedURLs(_ urls: [URL]) {
@@ -156,12 +166,19 @@ final class LocalFilesViewModel: ObservableObject {
             let importedCount = result.0
             service.refresh()
             if importedCount > 0 {
-                statusNotice = importedCount == 1
+                let notice = importedCount == 1
                     ? "1 fichier importé dans Coffre Local."
                     : "\(importedCount) fichiers importés dans Coffre Local."
+                statusNotice = notice
+                onVaultActivity?(
+                    result.1.map { "Importé : \($0.lastPathComponent)" } ?? notice,
+                    "Coffre local OUT",
+                    .completed
+                )
                 AppHaptics.success()
             } else {
                 errorMessage = "Aucun fichier n'a pu être copié."
+                onVaultActivity?("Échec d'importation locale", "Coffre local OUT", .failed)
             }
         }
     }
@@ -195,12 +212,19 @@ final class LocalFilesViewModel: ObservableObject {
             }
             service.refresh()
             if importedCount > 0 {
-                statusNotice = importedCount == 1
+                let notice = importedCount == 1
                     ? "Enregistré : \(lastName)"
                     : "\(importedCount) médias importés dans Coffre Local."
+                statusNotice = notice
+                onVaultActivity?(
+                    notice,
+                    "Photothèque vers OUT",
+                    .completed
+                )
                 AppHaptics.success()
             } else {
                 errorMessage = "Import média impossible."
+                onVaultActivity?("Import média impossible", "Photothèque vers OUT", .failed)
             }
         }
     }

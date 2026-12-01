@@ -27,6 +27,12 @@ struct FTPTransferActivityAttributes: ActivityAttributes {
         var etaText: String?
         var phase: FTPTransferActivityPhase
         var statusNote: String?
+        var accentThemeRaw: String = OUTWidgetAccentTheme.ocean.rawValue
+        var surfaceStyleRaw: String = OUTWidgetSurfaceStyle.frosted.rawValue
+        var showSpeed: Bool = true
+        var showETA: Bool = true
+        var showServer: Bool = true
+        var showQueue: Bool = true
     }
 
     var sessionID: String

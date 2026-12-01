@@ -5,7 +5,10 @@ struct OutilsHomeView: View {
     @ObservedObject var ftpViewModel: FTPViewModel
     @ObservedObject var localFilesViewModel: LocalFilesViewModel
     @ObservedObject var localNetworkManager: LocalNetworkManager
+    @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     let onOpenTab: (OUTTab) -> Void
+
+    @State private var isShowingWidgetCustomizer = false
     @State private var showFeatureNotes: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -70,6 +73,40 @@ struct OutilsHomeView: View {
                     liveActivityStatusRow
                 } header: {
                     Text("État réseau & écran verrouillé")
+                }
+
+                Section {
+                    OUTActivityWidgetsSection(
+                        widgetStore: widgetCenterStore,
+                        ftpViewModel: ftpViewModel,
+                        transferState: ftpViewModel.transferState,
+                        localFilesService: localFilesViewModel.service,
+                        localNetworkManager: localNetworkManager,
+                        onOpenFTP: { onOpenTab(.ftp) },
+                        onOpenLocalFiles: { onOpenTab(.files) },
+                        onOpenCustomizer: { isShowingWidgetCustomizer = true }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .sheet(isPresented: $isShowingWidgetCustomizer) {
+                        OUTWidgetCustomizerView(widgetStore: widgetCenterStore)
+                    }
+                } header: {
+                    HStack {
+                        Text("Widgets d'activité")
+                        Spacer()
+                        Button {
+                            AppHaptics.selection()
+                            isShowingWidgetCustomizer = true
+                        } label: {
+                            Label("Personnaliser", systemImage: "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                                .textCase(nil)
+                        }
+                        .buttonStyle(.borderless)
+                        .tint(widgetCenterStore.customization.accentTheme.primaryColor)
+                    }
                 }
 
                 Section("Outils") {

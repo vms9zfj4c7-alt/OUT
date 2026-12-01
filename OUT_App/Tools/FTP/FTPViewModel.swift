@@ -51,6 +51,7 @@ final class FTPViewModel: ObservableObject {
 
     private let localFilesService: LocalFilesService
     private let localNetworkManager: LocalNetworkManager
+    private weak var widgetCenterStore: OUTWidgetCenterStore?
     private var ftpClient: FTPClient!
     private var activeTransferToken: FTPTransferCancellationToken?
     private var recursiveSearchTask: Task<Void, Never>?
@@ -60,17 +61,30 @@ final class FTPViewModel: ObservableObject {
     private var downloadedPreviewCache: [String: URL] = [:]
     private var transferEstimator = FTPAdaptiveTransferEstimator()
     private let liveActivityManager = FTPLiveActivityManager()
+    private var lastSnapshotProgressSyncAt: CFAbsoluteTime = 0
     private var isInBatchUpload = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var cancellables: Set<AnyCancellable> = []
 
-    init(localFilesService: LocalFilesService, localNetworkManager: LocalNetworkManager) {
+    init(
+        localFilesService: LocalFilesService,
+        localNetworkManager: LocalNetworkManager,
+        widgetCenterStore: OUTWidgetCenterStore? = nil
+    ) {
         self.localFilesService = localFilesService
         self.localNetworkManager = localNetworkManager
+        self.widgetCenterStore = widgetCenterStore
         self.networkSnapshot = localNetworkManager.snapshot
         self.liveActivityDiagnostic = liveActivityManager.currentDiagnostic()
         self.ftpClient = FTPClient { [weak self] direction, message in
             self?.appendLog(direction, message)
+        }
+
+        if let widgetCenterStore {
+            liveActivityManager.updateCustomization(widgetCenterStore.customization)
+            widgetCenterStore.onCustomizationChanged = { [weak self] custom in
+                self?.liveActivityManager.updateCustomization(custom)
+            }
         }
 
         liveActivityManager.onDiagnosticChanged = { [weak self] diag in
@@ -84,9 +98,21 @@ final class FTPViewModel: ObservableObject {
             .removeDuplicates()
             .assign(to: &$networkSnapshot)
 
+        Publishers.CombineLatest3(
+            localFilesService.$items,
+            localNetworkManager.$snapshot,
+            $connectionState
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _ in
+            self?.syncWidgetSnapshot()
+        }
+        .store(in: &cancellables)
+
         loadSavedProfiles()
         loadLastUsedProfileFields()
         bindFiltering()
+        syncWidgetSnapshot()
     }
 
     var isConnected: Bool {
@@ -262,6 +288,12 @@ final class FTPViewModel: ObservableObject {
                 self.localNetworkManager.markGrantedFromTraffic()
                 self.currentPath = resolvedPath
                 self.connectionState = .connected(host: "\(profile.host):\(profile.port)", path: resolvedPath)
+                self.widgetCenterStore?.recordActivity(
+                    title: "Connecté : \(profile.host)",
+                    subtitle: "Port \(profile.port) • \(resolvedPath)",
+                    category: .connection,
+                    status: .completed
+                )
                 AppHaptics.success()
                 await self.loadDirectory(path: resolvedPath)
             } catch {
@@ -271,6 +303,12 @@ final class FTPViewModel: ObservableObject {
                     self.lastErrorIsLocalNetworkDenied = true
                     self.localNetworkManager.markDeniedFromTraffic()
                 }
+                self.widgetCenterStore?.recordActivity(
+                    title: "Échec connexion \(profile.host)",
+                    subtitle: error.localizedDescription,
+                    category: .connection,
+                    status: .failed
+                )
                 self.reportError(error)
                 AppHaptics.warning()
             }
@@ -317,6 +355,8 @@ final class FTPViewModel: ObservableObject {
     }
 
     func disconnect() {
+        let wasConnected = isConnected
+        let previousHost = explorerHostLabel
         navigationTask?.cancel()
         navigationTask = nil
         recursiveSearchTask?.cancel()
@@ -346,6 +386,14 @@ final class FTPViewModel: ObservableObject {
         displayedItems = []
         currentPath = "/"
         connectionState = .disconnected
+        if wasConnected {
+            widgetCenterStore?.recordActivity(
+                title: "Session FTP fermée",
+                subtitle: previousHost,
+                category: .connection,
+                status: .info
+            )
+        }
         appendLog(.info, "Déconnecté du serveur FTP.")
     }
 
@@ -553,6 +601,13 @@ final class FTPViewModel: ObservableObject {
                 )
                 self.downloadedPreviewCache[cacheKey] = savedURL
                 self.liveActivityManager.handleTransferEnded(outcome: .completed(summary: "Récupéré : \(savedURL.lastPathComponent)"))
+                self.widgetCenterStore?.recordActivity(
+                    title: "Récupéré : \(savedURL.lastPathComponent)",
+                    subtitle: self.explorerHostLabel,
+                    detail: item.size.map { OUTFormatters.formatSize($0) },
+                    category: .transferDownload,
+                    status: .completed
+                )
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
                 let downloadedItem = PreviewFileItem(url: savedURL)
@@ -570,6 +625,13 @@ final class FTPViewModel: ObservableObject {
                     return false
                 }()
                 self.liveActivityManager.handleTransferEnded(outcome: cancelled ? .cancelled : .failed)
+                self.widgetCenterStore?.recordActivity(
+                    title: cancelled ? "Téléchargement annulé" : "Échec téléchargement",
+                    subtitle: item.name,
+                    detail: cancelled ? nil : error.localizedDescription,
+                    category: .transferDownload,
+                    status: cancelled ? .cancelled : .failed
+                )
                 self.setActiveTransferTask(nil)
                 self.activeTransferToken = nil
                 if cancelled {
@@ -684,6 +746,12 @@ final class FTPViewModel: ObservableObject {
 
                 guard uploadedCount > 0 else {
                     self.liveActivityManager.handleTransferEnded(outcome: .failed)
+                    self.widgetCenterStore?.recordActivity(
+                        title: "Échec envoi FTP",
+                        subtitle: "Impossible de lire les médias sélectionnés.",
+                        category: .transferUpload,
+                        status: .failed
+                    )
                     reportError(FTPError.fileAccessFailed("Impossible de lire les médias sélectionnés."))
                     AppHaptics.warning()
                     return
@@ -693,6 +761,13 @@ final class FTPViewModel: ObservableObject {
                     ? "Envoyé : \(lastUploadedName)"
                     : "\(uploadedCount) fichiers envoyés sur FTP"
                 self.liveActivityManager.handleTransferEnded(outcome: .completed(summary: finalNotice))
+                self.widgetCenterStore?.recordActivity(
+                    title: finalNotice,
+                    subtitle: self.explorerHostLabel,
+                    detail: uploadedCount > 1 ? "\(uploadedCount) fichiers" : nil,
+                    category: .transferUpload,
+                    status: .completed
+                )
                 self.statusNotice = finalNotice
                 AppHaptics.success()
                 self.directoryCache.removeValue(forKey: destFolder)
@@ -703,6 +778,13 @@ final class FTPViewModel: ObservableObject {
                     return false
                 }()
                 self.liveActivityManager.handleTransferEnded(outcome: cancelled ? .cancelled : .failed)
+                self.widgetCenterStore?.recordActivity(
+                    title: cancelled ? "Envoi annulé" : "Échec envoi FTP",
+                    subtitle: uploadedCount > 0 ? "\(uploadedCount)/\(sources.count) fichier(s)" : self.explorerHostLabel,
+                    detail: cancelled ? nil : error.localizedDescription,
+                    category: .transferUpload,
+                    status: cancelled ? .cancelled : .failed
+                )
                 if cancelled {
                     self.statusNotice = uploadedCount > 0 ? "Envoi interrompu (\(uploadedCount)/\(sources.count))." : "Envoi annulé."
                 } else {
@@ -813,6 +895,12 @@ final class FTPViewModel: ObservableObject {
         liveActivityManager.runLockScreenSelfTest()
         let diag = liveActivityManager.currentDiagnostic()
         liveActivityDiagnostic = diag
+        widgetCenterStore?.recordActivity(
+            title: "Test Activité en direct",
+            subtitle: diag.statusTitle,
+            category: .liveActivityTest,
+            status: diag.isHealthy ? .info : .failed
+        )
         if diag.level == .active {
             statusNotice = "Test Live Activity lancé : verrouille ton iPhone pour vérifier."
         } else if !diag.isHealthy {
@@ -830,6 +918,7 @@ final class FTPViewModel: ObservableObject {
             serverLabel: explorerHostLabel,
             isBatchSession: isInBatchUpload
         )
+        syncWidgetSnapshot()
         let isActive = (task != nil)
         if hasActiveTransfer != isActive {
             hasActiveTransfer = isActive
@@ -875,9 +964,25 @@ final class FTPViewModel: ObservableObject {
                 }
                 if let updated = self.transferState.task {
                     self.liveActivityManager.handleProgressUpdate(task: updated, serverLabel: self.explorerHostLabel)
+                    if (now - self.lastSnapshotProgressSyncAt) >= 1.0 {
+                        self.lastSnapshotProgressSyncAt = now
+                        self.syncWidgetSnapshot()
+                    }
                 }
             }
         }
+    }
+
+    private func syncWidgetSnapshot() {
+        widgetCenterStore?.syncRuntimeState(
+            isFTPConnected: isConnected,
+            ftpServerLabel: explorerHostLabel,
+            wifiIPv4: networkSnapshot.wifiIPv4,
+            isVPNActive: networkSnapshot.isVPNActive,
+            localItems: localFilesService.items,
+            localTotalBytes: localFilesService.totalBytesInFolder,
+            activeTask: transferState.task
+        )
     }
 
     func cancelActiveTransfer() {
