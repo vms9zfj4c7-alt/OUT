@@ -15,6 +15,11 @@ final class CantineViewModel: ObservableObject {
 
     @Published var lastMealEaten: String
     @Published var lastMealTimingHint: String
+    @Published var searchSameAreaSchools: Bool {
+        didSet {
+            UserDefaults.standard.set(searchSameAreaSchools, forKey: sameAreaKey)
+        }
+    }
 
     @Published var schoolSearchQuery: String = ""
     @Published var schoolFilter: SchoolSearchFilter = .highAndMiddleSchool
@@ -24,6 +29,8 @@ final class CantineViewModel: ObservableObject {
     @Published private(set) var isSearchingMenus: Bool = false
     @Published private(set) var progressStepLabel: String = ""
     @Published private(set) var discoveredDocsCount: Int = 0
+    @Published private(set) var lastExploredNearbySchools: [SchoolSuggestion] = []
+    @Published private(set) var lastSectorZoneLabel: String?
     @Published private(set) var menuResult: CantineMenuResult?
 
     @Published var statusNotice: String?
@@ -39,6 +46,7 @@ final class CantineViewModel: ObservableObject {
     private let customURLKey = "out_cantine_custom_url_v1"
     private let lastMealKey = "out_cantine_last_meal_v1"
     private let lastTimingKey = "out_cantine_last_timing_v1"
+    private let sameAreaKey = "out_cantine_same_area_v1"
     private let cachedResultKey = "out_cantine_cached_result_v1"
 
     static let timingHints = [
@@ -71,6 +79,11 @@ final class CantineViewModel: ObservableObject {
         self.customMenuURLString = UserDefaults.standard.string(forKey: customURLKey) ?? ""
         self.lastMealEaten = UserDefaults.standard.string(forKey: lastMealKey) ?? ""
         self.lastMealTimingHint = UserDefaults.standard.string(forKey: lastTimingKey) ?? "Hier midi"
+        if UserDefaults.standard.object(forKey: sameAreaKey) != nil {
+            self.searchSameAreaSchools = UserDefaults.standard.bool(forKey: sameAreaKey)
+        } else {
+            self.searchSameAreaSchools = true
+        }
 
         if let resData = UserDefaults.standard.data(forKey: cachedResultKey),
            let decodedRes = try? JSONDecoder().decode(CantineMenuResult.self, from: resData) {
@@ -163,20 +176,45 @@ final class CantineViewModel: ObservableObject {
             return
         }
         guard hasSchoolSelected else {
-            errorMessage = "Sélectionne d'abord ton lycée dans la liste."
+            errorMessage = "Sélectionne d'abord ton lycée ou un code postal dans la liste."
             return
         }
 
         isSearchingMenus = true
-        progressStepLabel = "Recherche des pages et menus sur Internet..."
+        progressStepLabel = "Repérage des lycées et collèges du même secteur..."
         discoveredDocsCount = 0
+        lastExploredNearbySchools = []
+        lastSectorZoneLabel = nil
         defer {
             isSearchingMenus = false
             progressStepLabel = ""
         }
 
+        let areaHint = selectedSchool?.postalCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? selectedSchool?.postalCode
+            : (SchoolDirectoryService.extractPostalCode(from: customSchoolName) ?? (customSchoolName.isEmpty ? nil : customSchoolName))
+
+        let shouldExploreArea = searchSameAreaSchools || (selectedSchool?.isSectorSearchAnchor ?? false) || selectedSchool == nil
+        var nearbySchools: [SchoolSuggestion] = []
+        var sectorZoneLabel: String? = areaHint
+
+        if shouldExploreArea {
+            let resolution = await SchoolDirectoryService.findNearbySchools(
+                for: selectedSchool,
+                areaHint: areaHint,
+                radiusKm: 35,
+                limit: 10
+            )
+            nearbySchools = resolution.schools
+            sectorZoneLabel = resolution.zoneLabel ?? areaHint
+            lastExploredNearbySchools = nearbySchools
+            lastSectorZoneLabel = sectorZoneLabel
+        }
+
         let docs = await CantineDocumentScraper.discoverMenuDocuments(
             for: selectedSchool,
+            nearbySchools: nearbySchools,
+            areaHint: sectorZoneLabel,
             customURLString: customMenuURLString.isEmpty ? nil : customMenuURLString,
             lastMealHint: lastMealEaten
         ) { [weak self] step in
@@ -185,12 +223,12 @@ final class CantineViewModel: ObservableObject {
 
         discoveredDocsCount = docs.count
         if docs.isEmpty && !(aiConfig.provider == .gemini && aiConfig.enableGeminiGoogleSearch) {
-            errorMessage = "Aucun menu public trouvé sur le site du lycée. Tu peux importer le PDF depuis Mon Bureau Numérique ou coller le lien direct de la page."
+            errorMessage = "Aucun menu public trouvé dans cet établissement ni dans les lycées/collèges du même secteur. Tu peux importer le PDF depuis Mon Bureau Numérique ou coller le lien direct."
             return
         }
 
-        progressStepLabel = "Analyse IA et calibration avec ton dernier repas..."
-        await runAIAnalysis(with: docs)
+        progressStepLabel = "Analyse IA et recherche exacte du même menu..."
+        await runAIAnalysis(with: docs, nearbySchools: nearbySchools, areaLabel: sectorZoneLabel)
     }
 
     func analyzeImportedPDF(at url: URL) async {
@@ -210,7 +248,7 @@ final class CantineViewModel: ObservableObject {
             let doc = try CantineDocumentScraper.extractLocalPDF(at: url)
             discoveredDocsCount = 1
             progressStepLabel = "Analyse IA du PDF et calibration des dates..."
-            await runAIAnalysis(with: [doc])
+            await runAIAnalysis(with: [doc], nearbySchools: [], areaLabel: nil)
         } catch {
             errorMessage = error.localizedDescription
             AppHaptics.warning()
@@ -240,7 +278,7 @@ final class CantineViewModel: ObservableObject {
         let doc = CantineDocumentScraper.buildDocumentFromImageData(compressed, title: "Capture du menu")
         discoveredDocsCount = 1
         progressStepLabel = "Lecture visuelle IA du menu..."
-        await runAIAnalysis(with: [doc])
+        await runAIAnalysis(with: [doc], nearbySchools: [], areaLabel: nil)
     }
 
     func clearCachedMenu() {
@@ -249,10 +287,16 @@ final class CantineViewModel: ObservableObject {
         AppHaptics.light()
     }
 
-    private func runAIAnalysis(with docs: [CantineExtractedDocument]) async {
+    private func runAIAnalysis(
+        with docs: [CantineExtractedDocument],
+        nearbySchools: [SchoolSuggestion],
+        areaLabel: String?
+    ) async {
         do {
             let result = try await CantineAIService.analyzeAndResolveMenu(
                 school: selectedSchool,
+                nearbySchools: nearbySchools,
+                areaLabel: areaLabel,
                 customSchoolLabel: customSchoolName,
                 documents: docs,
                 lastMealText: lastMealEaten,

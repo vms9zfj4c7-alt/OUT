@@ -182,6 +182,10 @@ struct CantineToolView: View {
             }
             .buttonStyle(.plain)
 
+            Toggle("Chercher aussi dans les lycées / collèges du secteur", isOn: $viewModel.searchSameAreaSchools)
+                .font(.subheadline)
+                .tint(.orange)
+
             Button {
                 AppHaptics.medium()
                 if !viewModel.hasConfiguredAPIKey {
@@ -273,6 +277,18 @@ struct CantineToolView: View {
                     Text(week)
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.orange)
+                }
+
+                if let matched = result.matchedViaSchool, !matched.isEmpty {
+                    Label("Menu exact trouvé via : \(matched)", systemImage: "scope")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.indigo)
+                }
+
+                if let explored = result.exploredSchoolsCount, explored > 1 {
+                    Text("\(explored) lycées / collèges du même secteur comparés")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
 
                 if let explanation = result.aiExplanation, !explanation.isEmpty {

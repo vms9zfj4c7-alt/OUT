@@ -85,7 +85,7 @@ struct CantineAIConfig: Codable, Equatable {
 }
 
 /// Établissement scolaire suggéré via l'annuaire officiel de l'Éducation nationale.
-struct SchoolSuggestion: Identifiable, Codable, Equatable, Hashable {
+struct SchoolSuggestion: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: String
     let name: String
     let schoolType: String
@@ -93,10 +93,48 @@ struct SchoolSuggestion: Identifiable, Codable, Equatable, Hashable {
     let city: String
     let websiteURLString: String?
     let hasCanteen: Bool
+    let departmentCode: String?
+    let latitude: Double?
+    let longitude: Double?
+    let distanceKm: Double?
+
+    init(
+        id: String,
+        name: String,
+        schoolType: String,
+        postalCode: String,
+        city: String,
+        websiteURLString: String?,
+        hasCanteen: Bool,
+        departmentCode: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        distanceKm: Double? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.schoolType = schoolType
+        self.postalCode = postalCode
+        self.city = city
+        self.websiteURLString = websiteURLString
+        self.hasCanteen = hasCanteen
+        self.departmentCode = departmentCode
+        self.latitude = latitude
+        self.longitude = longitude
+        self.distanceKm = distanceKm
+    }
 
     var subtitleLine: String {
         let place = [postalCode, city].filter { !$0.isEmpty }.joined(separator: " ")
-        return [schoolType, place].filter { !$0.isEmpty }.joined(separator: " • ")
+        var parts = [schoolType, place].filter { !$0.isEmpty }
+        if let distanceKm, distanceKm >= 0.5 {
+            parts.append(String(format: "à %.0f km", distanceKm))
+        }
+        return parts.joined(separator: " • ")
+    }
+
+    var isSectorSearchAnchor: Bool {
+        id.hasPrefix("sector_")
     }
 
     var normalizedWebsiteURL: URL? {
@@ -168,13 +206,39 @@ struct CantineMenuResult: Codable, Equatable {
     let weekSummary: String?
     let lastMealReference: String?
     let aiExplanation: String?
+    let matchedViaSchool: String?
+    let exploredSchoolsCount: Int?
     let days: [CantineDayMenu]
     let updatedAt: Date
+
+    init(
+        schoolName: String,
+        sourceTitle: String,
+        sourceURLString: String?,
+        weekSummary: String?,
+        lastMealReference: String?,
+        aiExplanation: String?,
+        matchedViaSchool: String? = nil,
+        exploredSchoolsCount: Int? = nil,
+        days: [CantineDayMenu],
+        updatedAt: Date
+    ) {
+        self.schoolName = schoolName
+        self.sourceTitle = sourceTitle
+        self.sourceURLString = sourceURLString
+        self.weekSummary = weekSummary
+        self.lastMealReference = lastMealReference
+        self.aiExplanation = aiExplanation
+        self.matchedViaSchool = matchedViaSchool
+        self.exploredSchoolsCount = exploredSchoolsCount
+        self.days = days
+        self.updatedAt = updatedAt
+    }
 }
 
 /// Source candidate découverte sur Internet, Mon Bureau Numérique ou importée localement.
-struct CantineExtractedDocument: Identifiable, Equatable {
-    enum ContentKind: Equatable {
+struct CantineExtractedDocument: Identifiable, Equatable, Sendable {
+    enum ContentKind: Equatable, Sendable {
         case text(String)
         case images([Data])
     }
@@ -184,4 +248,28 @@ struct CantineExtractedDocument: Identifiable, Equatable {
     let sourceURLString: String?
     let isPDF: Bool
     let content: ContentKind
+    let sourceSchoolName: String?
+    let sourceLocationLabel: String?
+    let ocrOrExtractedText: String?
+    let preScore: Int
+
+    init(
+        title: String,
+        sourceURLString: String?,
+        isPDF: Bool,
+        content: ContentKind,
+        sourceSchoolName: String? = nil,
+        sourceLocationLabel: String? = nil,
+        ocrOrExtractedText: String? = nil,
+        preScore: Int = 0
+    ) {
+        self.title = title
+        self.sourceURLString = sourceURLString
+        self.isPDF = isPDF
+        self.content = content
+        self.sourceSchoolName = sourceSchoolName
+        self.sourceLocationLabel = sourceLocationLabel
+        self.ocrOrExtractedText = ocrOrExtractedText
+        self.preScore = preScore
+    }
 }

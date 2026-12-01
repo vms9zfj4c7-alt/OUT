@@ -179,7 +179,7 @@ struct SchoolPickerSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundColor(.secondary)
-                        TextField("Nom du lycée, ville ou code postal...", text: $viewModel.schoolSearchQuery)
+                        TextField("Lycée, collège, ville ou code postal (ex. 51290)...", text: $viewModel.schoolSearchQuery)
                             .textInputAutocapitalization(.words)
                             .autocorrectionDisabled()
                         if viewModel.isSearchingSchools {
@@ -188,11 +188,13 @@ struct SchoolPickerSheet: View {
                         }
                     }
                 } header: {
-                    Text("Rechercher un établissement")
+                    Text("Rechercher un établissement ou un endroit")
+                } footer: {
+                    Text("Tape par exemple « 51290 » : l'app affiche aussi les lycées et collèges proches autour de cet endroit pour retrouver exactement le même menu.")
                 }
 
                 if !viewModel.schoolSuggestions.isEmpty {
-                    Section("Lycées et établissements suggérés (\(viewModel.schoolSuggestions.count))") {
+                    Section("Établissements et secteur suggérés (\(viewModel.schoolSuggestions.count))") {
                         ForEach(viewModel.schoolSuggestions) { school in
                             Button {
                                 viewModel.selectSchool(school)
@@ -299,7 +301,7 @@ struct LastMealQuestionSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Quel est le dernier repas que tu as mangé à la cantine ?")
                             .font(.headline)
-                        Text("L'IA s'adapte grâce à ce repère pour retrouver exactement le bon PDF ou la bonne semaine sur Mon Bureau Numérique / le site du lycée, et aligner les vraies dates.")
+                        Text("L'IA compare les menus de ton lycée et des lycées/collèges du même secteur (même code postal ou alentours) pour retrouver exactement le même menu et aligner les vraies dates.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }

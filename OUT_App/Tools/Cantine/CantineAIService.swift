@@ -91,6 +91,7 @@ enum CantineAIService {
 
     private struct RawAIResponsePayload: Decodable {
         let schoolName: String?
+        let matchedViaSchool: String?
         let sourceTitle: String?
         let sourceURL: String?
         let weekSummary: String?
@@ -99,6 +100,7 @@ enum CantineAIService {
 
         enum CodingKeys: String, CodingKey {
             case schoolName = "etablissement"
+            case matchedViaSchool = "etablissement_source"
             case sourceTitle = "source_titre"
             case sourceURL = "source_url"
             case weekSummary = "periode"
@@ -161,6 +163,8 @@ enum CantineAIService {
 
     static func analyzeAndResolveMenu(
         school: SchoolSuggestion?,
+        nearbySchools: [SchoolSuggestion] = [],
+        areaLabel: String? = nil,
         customSchoolLabel: String,
         documents: [CantineExtractedDocument],
         lastMealText: String?,
@@ -178,20 +182,34 @@ enum CantineAIService {
         var imageDatas: [Data] = []
 
         for (index, doc) in documents.enumerated() {
+            let schoolTag = doc.sourceSchoolName.map { " | Établissement : \($0)" } ?? ""
+            let locTag = doc.sourceLocationLabel.map { " (\($0))" } ?? ""
+            let urlLine = doc.sourceURLString.map { "\nURL : \($0)" } ?? ""
+
             switch doc.content {
             case .text(let content):
-                let urlLine = doc.sourceURLString.map { "\nURL : \($0)" } ?? ""
-                textSections.append("=== DOCUMENT \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF]" : "") ===\(urlLine)\n\(String(content.prefix(9000)))")
+                textSections.append("=== DOCUMENT \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF]" : "")\(schoolTag)\(locTag) ===\(urlLine)\n\(String(content.prefix(8000)))")
             case .images(let imgs):
-                textSections.append("=== DOCUMENT VISUEL \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF scanné]" : "") ===\nURL : \(doc.sourceURLString ?? "Import local")\n(Voir image(s) jointe(s))")
-                for img in imgs where imageDatas.count < 4 {
-                    imageDatas.append(img)
+                let ocrNote: String
+                if let ocr = doc.ocrOrExtractedText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
+                    ocrNote = "\n[Texte OCR extrait du document scanné / image] :\n\(String(ocr.prefix(6000)))"
+                } else {
+                    ocrNote = "\n(Voir image(s) jointe(s))"
+                }
+                textSections.append("=== DOCUMENT VISUEL \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF scanné]" : " [Image]")\(schoolTag)\(locTag) ===\(urlLine)\(ocrNote)")
+                // Attache les images uniquement pour les documents visuels les mieux classés (jusqu'à 4 images)
+                if index < 3 {
+                    for img in imgs where imageDatas.count < 4 {
+                        imageDatas.append(img)
+                    }
                 }
             }
         }
 
         let prompt = buildPrompt(
             school: school,
+            nearbySchools: nearbySchools,
+            areaLabel: areaLabel,
             schoolName: resolvedSchoolName,
             lastMealText: lastMealText,
             lastMealTimingHint: lastMealTimingHint,
@@ -218,16 +236,20 @@ enum CantineAIService {
             )
         }
 
+        let exploredCount = nearbySchools.count + ((school?.isSectorSearchAnchor == false && school != nil) ? 1 : 0)
         return try parseAIResultJSON(
             rawReply,
             fallbackSchoolName: resolvedSchoolName,
             lastMealReference: lastMealText,
+            exploredSchoolsCount: exploredCount > 0 ? exploredCount : nil,
             documents: documents
         )
     }
 
     private static func buildPrompt(
         school: SchoolSuggestion?,
+        nearbySchools: [SchoolSuggestion],
+        areaLabel: String?,
         schoolName: String,
         lastMealText: String?,
         lastMealTimingHint: String?,
@@ -244,7 +266,18 @@ enum CantineAIService {
         let todayISO = isoFormatter.string(from: Date())
 
         let schoolCity = school?.city ?? ""
+        let schoolPostal = school?.postalCode ?? ""
         let schoolSite = school?.websiteURLString ?? "Inconnu"
+        let sectorLine = areaLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? [schoolPostal, schoolCity].filter { !$0.isEmpty }.joined(separator: " ").nilIfEmpty
+            ?? "Secteur de l'établissement"
+
+        let nearbyList = nearbySchools.prefix(10).map { s in
+            let loc = [s.postalCode, s.city].filter { !$0.isEmpty }.joined(separator: " ")
+            let dist = s.distanceKm.map { String(format: "à %.0f km", $0) } ?? ""
+            return "  • \(s.name) (\(loc)\(dist.isEmpty ? "" : ", \(dist)"))"
+        }.joined(separator: "\n")
+
         let mealInfo: String
         if let meal = lastMealText?.trimmingCharacters(in: .whitespacesAndNewlines), !meal.isEmpty {
             let timing = lastMealTimingHint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "récemment"
@@ -254,30 +287,35 @@ enum CantineAIService {
         }
 
         let docsPart = documentsSummary.isEmpty
-            ? "Aucun document HTML ou PDF direct n'a pu être aspiré localement. Si tu disposes de la recherche Google Search, recherche le menu de la cantine de cet établissement sur son site officiel ou Mon Bureau Numérique. Si aucun menu réel n'est trouvable, indique clairement que le menu est introuvable dans explication_adaptation et renvoie jours: []."
-            : String(documentsSummary.prefix(24_000))
+            ? "Aucun document HTML, PDF ou image direct n'a pu être aspiré localement. Si tu disposes de la recherche Google Search, recherche le menu de la cantine dans cet établissement ET dans les lycées/collèges du même secteur (\(sectorLine)). Si aucun menu réel n'est trouvable, indique clairement que le menu est introuvable dans explication_adaptation et renvoie jours: []."
+            : String(documentsSummary.prefix(26_000))
 
         return """
-        Tu es un assistant scolaire français spécialisé dans la lecture des menus de cantine (lycées, collèges, Mon Bureau Numérique, sites d'établissements et PDFs).
+        Tu es un assistant scolaire français spécialisé dans la lecture et l'appariement exact des menus de cantine (lycées, collèges, cuisines centrales, Mon Bureau Numérique, sites d'établissements, PDFs et captures).
 
         CONTEXTE EXACT :
         - Date d'aujourd'hui : \(todayFrench) (ISO : \(todayISO))
-        - Établissement : \(schoolName)\(schoolCity.isEmpty ? "" : " (\(schoolCity))")
+        - Demande / Établissement cible : \(schoolName)\(schoolPostal.isEmpty && schoolCity.isEmpty ? "" : " (\(schoolPostal) \(schoolCity))")
+        - Zone géographique / même secteur : \(sectorLine)
         - Site officiel connu : \(schoolSite)
         - DERNIER REPAS MANGÉ PAR L'ÉLÈVE : \(mealInfo)
+        \(nearbyList.isEmpty ? "" : "- LYCÉES ET COLLÈGES DU MÊME ENDROIT EXPLORÉS :\n\(nearbyList)")
 
-        MISSION D'ADAPTATION INTELLIGENTE :
-        1. Analyse tous les documents ci-dessous (et recherche sur le web si activé). S'il y a plusieurs menus ou plusieurs semaines/PDFs (ex. Semaine A/B, Semaine 48 vs 49, ou menus sans dates exactes), utilise le "DERNIER REPAS MANGÉ" + la date d'aujourd'hui (\(todayISO)) pour identifier EXACTEMENT quel document / quelle semaine est la bonne et calibrer les vraies dates calendaires de chaque jour (YYYY-MM-DD).
-        2. Ne fabrique JAMAIS de plats fictifs s'il n'y a aucune donnée réelle sur le menu : préfère renvoyer un tableau "jours" vide avec une explication honnête dans "explication_adaptation".
-        3. Indique "correspond_dernier_repas": true sur le jour qui correspond au dernier repas mangé si tu le retrouves dans les menus.
+        MISSION DE RECHERCHE EXACTE ET D'ADAPTATION :
+        1. Plusieurs lycées ou collèges d'un même secteur (ex. même code postal / commune / cuisine centrale) publient souvent EXACTEMENT le même menu, ou l'un d'eux publie en public le PDF/image que l'établissement principal ne montre pas.
+        2. Compare TOUS les documents ci-dessous (HTML, PDFs et textes OCR extraits des PDF scannés / captures). Si un "DERNIER REPAS MANGÉ" est indiqué par l'élève, cherche EXACTEMENT le même menu dans lequel figure ce repas (ou la même grille/semaine) parmi l'établissement cible et les lycées/collèges du même endroit.
+        3. RÈGLE STRICTE : Ne mélange JAMAIS les plats de deux établissements ayant des menus différents ! Sélectionne l'unique menu exact correspondant au dernier repas (ou à la semaine courante autour de \(todayISO) si le dernier repas n'est pas précisé), indique dans "etablissement_source" quel lycée, collège ou cuisine centrale du secteur a fourni exactement ce menu, et explique-le dans "explication_adaptation".
+        4. Ne fabrique JAMAIS de plats fictifs s'il n'y a aucune donnée réelle : préfère renvoyer un tableau "jours" vide avec une explication honnête dans "explication_adaptation".
+        5. Indique "correspond_dernier_repas": true sur le jour qui correspond au dernier repas mangé si tu le retrouves dans le menu retenu.
 
         RÉPONDS UNIQUEMENT AVEC UN OBJET JSON VALIDE (sans texte hors JSON) AU FORMAT EXACT :
         {
-          "etablissement": "Nom",
+          "etablissement": "Nom de l'établissement ou secteur demandé",
+          "etablissement_source": "Nom exact du lycée / collège / cuisine centrale qui a fourni ce menu identique",
           "source_titre": "Titre du PDF ou de la page utilisée",
           "source_url": "URL ou null",
-          "periode": "ex: Semaine du 1 au 5 décembre 2026",
-          "explication_adaptation": "Courte explication montrant comment tu as trouvé et calé le bon menu avec les dates",
+          "periode": "ex: Semaine du 30 novembre au 4 décembre 2026",
+          "explication_adaptation": "Courte explication précisant dans quel lycée/collège du même secteur tu as trouvé exactement le même menu et comment les dates ont été calées",
           "jours": [
             {
               "date_iso": "YYYY-MM-DD",
@@ -294,7 +332,7 @@ enum CantineAIService {
           ]
         }
 
-        DOCUMENTS COLLECTÉS :
+        DOCUMENTS COLLECTÉS DANS LE SECTEUR :
         \(docsPart)
         """
     }
@@ -447,6 +485,7 @@ enum CantineAIService {
         _ rawText: String,
         fallbackSchoolName: String,
         lastMealReference: String?,
+        exploredSchoolsCount: Int?,
         documents: [CantineExtractedDocument]
     ) throws -> CantineMenuResult {
         let jsonString = extractCleanJSONObject(from: rawText)
@@ -479,6 +518,7 @@ enum CantineAIService {
 
         let defaultSourceTitle = documents.first?.title ?? "Recherche IA"
         let defaultSourceURL = documents.compactMap(\.sourceURLString).first
+        let defaultMatchedSchool = cleanOptional(decoded.matchedViaSchool) ?? documents.first?.sourceSchoolName
 
         return CantineMenuResult(
             schoolName: cleanOptional(decoded.schoolName) ?? fallbackSchoolName,
@@ -487,6 +527,8 @@ enum CantineAIService {
             weekSummary: cleanOptional(decoded.weekSummary),
             lastMealReference: cleanOptional(lastMealReference),
             aiExplanation: cleanOptional(decoded.explanation),
+            matchedViaSchool: defaultMatchedSchool,
+            exploredSchoolsCount: exploredSchoolsCount,
             days: mappedDays,
             updatedAt: Date()
         )
@@ -528,5 +570,12 @@ enum CantineAIService {
             return String(raw.prefix(160))
         }
         return "Réponse invalide"
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
