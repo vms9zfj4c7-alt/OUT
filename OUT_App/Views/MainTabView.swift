@@ -7,6 +7,7 @@ struct MainTabView: View {
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     @ObservedObject var calendarViewModel: CalendarViewModel
+    @ObservedObject var cantineViewModel: CantineViewModel
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
     @State private var openCalendarRequested = false
@@ -26,6 +27,7 @@ struct MainTabView: View {
                 localNetworkManager: localNetworkManager,
                 widgetCenterStore: widgetCenterStore,
                 calendarViewModel: calendarViewModel,
+                cantineViewModel: cantineViewModel,
                 openCalendarRequested: $openCalendarRequested,
                 onOpenTab: switchTab(to:)
             )

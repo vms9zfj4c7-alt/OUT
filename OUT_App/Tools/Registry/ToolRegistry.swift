@@ -12,6 +12,7 @@ enum OUTToolID: String, CaseIterable, Identifiable {
     case ftpClient
     case localFiles
     case calendar
+    case cantine
     case networkProbe
 
     var id: String { rawValue }
@@ -52,6 +53,14 @@ enum ToolRegistry {
             title: "Calendrier & Services",
             subtitle: "Pronote, Mon Bureau Numérique, flux iCal (.ics) et Calendrier iPhone",
             accentColor: .red,
+            targetTab: nil
+        ),
+        OUTToolDescriptor(
+            id: .cantine,
+            symbolName: "fork.knife",
+            title: "Cantine IA",
+            subtitle: "Recherche lycée, menus PDF/ENT par IA, calibration au dernier repas",
+            accentColor: .orange,
             targetTab: nil
         ),
         OUTToolDescriptor(

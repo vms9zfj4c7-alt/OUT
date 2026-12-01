@@ -152,6 +152,7 @@ struct OUTActivityEventItem: Identifiable, Codable, Equatable, Hashable {
         case vault
         case liveActivityTest
         case calendar
+        case cantine
     }
 
     enum Status: String, Codable, Hashable {
@@ -218,6 +219,8 @@ struct OUTActivityEventItem: Identifiable, Codable, Equatable, Hashable {
                 return "iphone.gen3"
             case .calendar:
                 return "calendar"
+            case .cantine:
+                return "fork.knife"
             }
         }
     }

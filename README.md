@@ -39,12 +39,16 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
   - Connexion native au calendrier du téléphone via `EventKit` (`PhoneCalendarService`, permissions `NSCalendarsUsageDescription` et `NSCalendarsFullAccessUsageDescription`) : lecture filtrée des calendriers Apple/iCloud/Gmail, ajout d'événements, et synchronisation bidirectionnelle sans doublon des emplois du temps externes vers l'app Calendrier d'Apple (`OUT - <Service>`).
   - Intelligence emploi du temps (`CalendarIntelligenceEngine`) : fusion/déduplication automatique des doublons inter-sources (Pronote, MBN, Calendrier iPhone), détection des conflits horaires, détection automatique des absences professeurs / cours annulés / changements de salle (`CalendarStatusClassifier`), vérification interactive de plages horaires (`CalendarTimeRangeCheckerSheet`), et actions Raccourcis iOS `AppIntents` (`CheckHasClassIntent` booléen Oui/Non, `AnalyzeScheduleIntent` avec entité structurée, `CheckAbsentTeachersIntent`) dans `OUTShortcuts.swift`.
   - Intégration directe avec `OUTWidgetCenterStore` pour afficher les prochains cours et événements dans le widget personnalisable **Agenda et cours** (`OUTActivityWidgetKind.calendarUpcoming`).
+- **Cantine IA (`OUT_App/Tools/Cantine/`)** :
+  - Configuration d'API IA personnalisée (`CantineAIProvider` : Google Gemini avec recherche Google Search / PDF multimodal, OpenAI, Groq, Mistral AI ou API compatible OpenAI/Ollama), clé API chiffrée dans le Trousseau iOS (`CantineKeychainStore`).
+  - Suggestions automatiques de lycées et collèges via l'annuaire officiel `data.education.gouv.fr` (`SchoolDirectoryService`), recherche web/MBN/PDF automatisée (`CantineDocumentScraper` + `PDFKit` texte & vision pour PDF scannés, import PDF ou photo locale).
+  - Adaptation intelligente demandant le **dernier repas mangé** (`LastMealQuestionSheet`) pour retrouver la bonne semaine / le bon PDF et afficher les menus calibrés par date (`CantineToolView`).
 
 ---
 
 ## 2. Arborescence des fichiers
 
-- `project.yml` : configuration XcodeGen (`OUT` iOS `16.0` + extension `OUTLiveActivity` iOS `16.2`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`, `AppIntents`, `ActivityKit`, `WidgetKit`, `EventKit`).
+- `project.yml` : configuration XcodeGen (`OUT` iOS `16.0` + extension `OUTLiveActivity` iOS `16.2`, `SWIFT_VERSION: 5.0`, `TARGETED_DEVICE_FAMILY: "1,2"`, frameworks `Network`, `QuickLook`, `PhotosUI`, `UniformTypeIdentifiers`, `AppIntents`, `ActivityKit`, `WidgetKit`, `EventKit`, `PDFKit`).
 - `.github/workflows/build-ipa.yml` : workflow CI macOS (`xcodegen generate`, `xcodebuild` Release sans signature, empaquetage `OUT-unsigned.ipa`, publication Release `latest`).
 - `OUT_Shared/` : code partagé entre l'app et l'extension (`FTPTransferActivityAttributes.swift`, `OUTWidgetSharedModels.swift`).
 - `OUT_LiveActivity/` : extension WidgetKit (`OUTTransferLiveActivity.swift`, `OUTHomeActivityWidget.swift`).

@@ -7,6 +7,7 @@ struct OutilsHomeView: View {
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     @ObservedObject var calendarViewModel: CalendarViewModel
+    @ObservedObject var cantineViewModel: CantineViewModel
     @Binding var openCalendarRequested: Bool
     let onOpenTab: (OUTTab) -> Void
 
@@ -291,6 +292,8 @@ struct OutilsHomeView: View {
         switch id {
         case .calendar:
             CalendarToolView(viewModel: calendarViewModel)
+        case .cantine:
+            CantineToolView(viewModel: cantineViewModel)
         case .networkProbe:
             NetworkProbeView(
                 initialHost: ftpViewModel.host,
@@ -313,6 +316,14 @@ struct OutilsHomeView: View {
                 return "\(todayCount) aujourd'hui"
             }
             return calendarViewModel.services.isEmpty ? "Services" : "\(calendarViewModel.services.count) service(s)"
+        case .cantine:
+            if let todayPlat = cantineViewModel.todayMenu?.mainCourse {
+                return todayPlat
+            }
+            if let school = cantineViewModel.selectedSchool {
+                return school.city.isEmpty ? school.name : school.city
+            }
+            return cantineViewModel.hasConfiguredAPIKey ? "Prêt" : "Config IA"
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         }

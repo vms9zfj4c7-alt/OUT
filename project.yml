@@ -43,6 +43,7 @@ targets:
       - sdk: ActivityKit.framework
         weak: true
       - sdk: EventKit.framework
+      - sdk: PDFKit.framework
     info:
       path: Config/Info.plist
       properties:
