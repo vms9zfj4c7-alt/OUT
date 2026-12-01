@@ -562,7 +562,8 @@ final class CalendarViewModel: ObservableObject {
         guard let idx = services.firstIndex(where: { $0.id == serviceID }) else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        await performRefresh(at: idx, syncIfNeeded: services[idx].syncToPhoneCalendar)
+        let syncIfNeeded = services[idx].syncToPhoneCalendar
+        await performRefresh(at: idx, syncIfNeeded: syncIfNeeded)
         syncWidgetSummary()
     }
 

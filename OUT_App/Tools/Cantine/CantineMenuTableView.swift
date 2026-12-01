@@ -313,7 +313,8 @@ struct CantineMenuTableView: View {
                         } label: {
                             dayHeaderCell(col, width: dayWidth)
                                 .background(rowHeightReporter(row: 0))
-                                .frame(width: dayWidth, minHeight: rowHeights[0], alignment: .topLeading)
+                                .frame(width: dayWidth, alignment: .topLeading)
+                                .frame(minHeight: rowHeights[0], alignment: .topLeading)
                                 .background(
                                     col.day.isToday
                                         ? Color.orange.opacity(0.10)
@@ -339,7 +340,8 @@ struct CantineMenuTableView: View {
                             } label: {
                                 dishCell(day: col.day, category: category, width: dayWidth)
                                     .background(rowHeightReporter(row: rowIndex))
-                                    .frame(width: dayWidth, minHeight: rowHeights[rowIndex], alignment: .topLeading)
+                                    .frame(width: dayWidth, alignment: .topLeading)
+                                    .frame(minHeight: rowHeights[rowIndex], alignment: .topLeading)
                                     .background(category == .mainCourse ? Color.orange.opacity(0.035) : Color.clear)
                                     .contentShape(Rectangle())
                             }

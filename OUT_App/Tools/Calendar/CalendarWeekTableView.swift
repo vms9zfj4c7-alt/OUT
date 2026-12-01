@@ -497,7 +497,7 @@ struct CalendarWeekTableView: View {
                 Text("Jour")
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, height: allDayStripHeight)
+                    .frame(width: timeColumnWidth, height: allDayStripHeight)
                     .overlay(alignment: .bottom) {
                         Divider().opacity(0.45)
                     }
@@ -513,7 +513,7 @@ struct CalendarWeekTableView: View {
                         .offset(y: CGFloat(offset) * hourHeight + (offset == 0 ? 2 : -6))
                 }
             }
-            .frame(maxWidth: .infinity, height: hourlyGridHeight, alignment: .topTrailing)
+            .frame(width: timeColumnWidth, height: hourlyGridHeight, alignment: .topTrailing)
         }
         .overlay(alignment: .trailing) {
             Rectangle()
