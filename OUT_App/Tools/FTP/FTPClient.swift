@@ -198,38 +198,167 @@ private final class FTPDataSocket: @unchecked Sendable {
         return sockFD
     }
 
+    struct FastConnectResult: @unchecked Sendable {
+        let socket: FTPDataSocket
+        let candidateIndex: Int
+    }
+
+    private final class HappyEyeballsRaceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<FastConnectResult, Error>?
+        private var finishedCount = 0
+        private let totalCount: Int
+        private var hasWinner = false
+        private var secondStarted = false
+        private var staggerWork: DispatchWorkItem?
+        private var lastError: Error = FTPError.connectionTimeout
+
+        init(totalCount: Int, continuation: CheckedContinuation<FastConnectResult, Error>) {
+            self.totalCount = totalCount
+            self.continuation = continuation
+        }
+
+        var isSettled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return hasWinner || continuation == nil
+        }
+
+        func markSecondStarted() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !secondStarted && !hasWinner else { return false }
+            secondStarted = true
+            return true
+        }
+
+        func setStaggerWork(_ work: DispatchWorkItem) {
+            lock.lock()
+            staggerWork = work
+            lock.unlock()
+        }
+
+        func win(socket: FTPDataSocket, candidateIndex: Int) {
+            lock.lock()
+            hasWinner = true
+            let stagger = staggerWork
+            staggerWork = nil
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            stagger?.cancel()
+            if let cont {
+                cont.resume(returning: FastConnectResult(socket: socket, candidateIndex: candidateIndex))
+            } else {
+                _ = Darwin.close(socket.takeDescriptorIfUnclaimed())
+            }
+        }
+
+        func fail(error: Error, triggerSecondNow: (() -> Void)? = nil) {
+            lock.lock()
+            if !hasWinner {
+                if case FTPError.transferCancelled = lastError {
+                    // Conserve la priorité à l'annulation utilisateur
+                } else {
+                    lastError = error
+                }
+            }
+            finishedCount += 1
+            let shouldStartSecond = !secondStarted && !hasWinner && totalCount > 1
+            let stagger = shouldStartSecond ? staggerWork : nil
+            if shouldStartSecond {
+                staggerWork = nil
+                secondStarted = true
+            }
+            let shouldCompleteFailure = !hasWinner && finishedCount >= totalCount
+            let cont = shouldCompleteFailure ? continuation : nil
+            if shouldCompleteFailure {
+                continuation = nil
+            }
+            let errToThrow = lastError
+            lock.unlock()
+
+            stagger?.cancel()
+            if shouldStartSecond {
+                triggerSecondNow?()
+            }
+            cont?.resume(throwing: errToThrow)
+        }
+    }
+
+    private func takeDescriptorIfUnclaimed() -> Int32 {
+        stateLock.lock()
+        let fd = sockFD
+        sockFD = -1
+        stateLock.unlock()
+        return fd
+    }
+
     static func connectFirst(
         candidates: [(host: String, port: UInt16)],
         cancellationToken: FTPTransferCancellationToken
-    ) async throws -> FTPDataSocket {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var lastError: Error = FTPError.connectionTimeout
-                for (index, target) in candidates.enumerated() {
-                    if cancellationToken.isCancelled {
-                        continuation.resume(throwing: FTPError.transferCancelled)
-                        return
+    ) async throws -> FastConnectResult {
+        guard !candidates.isEmpty else {
+            throw FTPError.connectionTimeout
+        }
+        if candidates.count == 1 {
+            let target = candidates[0]
+            return try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let sock = try Self.openConnectedSocket(
+                            host: target.host,
+                            port: target.port,
+                            timeout: 7.0,
+                            shouldAbort: { cancellationToken.isCancelled }
+                        )
+                        continuation.resume(returning: FastConnectResult(socket: sock, candidateIndex: 0))
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    let timeout: TimeInterval = (candidates.count > 1 && index == 0) ? 4.5 : 10.0
+                }
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue.global(qos: .userInitiated)
+            let box = HappyEyeballsRaceBox(totalCount: 2, continuation: continuation)
+
+            let attempt: @Sendable (Int, TimeInterval, (@Sendable () -> Void)?) -> Void = { index, timeout, onFailFallback in
+                let target = candidates[index]
+                queue.async {
                     do {
                         let sock = try Self.openConnectedSocket(
                             host: target.host,
                             port: target.port,
                             timeout: timeout,
-                            cancellationToken: cancellationToken
+                            shouldAbort: { cancellationToken.isCancelled || box.isSettled }
                         )
-                        continuation.resume(returning: sock)
-                        return
-                    } catch {
-                        lastError = error
-                        if case FTPError.transferCancelled = error {
-                            continuation.resume(throwing: error)
-                            return
+                        if cancellationToken.isCancelled {
+                            _ = Darwin.close(sock.takeDescriptorIfUnclaimed())
+                            box.fail(error: FTPError.transferCancelled)
+                        } else {
+                            box.win(socket: sock, candidateIndex: index)
                         }
+                    } catch {
+                        box.fail(error: error, triggerSecondNow: onFailFallback)
                     }
                 }
-                continuation.resume(throwing: lastError)
             }
+
+            let launchFallback: @Sendable () -> Void = {
+                attempt(1, 7.0, nil)
+            }
+
+            // Démarre le candidat principal immédiatement, puis lance le repli après 180 ms (Happy Eyeballs)
+            attempt(0, 5.0, launchFallback)
+            let stagger = DispatchWorkItem {
+                if box.markSecondStarted() {
+                    launchFallback()
+                }
+            }
+            box.setStaggerWork(stagger)
+            queue.asyncAfter(deadline: .now() + 0.18, execute: stagger)
         }
     }
 
@@ -237,7 +366,7 @@ private final class FTPDataSocket: @unchecked Sendable {
         host: String,
         port: UInt16,
         timeout: TimeInterval,
-        cancellationToken: FTPTransferCancellationToken
+        shouldAbort: () -> Bool
     ) throws -> FTPDataSocket {
         var v4 = in_addr()
         var v6 = in6_addr()
@@ -265,7 +394,7 @@ private final class FTPDataSocket: @unchecked Sendable {
         var cursor: UnsafeMutablePointer<addrinfo>? = firstInfo
 
         while let info = cursor {
-            if cancellationToken.isCancelled {
+            if shouldAbort() {
                 throw FTPError.transferCancelled
             }
 
@@ -290,7 +419,7 @@ private final class FTPDataSocket: @unchecked Sendable {
                 let deadline = CFAbsoluteTimeGetCurrent() + timeout
                 var connected = false
                 while !connected {
-                    if cancellationToken.isCancelled {
+                    if shouldAbort() {
                         _ = Darwin.close(fd)
                         throw FTPError.transferCancelled
                     }
@@ -300,7 +429,7 @@ private final class FTPDataSocket: @unchecked Sendable {
                         break
                     }
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    let stepMs = min(100, remainingMs)
+                    let stepMs = min(40, remainingMs)
                     let pollRet = Darwin.poll(&pfd, 1, stepMs)
                     if pollRet > 0 {
                         var soErr: Int32 = 0
@@ -1142,12 +1271,22 @@ actor FTPClient {
     private var controlRxBuffer = Data()
     private var activeProfile: FTPServerProfile?
     private var supportsMLSD: Bool = false
+    private var preferEPSVForPassive: Bool = false
+    private var preferControlHostForPassiveSession: Bool = false
     private var currentRemotePath: String = "/"
 
     private let onLog: @MainActor @Sendable (FTPLogEntry.Direction, String) -> Void
 
     init(onLog: @escaping @MainActor @Sendable (FTPLogEntry.Direction, String) -> Void) {
         self.onLog = onLog
+    }
+
+    private static func isNumericIPAddress(_ host: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return host.withCString { cstr in
+            Darwin.inet_pton(AF_INET, cstr, &v4) == 1 || Darwin.inet_pton(AF_INET6, cstr, &v6) == 1
+        }
     }
 
     // MARK: - Connexion & Session
@@ -1161,11 +1300,14 @@ actor FTPClient {
 
         log(.info, "Connexion vers \(cleanHost):\(profile.port)...")
 
-        let conn = try await openTCPConnection(host: cleanHost, port: profile.port, timeout: 14.0, isDataChannel: false)
+        let connectTimeout: TimeInterval = Self.isNumericIPAddress(cleanHost) ? 8.0 : 14.0
+        let conn = try await openTCPConnection(host: cleanHost, port: profile.port, timeout: connectTimeout, isDataChannel: false)
         self.controlConnection = conn
         self.activeProfile = profile
         self.controlRxBuffer.removeAll(keepingCapacity: true)
         self.supportsMLSD = false
+        self.preferEPSVForPassive = false
+        self.preferControlHostForPassiveSession = profile.forceControlHostForPassive
 
         let greeting = try await readReply()
         guard greeting.code == 220 else {
@@ -1197,10 +1339,25 @@ actor FTPClient {
             throw FTPError.serverError(typeReply.code, typeReply.message)
         }
 
-        // Dossier initial (uniquement si un sous-dossier spécifique est demandé)
+        // Dossier initial : évite un aller-retour PWD superflu si CWD confirme déjà un chemin absolu
         let requestedInitial = profile.initialPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !requestedInitial.isEmpty && requestedInitial != "." && requestedInitial != "/" {
-            _ = try? await sendCommand("CWD \(requestedInitial)")
+            if let cwdReply = try? await sendCommand("CWD \(requestedInitial)"),
+               cwdReply.isPositiveCompletion {
+                if let embedded = parsePWDPath(from: cwdReply.message) {
+                    currentRemotePath = FTPListingParser.normalizePath(embedded)
+                } else if requestedInitial.hasPrefix("/") {
+                    currentRemotePath = FTPListingParser.normalizePath(requestedInitial)
+                } else if let pwdReply = try? await sendCommand("PWD"),
+                          pwdReply.code == 257,
+                          let extracted = parsePWDPath(from: pwdReply.message) {
+                    currentRemotePath = FTPListingParser.normalizePath(extracted)
+                } else {
+                    currentRemotePath = FTPListingParser.normalizePath(requestedInitial)
+                }
+                log(.info, "Session FTP ouverte dans \(currentRemotePath)")
+                return currentRemotePath
+            }
         }
 
         if let pwdReply = try? await sendCommand("PWD"),
@@ -1221,6 +1378,8 @@ actor FTPClient {
         controlRxBuffer.removeAll(keepingCapacity: true)
         activeProfile = nil
         supportsMLSD = false
+        preferEPSVForPassive = false
+        preferControlHostForPassiveSession = false
         currentRemotePath = "/"
     }
 
@@ -1420,8 +1579,7 @@ actor FTPClient {
         }
         let totalSize = queriedSize
 
-        let candidates = try await resolvePassiveEndpoints()
-        if let fastSocket = try? await FTPDataSocket.connectFirst(candidates: candidates, cancellationToken: cancellationToken) {
+        if let fastSocket = try await openFastDataSocket(cancellationToken: cancellationToken) {
             fastSocket.attach(to: cancellationToken)
             defer {
                 fastSocket.detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
@@ -1529,8 +1687,7 @@ actor FTPClient {
         cancellationToken: FTPTransferCancellationToken,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        let candidates = try await resolvePassiveEndpoints()
-        if let fastSocket = try? await FTPDataSocket.connectFirst(candidates: candidates, cancellationToken: cancellationToken) {
+        if let fastSocket = try await openFastDataSocket(cancellationToken: cancellationToken) {
             fastSocket.attach(to: cancellationToken)
             defer {
                 fastSocket.detachAndClose(gracefulWriteShutdown: false, cancellationToken: cancellationToken)
@@ -1613,10 +1770,9 @@ actor FTPClient {
     }
 
     private func fetchRawListingData(command: String) async throws -> Data {
-        let candidates = try await resolvePassiveEndpoints()
         let listingToken = FTPTransferCancellationToken()
 
-        if let fastSocket = try? await FTPDataSocket.connectFirst(candidates: candidates, cancellationToken: listingToken) {
+        if let fastSocket = try await openFastDataSocket(cancellationToken: listingToken) {
             fastSocket.attach(to: listingToken)
             defer {
                 fastSocket.detachAndClose(gracefulWriteShutdown: false, cancellationToken: listingToken)
@@ -1669,21 +1825,55 @@ actor FTPClient {
         return rawData
     }
 
+    private func openFastDataSocket(cancellationToken: FTPTransferCancellationToken) async throws -> FTPDataSocket? {
+        let candidates = try await resolvePassiveEndpoints()
+        do {
+            let fast = try await FTPDataSocket.connectFirst(candidates: candidates, cancellationToken: cancellationToken)
+            if fast.candidateIndex > 0 && !preferControlHostForPassiveSession {
+                preferControlHostForPassiveSession = true
+                if let host = activeProfile?.host {
+                    log(.info, "Repli passif optimisé mémorisé sur \(host) pour la session.")
+                }
+            }
+            return fast.socket
+        } catch let ftpErr as FTPError {
+            switch ftpErr {
+            case .transferCancelled, .connectionRefused:
+                throw ftpErr
+            default:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
     private func resolvePassiveEndpoints() async throws -> [(host: String, port: UInt16)] {
         guard let profile = activeProfile else { throw FTPError.notConnected }
         let controlHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if preferEPSVForPassive {
+            let epsvReply = try await sendCommand("EPSV")
+            if epsvReply.code == 229, let port = parseEPSVPort(epsvReply.message) {
+                return [(controlHost, port)]
+            }
+            preferEPSVForPassive = false
+        }
+
         let pasvReply = try await sendCommand("PASV")
-        if pasvReply.code == 227, let parsed = parsePASVResponse(pasvReply.message, controlHost: controlHost, forceControlHost: profile.forceControlHostForPassive) {
+        let useControl = preferControlHostForPassiveSession || profile.forceControlHostForPassive
+        if pasvReply.code == 227,
+           let parsed = parsePASVResponse(pasvReply.message, controlHost: controlHost, forceControlHost: useControl) {
             if parsed.host != controlHost {
                 return [(parsed.host, parsed.port), (controlHost, parsed.port)]
             }
             return [(parsed.host, parsed.port)]
         }
 
-        // Repli IPv6 / serveurs modernes : EPSV
+        // Repli IPv6 / serveurs modernes : EPSV (mémorisé pour les prochains transferts)
         let epsvReply = try await sendCommand("EPSV")
         if epsvReply.code == 229, let port = parseEPSVPort(epsvReply.message) {
+            preferEPSVForPassive = true
             return [(controlHost, port)]
         }
 
@@ -1694,9 +1884,13 @@ actor FTPClient {
         let candidates = try await resolvePassiveEndpoints()
         var lastError: Error = FTPError.connectionTimeout
         for (index, target) in candidates.enumerated() {
-            let timeout: TimeInterval = (candidates.count > 1 && index == 0) ? 4.5 : 10.0
+            let timeout: TimeInterval = (candidates.count > 1 && index == 0) ? 3.5 : 8.0
             do {
-                return try await openTCPConnection(host: target.host, port: target.port, timeout: timeout, isDataChannel: true, queue: queue)
+                let conn = try await openTCPConnection(host: target.host, port: target.port, timeout: timeout, isDataChannel: true, queue: queue)
+                if index > 0 && !preferControlHostForPassiveSession {
+                    preferControlHostForPassiveSession = true
+                }
+                return conn
             } catch {
                 lastError = error
                 if candidates.count > 1 && index == 0 {
@@ -1722,7 +1916,7 @@ actor FTPClient {
         tcpOptions.noDelay = true
         tcpOptions.disableECN = true
         tcpOptions.disableAckStretching = isDataChannel
-        tcpOptions.connectionTimeout = max(6, Int(timeout))
+        tcpOptions.connectionTimeout = max(2, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = false
         params.preferNoProxies = true
@@ -1786,7 +1980,8 @@ actor FTPClient {
                             oneShot.resume(throwing: mapped)
                         }
                         stateBox.setFastFail(work)
-                        queue.asyncAfter(deadline: .now() + 2.2, execute: work)
+                        let delay: TimeInterval = (NetworkDiagnostics.posixErrorCode(from: error) == 61) ? 0.35 : 1.0
+                        queue.asyncAfter(deadline: .now() + delay, execute: work)
                     }
                 case .failed(let error):
                     timeoutItem.cancel()

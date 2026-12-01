@@ -290,9 +290,12 @@ enum NetworkDiagnostics {
         let queue = DispatchQueue(label: "com.out.app.probe.\(UUID().uuidString)")
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
-        tcpOptions.connectionTimeout = max(3, Int(timeout))
+        tcpOptions.disableECN = true
+        tcpOptions.connectionTimeout = max(2, Int(timeout))
         let params = NWParameters(tls: nil, tcp: tcpOptions)
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
+        params.preferNoProxies = true
+        params.serviceClass = .responsiveData
         let conn = NWConnection(host: NWEndpoint.Host(cleanHost), port: nwPort, using: params)
 
         final class ProbeBox: @unchecked Sendable {
@@ -380,7 +383,8 @@ enum NetworkDiagnostics {
                             box.finish(.unreachable(Self.describe(error: err, host: cleanHost, port: port)))
                         }
                         box.setFast(work)
-                        queue.asyncAfter(deadline: .now() + 1.8, execute: work)
+                        let delay: TimeInterval = (code == 61) ? 0.35 : 0.95
+                        queue.asyncAfter(deadline: .now() + delay, execute: work)
                     }
                 case .failed(let err):
                     timeoutWork.cancel()

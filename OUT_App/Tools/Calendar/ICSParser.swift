@@ -29,9 +29,19 @@ enum ICSParserError: LocalizedError {
 
 /// Parseur RFC 5545 léger pour flux `.ics` Pronote, Mon Bureau Numérique, ENT et agendas standards.
 enum ICSParser {
+    private static let fastSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        config.httpMaximumConnectionsPerHost = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     static func fetchAndParse(from url: URL, source: CalendarEventSource) async throws -> [CalendarUnifiedEvent] {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 12
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("text/calendar, text/plain, */*", forHTTPHeaderField: "Accept")
         request.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
@@ -39,7 +49,7 @@ enum ICSParser {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await fastSession.data(for: request)
         } catch {
             throw ICSParserError.networkFailed(error.localizedDescription)
         }
@@ -235,6 +245,52 @@ enum ICSParser {
         return out
     }
 
+    private static let gregorianBase: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.locale = Locale(identifier: "en_US_POSIX")
+        return c
+    }()
+
+    private final class TimeZoneCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calendarsByTZID: [String: Calendar] = [:]
+        private var utcCalendar: Calendar = {
+            var c = Calendar(identifier: .gregorian)
+            c.locale = Locale(identifier: "en_US_POSIX")
+            c.timeZone = TimeZone(secondsFromGMT: 0) ?? TimeZone(abbreviation: "UTC") ?? .current
+            return c
+        }()
+        private var localCalendar: Calendar = {
+            var c = Calendar(identifier: .gregorian)
+            c.locale = Locale(identifier: "en_US_POSIX")
+            c.timeZone = .current
+            return c
+        }()
+
+        func calendar(isUTC: Bool, tzid: String?) -> Calendar {
+            if isUTC { return utcCalendar }
+            guard let tzid, !tzid.isEmpty else { return localCalendar }
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = calendarsByTZID[tzid] {
+                return cached
+            }
+            var c = ICSParser.gregorianBase
+            if let exact = TimeZone(identifier: tzid) {
+                c.timeZone = exact
+            } else if tzid.localizedCaseInsensitiveContains("paris") {
+                c.timeZone = TimeZone(identifier: "Europe/Paris") ?? .current
+            } else {
+                c.timeZone = .current
+            }
+            calendarsByTZID[tzid] = c
+            return c
+        }
+    }
+
+    private static let tzCache = TimeZoneCacheBox()
+
     private static func parseICSDate(value: String, params: [String]) -> (date: Date, isAllDay: Bool)? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         var tzid: String?
@@ -250,42 +306,62 @@ enum ICSParser {
             }
         }
 
-        if isValueDate || (trimmed.count == 8 && trimmed.allSatisfy(\.isNumber)) {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US_POSIX")
-            f.timeZone = .current
-            f.dateFormat = "yyyyMMdd"
-            guard let d = f.date(from: trimmed) else { return nil }
+        let bytes = Array(trimmed.utf8)
+        guard bytes.count >= 8 else { return nil }
+        guard let year = asciiDigits(bytes, start: 0, count: 4),
+              let month = asciiDigits(bytes, start: 4, count: 2),
+              let day = asciiDigits(bytes, start: 6, count: 2) else {
+            return nil
+        }
+
+        if isValueDate || bytes.count == 8 {
+            let cal = tzCache.calendar(isUTC: false, tzid: nil)
+            var comps = DateComponents()
+            comps.year = year
+            comps.month = month
+            comps.day = day
+            comps.hour = 0
+            comps.minute = 0
+            comps.second = 0
+            guard let d = cal.date(from: comps) else { return nil }
             return (d, true)
         }
 
-        if trimmed.hasSuffix("Z") {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US_POSIX")
-            f.timeZone = TimeZone(secondsFromGMT: 0)
-            f.dateFormat = trimmed.count >= 16 ? "yyyyMMdd'T'HHmmss'Z'" : "yyyyMMdd'T'HHmm'Z'"
-            guard let d = f.date(from: trimmed) else { return nil }
-            return (d, false)
+        guard bytes.count >= 13, bytes[8] == 0x54 /* 'T' */,
+              let hour = asciiDigits(bytes, start: 9, count: 2),
+              let minute = asciiDigits(bytes, start: 11, count: 2) else {
+            return nil
         }
 
-        let cleanZone: TimeZone = {
-            if let tzid {
-                if let exact = TimeZone(identifier: tzid) {
-                    return exact
-                }
-                if tzid.localizedCaseInsensitiveContains("paris") {
-                    return TimeZone(identifier: "Europe/Paris") ?? .current
-                }
-            }
-            return .current
-        }()
+        let second: Int
+        if bytes.count >= 15, let sec = asciiDigits(bytes, start: 13, count: 2) {
+            second = sec
+        } else {
+            second = 0
+        }
 
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = cleanZone
-        f.dateFormat = trimmed.count >= 15 ? "yyyyMMdd'T'HHmmss" : "yyyyMMdd'T'HHmm"
-        guard let d = f.date(from: trimmed) else { return nil }
+        let isUTC = (bytes.last == 0x5A /* 'Z' */)
+        let cal = tzCache.calendar(isUTC: isUTC, tzid: tzid)
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        guard let d = cal.date(from: comps) else { return nil }
         return (d, false)
+    }
+
+    private static func asciiDigits(_ bytes: [UInt8], start: Int, count: Int) -> Int? {
+        guard start + count <= bytes.count else { return nil }
+        var value = 0
+        for idx in start..<(start + count) {
+            let b = bytes[idx]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            value = value * 10 + Int(b - 0x30)
+        }
+        return value
     }
 
     private static func parseDuration(_ raw: String) -> TimeInterval? {

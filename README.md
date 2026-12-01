@@ -12,7 +12,7 @@ L'application compile en `.ipa` non signé sur GitHub Actions (`macos-latest`) e
 - **Client FTP (`OUT_App/Tools/FTP/`)** :
   - Connexion TCP directe (`Network.framework`) par IP / hôte, port (`21` par défaut, raccourcis `21` / `1337`), identifiant, mot de passe (avec bouton afficher/masquer) et favoris sauvegardés dans `UserDefaults`.
   - Options avancées repliables : dossier initial, nom du favori, forçage IP hôte en mode passif (`NAT`) + repli automatique sur l'IP de contrôle si l'IP `PASV` échoue.
-  - Handshake allégé (`USER` -> `PASS` -> `TYPE I` -> `PWD`) et reconnexion automatique transparente si le serveur ferme la session après inactivité.
+  - Handshake allégé (`USER` -> `PASS` -> `TYPE I` -> `CWD`, sans `PWD` superflu), reconnexion automatique transparente si le serveur ferme la session après inactivité, course parallèle Happy Eyeballs sur le canal passif `PASV` (`180 ms` de déclenchement du repli hôte de contrôle avec mémorisation par session + mémorisation `EPSV`) et fast-fail `0,35 s` sur ports refusés.
   - Navigation dossiers (`CWD`, `Retour`, fil d'Ariane horizontal), tri (`Nom`, `Taille`, `Date`), barre de recherche `.searchable` avec portée **Dossier actuel** / **Sous-dossiers** (recherche récursive BFS bornée).
   - Transferts optimisés en streaming :
     - Envoi (`STOR`) par pipeline `FTPUploadPipeline` (`512 Ko` par bloc, jusqu'à 4 blocs en vol, `contentContext: .finalMessage`, attente du code `226` avant fermeture socket).

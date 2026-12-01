@@ -323,15 +323,94 @@ final class CalendarViewModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        var fetchedCount = 0
-        for index in services.indices where services[index].isEnabled && services[index].hasRemoteFeed {
-            await performRefresh(at: index, syncIfNeeded: syncToPhoneWhenEnabled)
-            fetchedCount += 1
+        let targetServices = services.filter { $0.isEnabled && $0.hasRemoteFeed }
+        guard !targetServices.isEmpty else {
+            refreshPhoneCalendarsAndEvents()
+            syncWidgetSummary()
+            return
         }
+
+        // Chargement simultané de tous les flux (Pronote, MBN, iCal) pour un rafraîchissement quasi instantané
+        let results: [(id: UUID, parsed: [CalendarUnifiedEvent]?, error: String?)] = await withTaskGroup(
+            of: (UUID, [CalendarUnifiedEvent]?, String?).self
+        ) { group in
+            for account in targetServices {
+                guard let url = account.normalizedHTTPURL else { continue }
+                let source = CalendarEventSource.service(
+                    serviceID: account.id,
+                    serviceName: account.name,
+                    provider: account.provider,
+                    color: account.color
+                )
+                group.addTask {
+                    do {
+                        let parsed = try await ICSParser.fetchAndParse(from: url, source: source)
+                        return (account.id, parsed, nil)
+                    } catch {
+                        return (account.id, nil, error.localizedDescription)
+                    }
+                }
+            }
+            var collected: [(UUID, [CalendarUnifiedEvent]?, String?)] = []
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        var updatedCount = 0
+        var lastErrorText: String?
+
+        for res in results {
+            guard let idx = services.firstIndex(where: { $0.id == res.id }) else { continue }
+            let account = services[idx]
+            if let parsed = res.parsed {
+                services[idx].cachedEvents = parsed
+                services[idx].lastSyncDate = Date()
+                services[idx].lastError = nil
+                updatedCount += 1
+
+                widgetCenterStore?.recordActivity(
+                    title: "Agenda actualisé : \(account.name)",
+                    subtitle: "\(parsed.count) événement(s)",
+                    category: .calendar,
+                    status: .completed
+                )
+                let upcomingAbsent = parsed.filter { $0.isCancelled && $0.endDate >= Date() }
+                if let firstAbsent = upcomingAbsent.first {
+                    widgetCenterStore?.recordActivity(
+                        title: "Absence / Annulé : \(firstAbsent.title)",
+                        subtitle: "\(firstAbsent.absenceReason ?? "Annulé") • \(firstAbsent.formattedTimeRange)",
+                        detail: upcomingAbsent.count > 1 ? "+\(upcomingAbsent.count - 1) autre(s)" : account.name,
+                        category: .calendar,
+                        status: .info
+                    )
+                }
+
+                if syncToPhoneWhenEnabled && account.syncToPhoneCalendar {
+                    syncServiceNowToPhone(account.id, silent: true)
+                }
+            } else if let errText = res.error {
+                services[idx].lastError = errText
+                lastErrorText = "\(account.name) : \(errText)"
+                widgetCenterStore?.recordActivity(
+                    title: "Échec synchro \(account.name)",
+                    subtitle: errText,
+                    category: .calendar,
+                    status: .failed
+                )
+            }
+        }
+
+        saveServices()
         refreshPhoneCalendarsAndEvents()
 
-        if fetchedCount > 0 {
-            statusNotice = "Agendas actualisés (\(fetchedCount) service(s))."
+        if updatedCount > 0 {
+            statusNotice = "Agendas actualisés (\(updatedCount) service(s))."
+            AppHaptics.success()
+        } else if let lastErrorText {
+            errorMessage = lastErrorText
+            AppHaptics.warning()
         }
         syncWidgetSummary()
     }
