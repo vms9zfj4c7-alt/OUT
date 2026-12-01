@@ -548,7 +548,7 @@ private struct OUTNetworkServerWidgetCard: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
 
-                        if localNetworkManager.snapshot.isVPNActive {
+                        if localNetworkManager.snapshot.hasActiveVPN {
                             Text("VPN")
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 5)

@@ -329,6 +329,7 @@ private struct OUTWidgetBackgroundModifier: ViewModifier {
     let surface: OUTWidgetSurfaceStyle
     @Environment(\.colorScheme) private var colorScheme
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=5.9)
         if #available(iOS 17.0, *) {

@@ -978,7 +978,7 @@ final class FTPViewModel: ObservableObject {
             isFTPConnected: isConnected,
             ftpServerLabel: explorerHostLabel,
             wifiIPv4: networkSnapshot.wifiIPv4,
-            isVPNActive: networkSnapshot.isVPNActive,
+            isVPNActive: networkSnapshot.hasActiveVPN,
             localItems: localFilesService.items,
             localTotalBytes: localFilesService.totalBytesInFolder,
             activeTask: transferState.task
