@@ -576,41 +576,70 @@ enum CantineDocumentScraper {
         }
 
         var pageTexts: [String] = []
-        let textLimit = min(pdf.pageCount, 8)
+        var hasSparseTextPage = false
+        let textLimit = min(pdf.pageCount, 10)
         for idx in 0..<textLimit {
-            if let pageStr = pdf.page(at: idx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !pageStr.isEmpty {
+            let pageStr = pdf.page(at: idx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if idx < 4 && pageStr.count < 80 {
+                hasSparseTextPage = true
+            }
+            if !pageStr.isEmpty {
                 pageTexts.append("--- Page \(idx + 1) ---\n\(pageStr)")
             }
         }
 
         let combinedText = pageTexts.joined(separator: "\n\n")
-        if combinedText.count >= 60 {
+        let lowerCombined = combinedText.lowercased()
+        let menuHints = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "menu", "entree", "entrée", "plat", "dessert"]
+        let hintCount = menuHints.reduce(0) { $0 + (lowerCombined.contains($1) ? 1 : 0) }
+        let needsVisualOCR = hasSparseTextPage || combinedText.count < 350 || hintCount < 2
+
+        if !needsVisualOCR {
+            let clippedText = String(combinedText.prefix(20_000))
             return CantineExtractedDocument(
                 title: title,
                 sourceURLString: sourceURLString,
                 isPDF: true,
-                content: .text(String(combinedText.prefix(12_000))),
+                content: .text(clippedText),
                 sourceSchoolName: sourceSchoolName,
                 sourceLocationLabel: sourceLocationLabel,
-                ocrOrExtractedText: combinedText,
+                ocrOrExtractedText: clippedText,
                 preScore: baseScore
             )
         }
 
-        // PDF scanné / Canva sans couche texte -> rendu en JPEG haute lisibilité + OCR natif Vision (fr-FR)
+        // PDF scanné / hybride / Canva -> rendu haute lisibilité + OCR natif Vision trié par lignes/colonnes (fr-FR)
         var images: [Data] = []
-        let imageLimit = min(pdf.pageCount, 3)
+        let imageLimit = min(pdf.pageCount, 4)
         for idx in 0..<imageLimit {
             guard let page = pdf.page(at: idx) else { continue }
-            let thumb = page.thumbnail(of: CGSize(width: 1250, height: 1760), for: .mediaBox)
-            if let jpeg = thumb.jpegData(compressionQuality: 0.74) {
+            let thumb = page.thumbnail(of: CGSize(width: 1650, height: 2330), for: .mediaBox)
+            if let jpeg = thumb.jpegData(compressionQuality: 0.78) {
                 images.append(jpeg)
             }
         }
-        guard !images.isEmpty else { return nil }
+        guard !images.isEmpty else {
+            guard !combinedText.isEmpty else { return nil }
+            let clippedText = String(combinedText.prefix(20_000))
+            return CantineExtractedDocument(
+                title: title,
+                sourceURLString: sourceURLString,
+                isPDF: true,
+                content: .text(clippedText),
+                sourceSchoolName: sourceSchoolName,
+                sourceLocationLabel: sourceLocationLabel,
+                ocrOrExtractedText: clippedText,
+                preScore: baseScore
+            )
+        }
 
-        let ocrText = extractOCRText(fromImageDatas: images)
+        let ocrText = extractOCRText(fromImageDatas: images) ?? ""
+        let mergedParts: [String] = [
+            combinedText.isEmpty ? nil : "--- Texte PDF ---\n\(combinedText)",
+            ocrText.isEmpty ? nil : "--- OCR Vision ---\n\(ocrText)"
+        ].compactMap { $0 }
+        let mergedText = mergedParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
         return CantineExtractedDocument(
             title: title,
             sourceURLString: sourceURLString,
@@ -618,14 +647,65 @@ enum CantineDocumentScraper {
             content: .images(images),
             sourceSchoolName: sourceSchoolName,
             sourceLocationLabel: sourceLocationLabel,
-            ocrOrExtractedText: ocrText,
+            ocrOrExtractedText: mergedText.isEmpty ? nil : String(mergedText.prefix(20_000)),
             preScore: baseScore
         )
     }
 
+    private struct OCRTextBlock {
+        let text: String
+        let midY: CGFloat
+        let minX: CGFloat
+        let height: CGFloat
+    }
+
+    private static func orderedOCRLines(from observations: [VNRecognizedTextObservation]) -> [String] {
+        let blocks: [OCRTextBlock] = observations.compactMap { obs in
+            guard let candidate = obs.topCandidates(1).first?.string
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !candidate.isEmpty else {
+                return nil
+            }
+            let box = obs.boundingBox
+            return OCRTextBlock(
+                text: candidate,
+                midY: box.midY,
+                minX: box.minX,
+                height: box.height
+            )
+        }
+        .sorted { lhs, rhs in
+            if abs(lhs.midY - rhs.midY) > 0.004 {
+                return lhs.midY > rhs.midY
+            }
+            return lhs.minX < rhs.minX
+        }
+
+        guard !blocks.isEmpty else { return [] }
+
+        var rows: [[OCRTextBlock]] = []
+        for block in blocks {
+            if var lastRow = rows.last, let anchor = lastRow.first {
+                let tolerance = max(0.012, min(anchor.height, block.height) * 0.7)
+                if abs(block.midY - anchor.midY) <= tolerance {
+                    lastRow.append(block)
+                    rows[rows.count - 1] = lastRow
+                    continue
+                }
+            }
+            rows.append([block])
+        }
+
+        return rows.map { row in
+            row.sorted { $0.minX < $1.minX }
+                .map(\.text)
+                .joined(separator: " | ")
+        }
+    }
+
     private static func extractOCRText(fromImageDatas imageDatas: [Data]) -> String? {
         var collected: [String] = []
-        for (idx, data) in imageDatas.prefix(3).enumerated() {
+        for (idx, data) in imageDatas.prefix(4).enumerated() {
             guard let uiImage = UIImage(data: data), let cgImage = uiImage.cgImage else { continue }
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
@@ -635,9 +715,7 @@ enum CantineDocumentScraper {
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
                 try handler.perform([request])
-                let lines = (request.results ?? []).compactMap { obs in
-                    obs.topCandidates(1).first?.string
-                }
+                let lines = orderedOCRLines(from: request.results ?? [])
                 if !lines.isEmpty {
                     let prefix = imageDatas.count > 1 ? "--- Page \(idx + 1) ---\n" : ""
                     collected.append(prefix + lines.joined(separator: "\n"))
@@ -647,7 +725,7 @@ enum CantineDocumentScraper {
             }
         }
         let joined = collected.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return joined.isEmpty ? nil : String(joined.prefix(12_000))
+        return joined.isEmpty ? nil : String(joined.prefix(18_000))
     }
 
     // MARK: - Scoring et détection exacte

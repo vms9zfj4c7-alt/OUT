@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Modèle précalculé du tableau hebdomadaire des menus de cantine (catégories non vides uniquement).
+/// Modèle précalculé du tableau structuré des menus de cantine.
 struct CantineMenuTableLayout: Equatable {
     enum RowCategory: String, CaseIterable, Identifiable {
         case starter
@@ -75,11 +75,29 @@ struct CantineMenuTableLayout: Equatable {
             }
             return cleaned
         }
+
+        /// Découpe proprement les choix multiples ("•", ";", retours ligne) pour éviter un bloc compact illisible.
+        func items(in day: CantineDayMenu) -> [String] {
+            guard let text = text(in: day) else { return [] }
+            let normalized = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: " • ", with: "\n")
+                .replacingOccurrences(of: "• ", with: "\n")
+                .replacingOccurrences(of: " ; ", with: "\n")
+                .replacingOccurrences(of: "; ", with: "\n")
+
+            let parts = normalized
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parts.isEmpty ? [text] : parts
+        }
     }
 
     struct DayColumn: Identifiable, Equatable {
         let id: String
         let day: CantineDayMenu
+        let shortChipTitle: String
         let headerTitle: String
         let periodLabel: String?
     }
@@ -88,10 +106,17 @@ struct CantineMenuTableLayout: Equatable {
     let visibleCategories: [RowCategory]
     let focusDayID: String?
 
-    private static let shortHeaderFormatter: DateFormatter = {
+    private static let shortChipFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "fr_FR")
-        f.dateFormat = "E d MMM"
+        f.dateFormat = "E d"
+        return f
+    }()
+
+    private static let fullHeaderFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "EEEE d MMMM"
         return f
     }()
 
@@ -123,11 +148,18 @@ struct CantineMenuTableLayout: Equatable {
         let showPeriodOnAll = normalizedPeriods.count > 1
 
         let columns: [DayColumn] = sortedDays.map { day in
-            let header: String = {
+            let chipTitle: String = {
                 if let resolved = day.resolvedDate {
-                    return shortHeaderFormatter.string(from: resolved)
+                    return shortChipFormatter.string(from: resolved)
                         .replacingOccurrences(of: ".", with: "")
                         .capitalized
+                }
+                return String(day.dayLabel.prefix(10))
+            }()
+
+            let fullTitle: String = {
+                if let resolved = day.resolvedDate {
+                    return fullHeaderFormatter.string(from: resolved).capitalized
                 }
                 return day.dayLabel
             }()
@@ -139,12 +171,12 @@ struct CantineMenuTableLayout: Equatable {
             return DayColumn(
                 id: day.id,
                 day: day,
-                headerTitle: header,
+                shortChipTitle: chipTitle,
+                headerTitle: fullTitle,
                 periodLabel: periodLabel
             )
         }
 
-        // Ne conserve que les catégories ayant au moins une valeur réelle (aucune ligne morte).
         let visibleCategories = RowCategory.allCases.filter { category in
             if category == .mainCourse { return true }
             return sortedDays.contains { category.text(in: $0) != nil }
@@ -177,290 +209,254 @@ struct CantineMenuTableLayout: Equatable {
     }
 }
 
-private struct CantineRowHeightKey: PreferenceKey {
-    static var defaultValue: [Int: CGFloat] = [:]
+/// Barre de filtre rapide par jour (toute la semaine ou un jour précis).
+struct CantineMenuDayFilterBar: View {
+    let columns: [CantineMenuTableLayout.DayColumn]
+    @Binding var selectedDayID: String?
 
-    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
-        for (row, height) in nextValue() {
-            value[row] = max(value[row] ?? 0, height)
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterPill(
+                    title: "Semaine (\(columns.count))",
+                    dotColor: nil,
+                    isSelected: selectedDayID == nil
+                ) {
+                    AppHaptics.selection()
+                    selectedDayID = nil
+                }
+
+                ForEach(columns) { col in
+                    let dot: Color? = col.day.isToday
+                        ? .orange
+                        : (col.day.isTomorrow ? .teal : nil)
+                    filterPill(
+                        title: col.shortChipTitle,
+                        dotColor: dot,
+                        isSelected: selectedDayID == col.id
+                    ) {
+                        AppHaptics.selection()
+                        selectedDayID = (selectedDayID == col.id) ? nil : col.id
+                    }
+                }
+            }
+            .padding(.vertical, 2)
         }
+    }
+
+    private func filterPill(
+        title: String,
+        dotColor: Color?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(isSelected ? Color.white : dotColor)
+                        .frame(width: 6, height: 6)
+                }
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(
+                isSelected
+                    ? Color.orange
+                    : Color(uiColor: .secondarySystemGroupedBackground),
+                in: Capsule()
+            )
+            .foregroundColor(isSelected ? .white : .primary)
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? Color.clear : Color.primary.opacity(0.08),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.borderless)
     }
 }
 
-/// Tableau structuré et optimisé des menus de cantine (catégories épinglées à gauche, jours alignés).
-struct CantineMenuTableView: View {
-    let layout: CantineMenuTableLayout
-    let onSelectDay: (CantineDayMenu) -> Void
+/// Tableau aéré à 2 colonnes (Catégorie | Aliments complets) pour une journée de cantine.
+struct CantineDayTableCard: View {
+    let column: CantineMenuTableLayout.DayColumn
+    let onInspect: (CantineDayMenu) -> Void
 
-    @State private var measuredWidth: CGFloat = 350
-    @State private var rowHeights: [Int: CGFloat] = [:]
+    private var day: CantineDayMenu { column.day }
 
-    private let categoryColumnWidth: CGFloat = 78
-
-    private func dayColumnWidth(for totalWidth: CGFloat) -> CGFloat {
-        let count = max(1, layout.columns.count)
-        let available = max(180, totalWidth - categoryColumnWidth)
-        return max(130, available / CGFloat(count))
+    private var activeCategories: [CantineMenuTableLayout.RowCategory] {
+        CantineMenuTableLayout.RowCategory.allCases.filter { category in
+            !category.items(in: day).isEmpty
+        }
     }
 
     var body: some View {
-        let colWidth = dayColumnWidth(for: measuredWidth)
-        let daysTotalWidth = colWidth * CGFloat(max(1, layout.columns.count))
-        let needsScroll = daysTotalWidth > (measuredWidth - categoryColumnWidth + 1)
-
-        HStack(alignment: .top, spacing: 0) {
-            pinnedCategoryColumn
-                .frame(width: categoryColumnWidth)
-                .overlay(alignment: .trailing) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(width: 0.5)
-                }
-
-            ScrollViewReader { scrollProxy in
-                ScrollView(.horizontal, showsIndicators: needsScroll) {
-                    daysMatrix(dayWidth: colWidth)
-                        .frame(width: daysTotalWidth)
-                }
-                .onAppear {
-                    scrollToFocusDay(proxy: scrollProxy, animated: false)
-                }
-                .onChange(of: layout.focusDayID) { _ in
-                    scrollToFocusDay(proxy: scrollProxy, animated: true)
-                }
-            }
+        VStack(spacing: 0) {
+            headerBar
+            Divider().opacity(0.6)
+            rowsGrid
         }
-        .onPreferenceChange(CantineRowHeightKey.self) { measured in
-            if measured != rowHeights {
-                rowHeights = measured
-            }
-        }
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear {
-                        if geo.size.width > 10 && abs(measuredWidth - geo.size.width) > 1 {
-                            measuredWidth = geo.size.width
-                        }
-                    }
-                    .onChange(of: geo.size.width) { newWidth in
-                        if newWidth > 10 && abs(measuredWidth - newWidth) > 1 {
-                            measuredWidth = newWidth
-                        }
-                    }
-            }
-        )
         .appleGroupedCard(cornerRadius: 16)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    day.isToday ? Color.orange.opacity(0.55) : Color.clear,
+                    lineWidth: day.isToday ? 1.25 : 0
+                )
+        )
     }
 
-    private var pinnedCategoryColumn: some View {
-        VStack(spacing: 0) {
-            Text("Menu")
-                .font(.caption.weight(.bold))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(width: categoryColumnWidth, height: rowHeights[0], alignment: .leading)
-                .frame(minHeight: 44)
-                .background(Color(uiColor: .tertiarySystemGroupedBackground).opacity(0.55))
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                AppHaptics.selection()
+                onInspect(day)
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(column.headerTitle)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(day.isToday ? .orange : .primary)
 
-            Divider().opacity(0.6)
+                            if let period = column.periodLabel, !period.isEmpty {
+                                Text(period)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
 
-            ForEach(Array(layout.visibleCategories.enumerated()), id: \.element.id) { index, category in
-                let rowIndex = index + 1
-                HStack(spacing: 5) {
-                    Image(systemName: category.symbolName)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(category.accentColor)
-                        .frame(width: 12)
+                        if day.isToday || day.isTomorrow || day.matchedLastMeal {
+                            HStack(spacing: 6) {
+                                if day.isToday {
+                                    badgePill("Aujourd'hui", color: .orange)
+                                } else if day.isTomorrow {
+                                    badgePill("Demain", color: .teal)
+                                }
+                                if day.matchedLastMeal {
+                                    badgePill("Dernier repas", color: .indigo)
+                                }
+                            }
+                        }
+                    }
 
-                    Text(category.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(category == .mainCourse ? .primary : .secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
                 }
-                .padding(.horizontal, 7)
-                .frame(width: categoryColumnWidth, height: rowHeights[rowIndex], alignment: .leading)
-                .frame(minHeight: 32)
-                .background(category == .mainCourse ? Color.orange.opacity(0.04) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
 
-                if index < layout.visibleCategories.count - 1 {
+            ShareLink(item: day.plainShareText) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .padding(6)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            day.isToday
+                ? Color.orange.opacity(0.11)
+                : (day.isTomorrow ? Color.teal.opacity(0.06) : Color(uiColor: .tertiarySystemGroupedBackground).opacity(0.55))
+        )
+    }
+
+    private var rowsGrid: some View {
+        let categories = activeCategories
+        return VStack(spacing: 0) {
+            ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
+                let items = category.items(in: day)
+                let isMain = (category == .mainCourse)
+
+                Button {
+                    AppHaptics.selection()
+                    onInspect(day)
+                } label: {
+                    HStack(alignment: .top, spacing: 0) {
+                        HStack(spacing: 7) {
+                            Image(systemName: category.symbolName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(category.accentColor)
+                                .frame(width: 15)
+
+                            Text(category.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(isMain ? .primary : .secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 12)
+                        .frame(width: 102, alignment: .leading)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            if items.count == 1, let single = items.first {
+                                Text(single)
+                                    .font(isMain ? .subheadline.weight(.semibold) : .footnote)
+                                    .foregroundColor(category == .notes ? .indigo : .primary)
+                                    .lineSpacing(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                            } else {
+                                ForEach(Array(items.enumerated()), id: \.offset) { _, itemText in
+                                    HStack(alignment: .top, spacing: 7) {
+                                        Circle()
+                                            .fill(category.accentColor.opacity(0.75))
+                                            .frame(width: 4.5, height: 4.5)
+                                            .padding(.top, isMain ? 6.5 : 5.5)
+
+                                        Text(itemText)
+                                            .font(isMain ? .subheadline.weight(.semibold) : .footnote)
+                                            .foregroundColor(category == .notes ? .indigo : .primary)
+                                            .lineSpacing(2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: 0.5)
+                        }
+                    }
+                    .background(isMain ? Color.orange.opacity(0.05) : Color.clear)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+
+                if index < categories.count - 1 {
                     Divider().opacity(0.45)
                 }
             }
         }
     }
 
-    private func daysMatrix(dayWidth: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            // Fonds de colonnes continus + séparateurs verticaux fins
-            HStack(spacing: 0) {
-                ForEach(layout.columns) { col in
-                    columnBackground(for: col.day)
-                        .frame(width: dayWidth)
-                }
-            }
-
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                // Ligne 0 : en-têtes des jours
-                GridRow {
-                    ForEach(layout.columns) { col in
-                        Button {
-                            AppHaptics.selection()
-                            onSelectDay(col.day)
-                        } label: {
-                            dayHeaderCell(col, width: dayWidth)
-                                .background(rowHeightReporter(row: 0))
-                                .frame(width: dayWidth, alignment: .topLeading)
-                                .frame(minHeight: rowHeights[0], alignment: .topLeading)
-                                .background(
-                                    col.day.isToday
-                                        ? Color.orange.opacity(0.10)
-                                        : Color(uiColor: .tertiarySystemGroupedBackground).opacity(0.55)
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .id(col.id)
-                    }
-                }
-
-                Divider().opacity(0.6)
-
-                // Lignes 1...N : catégories de plats
-                ForEach(Array(layout.visibleCategories.enumerated()), id: \.element.id) { index, category in
-                    let rowIndex = index + 1
-                    GridRow {
-                        ForEach(layout.columns) { col in
-                            Button {
-                                AppHaptics.selection()
-                                onSelectDay(col.day)
-                            } label: {
-                                dishCell(day: col.day, category: category, width: dayWidth)
-                                    .background(rowHeightReporter(row: rowIndex))
-                                    .frame(width: dayWidth, alignment: .topLeading)
-                                    .frame(minHeight: rowHeights[rowIndex], alignment: .topLeading)
-                                    .background(category == .mainCourse ? Color.orange.opacity(0.035) : Color.clear)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    if index < layout.visibleCategories.count - 1 {
-                        Divider().opacity(0.45)
-                    }
-                }
-            }
-        }
-    }
-
-    private func columnBackground(for day: CantineDayMenu) -> some View {
-        Rectangle()
-            .fill(
-                day.isToday
-                    ? Color.orange.opacity(0.065)
-                    : (day.isTomorrow ? Color.teal.opacity(0.03) : (day.matchedLastMeal ? Color.indigo.opacity(0.04) : Color.clear))
-            )
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.07))
-                    .frame(width: 0.5)
-            }
-    }
-
-    private func dayHeaderCell(_ col: CantineMenuTableLayout.DayColumn, width: CGFloat) -> some View {
-        let day = col.day
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Text(col.headerTitle)
-                    .font(.caption.weight(.bold))
-                    .foregroundColor(day.isToday ? .orange : .primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 2)
-
-                if let period = col.periodLabel, !period.isEmpty {
-                    Text(period)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            if day.isToday {
-                badgePill("Aujourd'hui", color: .orange)
-            } else if day.isTomorrow {
-                badgePill("Demain", color: .teal)
-            } else if day.matchedLastMeal {
-                badgePill("Dernier repas", color: .indigo)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 8)
-        .frame(width: width, alignment: .topLeading)
-        .frame(minHeight: 44, alignment: .topLeading)
-    }
-
-    private func dishCell(
-        day: CantineDayMenu,
-        category: CantineMenuTableLayout.RowCategory,
-        width: CGFloat
-    ) -> some View {
-        let value = category.text(in: day)
-        return Group {
-            if let value {
-                Text(value)
-                    .font(category == .mainCourse ? .caption.weight(.semibold) : .caption)
-                    .foregroundColor(category == .notes ? .indigo : .primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-            } else {
-                Text("—")
-                    .font(.caption)
-                    .foregroundColor(.secondary.opacity(0.6))
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 8)
-        .frame(width: width, alignment: .topLeading)
-        .frame(minHeight: 32, alignment: .topLeading)
-    }
-
     private func badgePill(_ text: String, color: Color) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .bold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
+            .font(.system(size: 10, weight: .bold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
             .background(color.opacity(0.16), in: Capsule())
             .foregroundColor(color)
             .lineLimit(1)
     }
-
-    private func rowHeightReporter(row: Int) -> some View {
-        GeometryReader { geo in
-            Color.clear
-                .preference(key: CantineRowHeightKey.self, value: [row: geo.size.height])
-        }
-    }
-
-    private func scrollToFocusDay(proxy: ScrollViewProxy, animated: Bool) {
-        guard let focusID = layout.focusDayID else { return }
-        DispatchQueue.main.async {
-            if animated {
-                withAnimation(AppleMotion.fluidSpring) {
-                    proxy.scrollTo(focusID, anchor: .center)
-                }
-            } else {
-                proxy.scrollTo(focusID, anchor: .center)
-            }
-        }
-    }
 }
 
-/// Fiche complète d'un jour de cantine ouverte au clic sur une colonne du tableau.
+/// Fiche complète d'un jour de cantine ouverte au clic sur une carte du tableau.
 struct CantineDayDetailSheet: View {
     let day: CantineDayMenu
     @Environment(\.dismiss) private var dismiss
@@ -490,9 +486,10 @@ struct CantineDayDetailSheet: View {
                         .foregroundColor(.secondary)
                 }
 
-                Section("Composition du repas") {
+                Section("Composition complète du repas") {
                     ForEach(CantineMenuTableLayout.RowCategory.allCases) { category in
-                        if let text = category.text(in: day) {
+                        let items = category.items(in: day)
+                        if !items.isEmpty {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: category.symbolName)
                                     .font(.subheadline.weight(.semibold))
@@ -500,16 +497,19 @@ struct CantineDayDetailSheet: View {
                                     .frame(width: 22)
                                     .padding(.top, 2)
 
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text(category.fullTitle)
                                         .font(.caption.weight(.medium))
                                         .foregroundColor(.secondary)
-                                    Text(text)
-                                        .font(category == .mainCourse ? .body.weight(.semibold) : .subheadline)
-                                        .foregroundColor(.primary)
+
+                                    ForEach(Array(items.enumerated()), id: \.offset) { _, line in
+                                        Text(line)
+                                            .font(category == .mainCourse ? .body.weight(.semibold) : .subheadline)
+                                            .foregroundColor(.primary)
+                                    }
                                 }
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 3)
                         }
                     }
                 }

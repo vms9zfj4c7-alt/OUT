@@ -250,9 +250,12 @@ enum CantineAIService {
                 textSections.append("=== DOCUMENT VISUEL \(index + 1) : \(doc.title)\(doc.isPDF ? " [PDF scanné]" : " [Image]")\(schoolTag)\(locTag) ===\(urlLine)\(ocrNote)")
 
                 // N'attache des images brutes que si l'OCR est pauvre ou s'il s'agit d'un import visuel unique.
-                let needsVision = (trimmedOCR.count < 180) || (documents.count == 1)
-                if allowImages && needsVision && index < 2 {
-                    for img in imgs where imageDatas.count < 2 {
+                let singleDocumentMode = (documents.count == 1)
+                let maxVisualDocs = singleDocumentMode ? 3 : 2
+                let maxImagesTotal = singleDocumentMode ? 3 : 2
+                let needsVision = (trimmedOCR.count < 180) || singleDocumentMode
+                if allowImages && needsVision && index < maxVisualDocs {
+                    for img in imgs where imageDatas.count < maxImagesTotal {
                         imageDatas.append(img)
                     }
                 }
@@ -283,6 +286,7 @@ enum CantineAIService {
         config: CantineAIConfig,
         apiKey: String
     ) async throws -> String {
+        let singleDocumentMode = (documents.count == 1)
         let initialAllowImages = (config.provider == .gemini || config.provider.supportsImageVisionByDefault)
         let primaryPayload = preparePayload(
             school: school,
@@ -293,8 +297,8 @@ enum CantineAIService {
             lastMealText: lastMealText,
             lastMealTimingHint: lastMealTimingHint,
             maxDocuments: 5,
-            perDocCharLimit: 4500,
-            totalSummaryCharLimit: 14_000,
+            perDocCharLimit: singleDocumentMode ? 14_000 : 5_000,
+            totalSummaryCharLimit: singleDocumentMode ? 16_000 : 15_000,
             allowImages: initialAllowImages
         )
         // N'active Google Search Grounding que si aucun document n'a pu être récupéré localement.
@@ -341,9 +345,9 @@ enum CantineAIService {
                     documents: documents,
                     lastMealText: lastMealText,
                     lastMealTimingHint: lastMealTimingHint,
-                    maxDocuments: 3,
-                    perDocCharLimit: 2200,
-                    totalSummaryCharLimit: 6200,
+                    maxDocuments: singleDocumentMode ? 1 : 3,
+                    perDocCharLimit: singleDocumentMode ? 9_000 : 2_400,
+                    totalSummaryCharLimit: singleDocumentMode ? 9_000 : 6_200,
                     allowImages: false
                 )
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -500,6 +504,7 @@ enum CantineAIService {
         3. RÈGLE STRICTE : Ne mélange JAMAIS les plats de deux établissements ayant des menus différents ! Sélectionne l'unique menu exact correspondant au dernier repas (ou à la semaine courante autour de \(todayISO) si le dernier repas n'est pas précisé), indique dans "etablissement_source" quel lycée, collège ou cuisine centrale du secteur a fourni exactement ce menu, et explique-le dans "explication_adaptation".
         4. Ne fabrique JAMAIS de plats fictifs s'il n'y a aucune donnée réelle : préfère renvoyer un tableau "jours" vide avec une explication honnête dans "explication_adaptation".
         5. Indique "correspond_dernier_repas": true sur le jour qui correspond au dernier repas mangé si tu le retrouves dans le menu retenu.
+        6. EXHAUSTIVITÉ STRICTE : Ne résume et n'omets AUCUN aliment présent dans le document ou l'OCR (entrées multiples, plats du jour, option végétarienne ou grill, accompagnements, légumes, féculents, pain, fromages, laitages, desserts, fruits, salad bar, mentions Bio/Local). Liste toutes les options d'une rubrique en les séparant par " • ".
 
         RÉPONDS UNIQUEMENT AVEC UN OBJET JSON VALIDE (sans texte hors JSON) AU FORMAT EXACT :
         {
@@ -514,12 +519,12 @@ enum CantineAIService {
               "date_iso": "YYYY-MM-DD",
               "jour_affiche": "Mardi 1 décembre",
               "moment": "Déjeuner",
-              "entree": "texte ou null",
-              "plat": "Plat principal obligatoire",
-              "accompagnement": "texte ou null",
-              "laitage": "Fromage / yaourt ou null",
-              "dessert": "texte ou null",
-              "notes": "Végétarien / Bio / Sans porc ou null",
+              "entree": "Toutes les entrées / crudités séparées par ' • ' ou null",
+              "plat": "Tous les plats et options (ex: plat 1 • option végétarienne) séparés par ' • '",
+              "accompagnement": "Tous les légumes, féculents et sauces séparés par ' • ' ou null",
+              "laitage": "Tous les fromages et yaourts séparés par ' • ' ou null",
+              "dessert": "Tous les desserts et fruits séparés par ' • ' ou null",
+              "notes": "Végétarien / Bio / Sans porc / Pain / Remarques ou null",
               "correspond_dernier_repas": false
             }
           ]
@@ -688,23 +693,39 @@ enum CantineAIService {
         }
 
         let mappedDays: [CantineDayMenu] = (decoded.days ?? []).enumerated().compactMap { index, rawDay in
-            let plat = rawDay.mainCourse?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !plat.isEmpty else { return nil }
+            let starter = cleanOptional(rawDay.starter)
+            let sideDish = cleanOptional(rawDay.sideDish)
+            let dairyOrCheese = cleanOptional(rawDay.dairyOrCheese)
+            let dessert = cleanOptional(rawDay.dessert)
+            var extraNotes = cleanOptional(rawDay.notes)
+
+            let plat: String
+            if let rawPlat = cleanOptional(rawDay.mainCourse) {
+                plat = rawPlat
+            } else if starter != nil || sideDish != nil || dairyOrCheese != nil || dessert != nil {
+                plat = "Plat principal non précisé"
+            } else if let notesFallback = extraNotes {
+                plat = notesFallback
+                extraNotes = nil
+            } else {
+                return nil
+            }
+
             let iso = rawDay.isoDate?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = rawDay.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (iso ?? "Jour \(index + 1)")
-            let period = rawDay.mealPeriod?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Déjeuner"
+            let label = cleanOptional(rawDay.dayLabel) ?? (iso ?? "Jour \(index + 1)")
+            let period = cleanOptional(rawDay.mealPeriod) ?? "Déjeuner"
 
             return CantineDayMenu(
                 id: "\(iso ?? "day_\(index)")_\(period)",
                 isoDateString: (iso?.isEmpty == false) ? iso : nil,
                 dayLabel: label,
                 mealPeriod: period,
-                starter: cleanOptional(rawDay.starter),
+                starter: starter,
                 mainCourse: plat,
-                sideDish: cleanOptional(rawDay.sideDish),
-                dairyOrCheese: cleanOptional(rawDay.dairyOrCheese),
-                dessert: cleanOptional(rawDay.dessert),
-                extraNotes: cleanOptional(rawDay.notes),
+                sideDish: sideDish,
+                dairyOrCheese: dairyOrCheese,
+                dessert: dessert,
+                extraNotes: extraNotes,
                 matchedLastMeal: rawDay.matchedLastMeal ?? false
             )
         }

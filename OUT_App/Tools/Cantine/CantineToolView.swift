@@ -12,6 +12,7 @@ struct CantineToolView: View {
     @State private var showPDFImporter = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var inspectedDay: CantineDayMenu?
+    @State private var selectedTableDayID: String?
     @State private var isConfigExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -93,6 +94,9 @@ struct CantineToolView: View {
             Task {
                 await viewModel.analyzeImportedPhoto(newItem)
             }
+        }
+        .onChange(of: viewModel.menuResult?.updatedAt) { _ in
+            selectedTableDayID = nil
         }
         .alert("Cantine IA", isPresented: Binding(
             get: { viewModel.errorMessage != nil },
@@ -444,12 +448,32 @@ struct CantineToolView: View {
                 .listRowSeparator(.hidden)
 
                 if viewModel.displayMode == .table, let tableLayout = viewModel.menuTableLayout {
-                    CantineMenuTableView(layout: tableLayout) { selectedDay in
-                        inspectedDay = selectedDay
+                    if tableLayout.columns.count > 1 {
+                        CantineMenuDayFilterBar(
+                            columns: tableLayout.columns,
+                            selectedDayID: $selectedTableDayID
+                        )
+                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
-                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+
+                    let displayedColumns: [CantineMenuTableLayout.DayColumn] = {
+                        if let selectedID = selectedTableDayID,
+                           let match = tableLayout.columns.first(where: { $0.id == selectedID }) {
+                            return [match]
+                        }
+                        return tableLayout.columns
+                    }()
+
+                    ForEach(displayedColumns) { col in
+                        CantineDayTableCard(column: col) { selectedDay in
+                            inspectedDay = selectedDay
+                        }
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 7, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
                 } else {
                     ForEach(result.days) { day in
                         CantineDayRowView(day: day)
