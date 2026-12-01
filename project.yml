@@ -45,6 +45,9 @@ targets:
       - sdk: EventKit.framework
       - sdk: PDFKit.framework
       - sdk: Vision.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreImage.framework
+      - sdk: Compression.framework
     info:
       path: Config/Info.plist
       properties:
@@ -66,6 +69,7 @@ targets:
         NSPhotoLibraryUsageDescription: "OUT accède uniquement aux photos ou vidéos que vous choisissez pour les envoyer par FTP ou les enregistrer."
         NSCalendarsUsageDescription: "OUT accède à vos calendriers iPhone pour afficher vos événements et synchroniser vos emplois du temps (Pronote, Mon Bureau Numérique, ENT)."
         NSCalendarsFullAccessUsageDescription: "OUT accède à vos calendriers iPhone pour lire vos événements existants et synchroniser vos emplois du temps."
+        NSCameraUsageDescription: "OUT utilise l'appareil photo pour scanner les QR codes Pronote, Mon Bureau Numérique ou iCal."
 
   OUTLiveActivity:
     type: app-extension

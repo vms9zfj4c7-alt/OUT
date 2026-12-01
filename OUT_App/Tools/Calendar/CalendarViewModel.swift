@@ -319,39 +319,137 @@ final class CalendarViewModel: ObservableObject {
         }
     }
 
+    func connectPronoteViaQRCode(
+        payload: PronoteQRCodePayload,
+        pin: String,
+        customName: String,
+        color: CalendarColorToken,
+        syncToPhone: Bool
+    ) async throws -> CalendarServiceAccount {
+        let serviceID = UUID()
+        let authResult = try await PronoteQRClient.authenticateWithQRCode(
+            payload: payload,
+            pin: pin,
+            serviceID: serviceID,
+            color: color
+        )
+
+        let cleanCustomName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanCustomName.isEmpty
+            ? "Pronote (\(authResult.studentName))"
+            : cleanCustomName
+
+        PronoteTokenKeychainStore.saveToken(authResult.nextTimeToken, for: serviceID)
+
+        let account = CalendarServiceAccount(
+            id: serviceID,
+            name: resolvedName,
+            provider: .pronote,
+            feedURLString: authResult.iCalFeedURLString ?? "",
+            pronoteRootURLString: authResult.rootURLString,
+            pronoteAccountTypeID: authResult.accountTypeID,
+            pronoteUsername: authResult.username,
+            pronoteDeviceUUID: authResult.deviceUUID,
+            color: color,
+            isEnabled: true,
+            syncToPhoneCalendar: syncToPhone,
+            lastSyncDate: Date(),
+            lastError: nil,
+            cachedEvents: authResult.initialEvents
+        )
+
+        services.append(account)
+        saveServices()
+
+        if syncToPhone {
+            syncServiceNowToPhone(account.id, silent: true)
+        } else {
+            statusNotice = "\(resolvedName) connecté (\(authResult.initialEvents.count) cours)."
+            AppHaptics.success()
+        }
+
+        widgetCenterStore?.recordActivity(
+            title: "Connexion QR Pronote : \(resolvedName)",
+            subtitle: "\(authResult.initialEvents.count) cours chargés",
+            category: .calendar,
+            status: .completed
+        )
+        syncWidgetSummary()
+        return account
+    }
+
+    func importInlineICSCalendar(
+        icsText: String,
+        provider: CalendarServiceProvider,
+        name: String,
+        color: CalendarColorToken,
+        syncToPhone: Bool
+    ) {
+        let resolvedName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultServiceName
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let account = CalendarServiceAccount(
+            name: resolvedName,
+            provider: provider,
+            feedURLString: "",
+            color: color,
+            isEnabled: true,
+            syncToPhoneCalendar: syncToPhone
+        )
+        let source = CalendarEventSource.service(
+            serviceID: account.id,
+            serviceName: account.name,
+            provider: account.provider,
+            color: account.color
+        )
+
+        do {
+            let parsed = try ICSParser.parse(icsText: icsText, source: source)
+            var updated = account
+            updated.cachedEvents = parsed
+            updated.lastSyncDate = Date()
+            services.append(updated)
+            saveServices()
+            if syncToPhone {
+                syncServiceNowToPhone(updated.id, silent: true)
+            } else {
+                statusNotice = "\(updated.name) : \(parsed.count) événement(s) ajouté(s)."
+                AppHaptics.success()
+            }
+            syncWidgetSummary()
+        } catch {
+            errorMessage = error.localizedDescription
+            AppHaptics.warning()
+        }
+    }
+
     func refreshAllServices(syncToPhoneWhenEnabled: Bool = true) async {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        let targetServices = services.filter { $0.isEnabled && $0.hasRemoteFeed }
+        let targetServices = services.filter { $0.isEnabled && $0.canRefresh }
         guard !targetServices.isEmpty else {
             refreshPhoneCalendarsAndEvents()
             syncWidgetSummary()
             return
         }
 
-        // Chargement simultané de tous les flux (Pronote, MBN, iCal) pour un rafraîchissement quasi instantané
-        let results: [(id: UUID, parsed: [CalendarUnifiedEvent]?, error: String?)] = await withTaskGroup(
-            of: (UUID, [CalendarUnifiedEvent]?, String?).self
+        // Chargement simultané de tous les flux (Pronote QR/iCal, MBN, iCal) pour un rafraîchissement rapide
+        let results: [(id: UUID, events: [CalendarUnifiedEvent]?, nextToken: String?, iCalURL: String?, error: String?)] = await withTaskGroup(
+            of: (UUID, [CalendarUnifiedEvent]?, String?, String?, String?).self
         ) { group in
             for account in targetServices {
-                guard let url = account.normalizedHTTPURL else { continue }
-                let source = CalendarEventSource.service(
-                    serviceID: account.id,
-                    serviceName: account.name,
-                    provider: account.provider,
-                    color: account.color
-                )
                 group.addTask {
                     do {
-                        let parsed = try await ICSParser.fetchAndParse(from: url, source: source)
-                        return (account.id, parsed, nil)
+                        let res = try await Self.fetchEventsForAccount(account)
+                        return (account.id, res.events, res.nextToken, res.iCalURL, nil)
                     } catch {
-                        return (account.id, nil, error.localizedDescription)
+                        return (account.id, nil, nil, nil, error.localizedDescription)
                     }
                 }
             }
-            var collected: [(UUID, [CalendarUnifiedEvent]?, String?)] = []
+            var collected: [(UUID, [CalendarUnifiedEvent]?, String?, String?, String?)] = []
             for await item in group {
                 collected.append(item)
             }
@@ -364,10 +462,16 @@ final class CalendarViewModel: ObservableObject {
         for res in results {
             guard let idx = services.firstIndex(where: { $0.id == res.id }) else { continue }
             let account = services[idx]
-            if let parsed = res.parsed {
+            if let parsed = res.events {
                 services[idx].cachedEvents = parsed
                 services[idx].lastSyncDate = Date()
                 services[idx].lastError = nil
+                if let newTok = res.nextToken, !newTok.isEmpty {
+                    PronoteTokenKeychainStore.saveToken(newTok, for: account.id)
+                }
+                if let foundICal = res.iCalURL, services[idx].feedURLString.isEmpty {
+                    services[idx].feedURLString = foundICal
+                }
                 updatedCount += 1
 
                 widgetCenterStore?.recordActivity(
@@ -425,34 +529,33 @@ final class CalendarViewModel: ObservableObject {
 
     private func performRefresh(at index: Int, syncIfNeeded: Bool) async {
         let account = services[index]
-        guard let url = account.normalizedHTTPURL else {
+        guard account.canRefresh else {
             services[index].lastError = ICSParserError.invalidURL.localizedDescription
             saveServices()
             return
         }
 
-        let source = CalendarEventSource.service(
-            serviceID: account.id,
-            serviceName: account.name,
-            provider: account.provider,
-            color: account.color
-        )
-
         do {
-            let parsed = try await ICSParser.fetchAndParse(from: url, source: source)
-            services[index].cachedEvents = parsed
+            let res = try await Self.fetchEventsForAccount(account)
+            services[index].cachedEvents = res.events
             services[index].lastSyncDate = Date()
             services[index].lastError = nil
+            if let newTok = res.nextToken, !newTok.isEmpty {
+                PronoteTokenKeychainStore.saveToken(newTok, for: account.id)
+            }
+            if let foundICal = res.iCalURL, services[index].feedURLString.isEmpty {
+                services[index].feedURLString = foundICal
+            }
             saveServices()
 
             widgetCenterStore?.recordActivity(
                 title: "Agenda actualisé : \(account.name)",
-                subtitle: "\(parsed.count) événement(s)",
+                subtitle: "\(res.events.count) événement(s)",
                 category: .calendar,
                 status: .completed
             )
 
-            let upcomingAbsent = parsed.filter { $0.isCancelled && $0.endDate >= Date() }
+            let upcomingAbsent = res.events.filter { $0.isCancelled && $0.endDate >= Date() }
             if let firstAbsent = upcomingAbsent.first {
                 widgetCenterStore?.recordActivity(
                     title: "Absence / Annulé : \(firstAbsent.title)",
@@ -466,7 +569,7 @@ final class CalendarViewModel: ObservableObject {
             if syncIfNeeded {
                 syncServiceNowToPhone(account.id, silent: true)
             } else {
-                statusNotice = "\(account.name) : \(parsed.count) événement(s) récupéré(s)."
+                statusNotice = "\(account.name) : \(res.events.count) événement(s) récupéré(s)."
                 AppHaptics.success()
             }
         } catch {
@@ -481,6 +584,49 @@ final class CalendarViewModel: ObservableObject {
             )
             AppHaptics.warning()
         }
+    }
+
+    private static func fetchEventsForAccount(
+        _ account: CalendarServiceAccount
+    ) async throws -> (events: [CalendarUnifiedEvent], nextToken: String?, iCalURL: String?) {
+        let source = CalendarEventSource.service(
+            serviceID: account.id,
+            serviceName: account.name,
+            provider: account.provider,
+            color: account.color
+        )
+
+        if let url = account.normalizedHTTPURL {
+            do {
+                let parsed = try await ICSParser.fetchAndParse(from: url, source: source)
+                return (parsed, nil, nil)
+            } catch {
+                // Si le flux iCal échoue mais qu'un jeton QR Pronote est enregistré, on bascule dessus automatiquement
+                if !account.usesPronoteQRToken {
+                    throw error
+                }
+            }
+        }
+
+        if account.usesPronoteQRToken,
+           let rootURL = account.pronoteRootURLString,
+           let username = account.pronoteUsername,
+           let deviceUUID = account.pronoteDeviceUUID,
+           let token = PronoteTokenKeychainStore.loadToken(for: account.id) {
+            let refreshed = try await PronoteQRClient.refreshEventsWithSavedToken(
+                rootURLString: rootURL,
+                accountTypeID: account.pronoteAccountTypeID ?? 6,
+                username: username,
+                token: token,
+                deviceUUID: deviceUUID,
+                serviceID: account.id,
+                serviceName: account.name,
+                color: account.color
+            )
+            return (refreshed.events, refreshed.nextToken, refreshed.iCalURL)
+        }
+
+        throw ICSParserError.invalidURL
     }
 
     func syncServiceNowToPhone(_ serviceID: UUID, silent: Bool = false) {
@@ -528,6 +674,7 @@ final class CalendarViewModel: ObservableObject {
 
     func deleteService(_ serviceID: UUID) {
         services.removeAll { $0.id == serviceID }
+        PronoteTokenKeychainStore.deleteToken(for: serviceID)
         saveServices()
         syncWidgetSummary()
     }

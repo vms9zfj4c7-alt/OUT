@@ -10,6 +10,18 @@ struct CalendarServicesSheet: View {
     @State private var editingDraft: ServiceDraft?
     @State private var isImportingICS = false
     @State private var importProvider: CalendarServiceProvider = .pronote
+    @State private var isScanningQR = false
+    @State private var pendingPronoteQR: PronoteQRDraft?
+    @State private var qrScanErrorMessage: String?
+    @State private var isResolvingQRWebURL = false
+
+    struct PronoteQRDraft: Identifiable {
+        let id = UUID()
+        let payload: PronoteQRCodePayload
+        var customName: String
+        var color: CalendarColorToken
+        var syncToPhone: Bool
+    }
 
     struct ServiceDraft: Identifiable {
         let id = UUID()
@@ -76,6 +88,13 @@ struct CalendarServicesSheet: View {
                             try? await Task.sleep(nanoseconds: 350_000_000)
                             isImportingICS = true
                         }
+                    },
+                    onScanQR: {
+                        editingDraft = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            isScanningQR = true
+                        }
                     }
                 )
             }
@@ -95,6 +114,35 @@ struct CalendarServicesSheet: View {
                         )
                     }
                 }
+            }
+            .sheet(isPresented: $isScanningQR) {
+                QRCodeScannerSheet { scannedCode in
+                    handleScannedQRPayload(scannedCode)
+                }
+            }
+            .sheet(item: $pendingPronoteQR) { qrDraft in
+                PronoteQRPinPromptSheet(
+                    draft: qrDraft,
+                    onConnect: { pin, customName, color, syncToPhone in
+                        try await viewModel.connectPronoteViaQRCode(
+                            payload: qrDraft.payload,
+                            pin: pin,
+                            customName: customName,
+                            color: color,
+                            syncToPhone: syncToPhone
+                        )
+                    }
+                )
+            }
+            .alert("Connexion par QR Code", isPresented: Binding(
+                get: { qrScanErrorMessage != nil },
+                set: { if !$0 { qrScanErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {
+                    qrScanErrorMessage = nil
+                }
+            } message: {
+                Text(qrScanErrorMessage ?? "")
             }
         }
     }
@@ -161,6 +209,40 @@ struct CalendarServicesSheet: View {
 
     private var quickAddProvidersSection: some View {
         Section {
+            Button {
+                AppHaptics.medium()
+                isScanningQR = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.title3.weight(.semibold))
+                        .foregroundColor(.blue)
+                        .frame(width: 26)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connecter par QR Code")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                        Text("Pronote (app mobile), Mon Bureau Numérique, iCal")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+
+                    if isResolvingQRWebURL {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "camera.fill")
+                            .foregroundColor(.blue)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isResolvingQRWebURL)
+
             ForEach(CalendarServiceProvider.allCases) { provider in
                 Button {
                     AppHaptics.selection()
@@ -223,7 +305,7 @@ struct CalendarServicesSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(service.name)
                                     .font(.subheadline.weight(.semibold))
-                                Text("\(service.provider.displayName) • \(service.cachedEvents.count) événement(s)")
+                                Text("\(service.provider.displayName)\(service.usesPronoteQRToken ? " (QR Code)" : "") • \(service.cachedEvents.count) événement(s)")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -248,7 +330,7 @@ struct CalendarServicesSheet: View {
                         }
 
                         HStack(spacing: 8) {
-                            if service.hasRemoteFeed {
+                            if service.canRefresh {
                                 Button {
                                     AppHaptics.light()
                                     Task { await viewModel.refreshService(service.id) }
@@ -339,6 +421,78 @@ struct CalendarServicesSheet: View {
             Text("Calendriers iPhone affichés dans OUT")
         }
     }
+
+    private func handleScannedQRPayload(_ rawCode: String) {
+        guard let parsed = CalendarQRCodeParser.parseScannedString(rawCode) else {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                qrScanErrorMessage = "Ce QR code ne contient ni lien iCal (.ics / webcal://), ni connexion mobile Pronote."
+            }
+            return
+        }
+
+        switch parsed {
+        case .pronoteQR(let payload):
+            let draft = PronoteQRDraft(
+                payload: payload,
+                customName: "Pronote",
+                color: .blue,
+                syncToPhone: viewModel.phoneAuthStatus.canWriteEvents
+            )
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                pendingPronoteQR = draft
+            }
+
+        case .directICSFeed(let url, let provider, let name):
+            Task {
+                await viewModel.addOrUpdateService(
+                    existingID: nil,
+                    provider: provider,
+                    name: name,
+                    feedURL: url.absoluteString,
+                    color: provider.defaultColor,
+                    syncToPhone: viewModel.phoneAuthStatus.canWriteEvents
+                )
+            }
+
+        case .inlineICSCalendar(let icsText):
+            viewModel.importInlineICSCalendar(
+                icsText: icsText,
+                provider: .custom,
+                name: "Agenda QR Code",
+                color: .orange,
+                syncToPhone: viewModel.phoneAuthStatus.canWriteEvents
+            )
+
+        case .webPortalURL(let url, let provider):
+            isResolvingQRWebURL = true
+            Task {
+                let discoveredICS = await CalendarQRCodeParser.discoverICalFeedOnWebpage(at: url)
+                isResolvingQRWebURL = false
+                if let discoveredICS {
+                    await viewModel.addOrUpdateService(
+                        existingID: nil,
+                        provider: provider,
+                        name: provider.defaultServiceName,
+                        feedURL: discoveredICS.absoluteString,
+                        color: provider.defaultColor,
+                        syncToPhone: viewModel.phoneAuthStatus.canWriteEvents
+                    )
+                } else {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    editingDraft = ServiceDraft(
+                        existingID: nil,
+                        provider: provider,
+                        name: provider.defaultServiceName,
+                        feedURL: url.absoluteString,
+                        color: provider.defaultColor,
+                        syncToPhone: viewModel.phoneAuthStatus.canWriteEvents
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// Formulaire d'ajout ou d'édition d'un service calendrier (Pronote, MBN, iCal).
@@ -346,17 +500,20 @@ private struct CalendarServiceEditorSheet: View {
     @State var draft: CalendarServicesSheet.ServiceDraft
     let onSave: (CalendarServicesSheet.ServiceDraft) -> Void
     let onImportFile: (CalendarServiceProvider) -> Void
+    let onScanQR: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     init(
         initialDraft: CalendarServicesSheet.ServiceDraft,
         onSave: @escaping (CalendarServicesSheet.ServiceDraft) -> Void,
-        onImportFile: @escaping (CalendarServiceProvider) -> Void
+        onImportFile: @escaping (CalendarServiceProvider) -> Void,
+        onScanQR: @escaping () -> Void
     ) {
         _draft = State(initialValue: initialDraft)
         self.onSave = onSave
         self.onImportFile = onImportFile
+        self.onScanQR = onScanQR
     }
 
     var body: some View {
@@ -381,6 +538,14 @@ private struct CalendarServiceEditorSheet: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    Button {
+                        AppHaptics.selection()
+                        onScanQR()
+                    } label: {
+                        Label("Scanner un QR code (Pronote / ENT / iCal)", systemImage: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.borderless)
 
                     Button {
                         if let clip = UIPasteboard.general.string {
@@ -447,6 +612,145 @@ private struct CalendarServiceEditorSheet: View {
                         dismiss()
                     }
                     .disabled(draft.feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.existingID == nil)
+                }
+            }
+        }
+    }
+}
+
+/// Demande du code PIN à 4 chiffres suite au scan d'un QR code officiel Pronote.
+private struct PronoteQRPinPromptSheet: View {
+    let draft: CalendarServicesSheet.PronoteQRDraft
+    let onConnect: (String, String, CalendarColorToken, Bool) async throws -> CalendarServiceAccount
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var pinCode: String = ""
+    @State private var customName: String
+    @State private var color: CalendarColorToken
+    @State private var syncToPhone: Bool
+    @State private var isConnecting = false
+    @State private var errorText: String?
+
+    init(
+        draft: CalendarServicesSheet.PronoteQRDraft,
+        onConnect: @escaping (String, String, CalendarColorToken, Bool) async throws -> CalendarServiceAccount
+    ) {
+        self.draft = draft
+        self.onConnect = onConnect
+        _customName = State(initialValue: draft.customName)
+        _color = State(initialValue: draft.color)
+        _syncToPhone = State(initialValue: draft.syncToPhone)
+    }
+
+    private var serverHost: String {
+        URL(string: draft.payload.url)?.host ?? draft.payload.url
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "graduationcap.fill")
+                            .font(.title2)
+                            .foregroundColor(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("QR Code Pronote détecté")
+                                .font(.subheadline.weight(.semibold))
+                            Text(serverHost)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    TextField("Code PIN a 4 chiffres", text: $pinCode)
+                        .keyboardType(.numberPad)
+                        .onChange(of: pinCode) { newVal in
+                            let filtered = String(newVal.filter(\.isNumber).prefix(4))
+                            if filtered != newVal {
+                                pinCode = filtered
+                            }
+                        }
+                } header: {
+                    Text("Code de validation Pronote")
+                } footer: {
+                    Text("Saisis le code a 4 chiffres que tu viens de choisir sur Pronote en affichant ce QR code (valable 10 minutes).")
+                }
+
+                Section("Personnalisation") {
+                    TextField("Nom du service (optionnel)", text: $customName)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(CalendarColorToken.allCases) { token in
+                                let isSelected = (color == token)
+                                Button {
+                                    AppHaptics.selection()
+                                    color = token
+                                } label: {
+                                    Circle()
+                                        .fill(token.color)
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            if isSelected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundColor(.white)
+                                            }
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    Toggle("Synchroniser dans Calendrier iPhone", isOn: $syncToPhone)
+                }
+
+                if let errorText {
+                    Section {
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+            .navigationTitle("Connexion Pronote")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") {
+                        dismiss()
+                    }
+                    .disabled(isConnecting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        AppHaptics.medium()
+                        isConnecting = true
+                        errorText = nil
+                        Task {
+                            do {
+                                _ = try await onConnect(pinCode, customName, color, syncToPhone)
+                                dismiss()
+                            } catch {
+                                errorText = error.localizedDescription
+                                AppHaptics.warning()
+                            }
+                            isConnecting = false
+                        }
+                    } label: {
+                        if isConnecting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Connecter")
+                        }
+                    }
+                    .disabled(pinCode.count != 4 || isConnecting)
                 }
             }
         }

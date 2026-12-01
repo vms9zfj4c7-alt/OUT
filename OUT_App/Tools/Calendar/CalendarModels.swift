@@ -64,7 +64,7 @@ enum CalendarServiceProvider: String, CaseIterable, Codable, Identifiable, Hasha
     var setupHint: String {
         switch self {
         case .pronote:
-            return "Dans Pronote (navigateur), ouvre Emploi du temps puis le bouton Exporter iCal pour copier le lien (.ics ou webcal://)."
+            return "Scanne directement le QR code mobile depuis Pronote (Compte / App mobile) ou colle le lien iCal (.ics / webcal://)."
         case .monBureauNumerique:
             return "Dans Mon Bureau Numérique (ENT), va dans Agenda > Synchronisation / Exporter iCal et copie l'URL de l'agenda."
         case .ecoleDirecte:
@@ -128,6 +128,10 @@ struct CalendarServiceAccount: Identifiable, Codable, Equatable, Hashable {
     var name: String
     var provider: CalendarServiceProvider
     var feedURLString: String
+    var pronoteRootURLString: String?
+    var pronoteAccountTypeID: Int?
+    var pronoteUsername: String?
+    var pronoteDeviceUUID: String?
     var color: CalendarColorToken
     var isEnabled: Bool
     var syncToPhoneCalendar: Bool
@@ -141,6 +145,10 @@ struct CalendarServiceAccount: Identifiable, Codable, Equatable, Hashable {
         name: String,
         provider: CalendarServiceProvider,
         feedURLString: String = "",
+        pronoteRootURLString: String? = nil,
+        pronoteAccountTypeID: Int? = nil,
+        pronoteUsername: String? = nil,
+        pronoteDeviceUUID: String? = nil,
         color: CalendarColorToken? = nil,
         isEnabled: Bool = true,
         syncToPhoneCalendar: Bool = false,
@@ -153,6 +161,10 @@ struct CalendarServiceAccount: Identifiable, Codable, Equatable, Hashable {
         self.name = name
         self.provider = provider
         self.feedURLString = feedURLString
+        self.pronoteRootURLString = pronoteRootURLString
+        self.pronoteAccountTypeID = pronoteAccountTypeID
+        self.pronoteUsername = pronoteUsername
+        self.pronoteDeviceUUID = pronoteDeviceUUID
         self.color = color ?? provider.defaultColor
         self.isEnabled = isEnabled
         self.syncToPhoneCalendar = syncToPhoneCalendar
@@ -164,6 +176,17 @@ struct CalendarServiceAccount: Identifiable, Codable, Equatable, Hashable {
 
     var hasRemoteFeed: Bool {
         normalizedHTTPURL != nil
+    }
+
+    var usesPronoteQRToken: Bool {
+        provider == .pronote
+            && !(pronoteRootURLString ?? "").isEmpty
+            && !(pronoteUsername ?? "").isEmpty
+            && !(pronoteDeviceUUID ?? "").isEmpty
+    }
+
+    var canRefresh: Bool {
+        hasRemoteFeed || usesPronoteQRToken
     }
 
     /// Convertit automatiquement les liens `webcal://` ou `webcals://` en `https://` téléchargeable.

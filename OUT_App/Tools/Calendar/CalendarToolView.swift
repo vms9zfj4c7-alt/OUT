@@ -177,6 +177,27 @@ struct CalendarToolView: View {
                     .buttonStyle(.bordered)
                 }
             }
+
+            if viewModel.services.isEmpty {
+                Button {
+                    AppHaptics.selection()
+                    showServicesSheet = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .foregroundColor(.blue)
+                        Text("Connecter Pronote / Mon Bureau Numérique (QR Code ou lien)")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
