@@ -666,6 +666,8 @@ enum DirectTorrentEngine {
         private var inFlight: [Int: InFlightPiece] = [:]
         private var activePeerIDs: Set<UUID> = []
         private var verifiedTargetBytes: Int64 = 0
+        private var isCancelled: Bool = false
+        private var rangeWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
         init(
             layout: TorrentBencodeParser.BitTorrentLayout,
@@ -732,9 +734,110 @@ enum DirectTorrentEngine {
             for idx in stalled {
                 inFlight.removeValue(forKey: idx)
                 if !verifiedPieces.contains(idx) && !missingPieces.contains(idx) {
-                    missingPieces.append(idx)
+                    missingPieces.insert(idx, at: 0)
                 }
             }
+            wakeRangeWaiters()
+        }
+
+        func cancelAllWaiters() {
+            isCancelled = true
+            wakeRangeWaiters()
+        }
+
+        private func wakeRangeWaiters() {
+            guard !rangeWaiters.isEmpty else { return }
+            let pending = Array(rangeWaiters.values)
+            rangeWaiters.removeAll()
+            for cont in pending {
+                cont.resume(returning: !isCancelled)
+            }
+        }
+
+        /// Prépare l'ordre de téléchargement optimal pour le streaming vidéo : début du fichier + fin (atome moov MP4).
+        func prepareVideoStreamingOrder() {
+            guard firstPiece <= lastPiece else { return }
+            var priority: [Int] = []
+            let headEnd = min(lastPiece, firstPiece + 3)
+            for p in firstPiece...headEnd {
+                priority.append(p)
+            }
+            if lastPiece > headEnd {
+                let tailStart = max(headEnd + 1, lastPiece - 1)
+                for p in tailStart...lastPiece {
+                    priority.append(p)
+                }
+            }
+            for p in priority.reversed() {
+                if let pos = missingPieces.firstIndex(of: p) {
+                    missingPieces.remove(at: pos)
+                    missingPieces.insert(p, at: 0)
+                }
+            }
+        }
+
+        /// Priorise immédiatement les pièces correspondant à un déplacement (seek / avance rapide) du lecteur vidéo.
+        func prioritizeByteRange(fileOffset: Int64, byteCount: Int64) {
+            guard firstPiece <= lastPiece, layout.pieceLength > 0 else { return }
+            let clampedStart = max(targetStart, targetStart + fileOffset)
+            let clampedEnd = min(targetEnd, clampedStart + max(1, byteCount))
+            guard clampedEnd > clampedStart else { return }
+
+            let pStart = max(firstPiece, Int(clampedStart / layout.pieceLength))
+            let pEnd = min(lastPiece, Int((clampedEnd - 1) / layout.pieceLength))
+            guard pStart <= pEnd else { return }
+
+            for p in (pStart...pEnd).reversed() {
+                if verifiedPieces.contains(p) || inFlight[p] != nil {
+                    continue
+                }
+                if let pos = missingPieces.firstIndex(of: p) {
+                    missingPieces.remove(at: pos)
+                }
+                missingPieces.insert(p, at: 0)
+            }
+        }
+
+        func isByteRangeVerified(fileOffset: Int64, length: Int) -> Bool {
+            guard length > 0, layout.pieceLength > 0 else { return true }
+            let globalStart = max(targetStart, targetStart + fileOffset)
+            let globalEnd = min(targetEnd, globalStart + Int64(length))
+            guard globalEnd > globalStart else { return true }
+
+            let pStart = max(firstPiece, Int(globalStart / layout.pieceLength))
+            let pEnd = min(lastPiece, Int((globalEnd - 1) / layout.pieceLength))
+            guard pStart <= pEnd else { return true }
+
+            for p in pStart...pEnd {
+                if !verifiedPieces.contains(p) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func waitForByteRange(fileOffset: Int64, length: Int, timeoutSeconds: TimeInterval) async -> Bool {
+            if isCancelled { return false }
+            prioritizeByteRange(fileOffset: fileOffset, byteCount: max(Int64(length), layout.pieceLength * 3))
+            if isByteRangeVerified(fileOffset: fileOffset, length: length) {
+                return true
+            }
+
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while !isCancelled && !Task.isCancelled && Date() < deadline {
+                let keepWaiting = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    if self.isCancelled || self.isByteRangeVerified(fileOffset: fileOffset, length: length) {
+                        cont.resume(returning: !self.isCancelled)
+                        return
+                    }
+                    self.rangeWaiters[UUID()] = cont
+                }
+                if !keepWaiting { return false }
+                if isByteRangeVerified(fileOffset: fileOffset, length: length) {
+                    return true
+                }
+            }
+            return isByteRangeVerified(fileOffset: fileOffset, length: length)
         }
 
         /// Assigne un prochain bloc `(pieceIndex, begin, length)` disponible sur le bitfield du pair.
@@ -842,7 +945,9 @@ enum DirectTorrentEngine {
             do {
                 try outputHandle.seek(toOffset: fileOffset)
                 try outputHandle.write(contentsOf: slice)
+                try outputHandle.synchronize()
                 verifiedTargetBytes += Int64(slice.count)
+                wakeRangeWaiters()
             } catch {
                 // En cas d'erreur d'écriture disque locale, on relance la pièce
                 verifiedPieces.remove(pieceIndex)
@@ -1411,5 +1516,413 @@ enum DirectTorrentEngine {
             }
         }
         return directory.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+    }
+
+    // MARK: - Streaming vidéo P2P en direct via serveur HTTP local (Range bytes)
+
+    final class P2PVideoStreamSession: @unchecked Sendable {
+        let streamURL: URL
+        let totalBytes: Int64
+
+        private let coordinator: PieceDownloadCoordinator
+        private let tempURL: URL
+        private let outputHandle: FileHandle
+        private let mimeType: String
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "com.out.torrent.p2pstream")
+
+        private var backgroundTasks: [Task<Void, Never>] = []
+        private var speedLock = NSLock()
+        private var lastSampledBytes: Int64 = 0
+        private var lastSampledDate = Date()
+        private var smoothedSpeedBytesPerSec: Double = 0
+        private var stopped = false
+
+        fileprivate init(
+            streamURL: URL,
+            totalBytes: Int64,
+            coordinator: PieceDownloadCoordinator,
+            tempURL: URL,
+            outputHandle: FileHandle,
+            mimeType: String,
+            listener: NWListener
+        ) {
+            self.streamURL = streamURL
+            self.totalBytes = totalBytes
+            self.coordinator = coordinator
+            self.tempURL = tempURL
+            self.outputHandle = outputHandle
+            self.mimeType = mimeType
+            self.listener = listener
+        }
+
+        func attachTasks(_ tasks: [Task<Void, Never>]) {
+            speedLock.lock()
+            backgroundTasks.append(contentsOf: tasks)
+            speedLock.unlock()
+        }
+
+        func telemetry() async -> (verifiedBytes: Int64, totalBytes: Int64, speedBytesPerSec: Double, activePeers: Int) {
+            let snap = await coordinator.snapshot()
+            let now = Date()
+            let speed = updateSpeedSample(verified: snap.verifiedTargetBytes, at: now)
+            return (snap.verifiedTargetBytes, snap.totalTargetBytes, speed, snap.activePeers)
+        }
+
+        func stop() {
+            speedLock.lock()
+            if stopped {
+                speedLock.unlock()
+                return
+            }
+            stopped = true
+            let tasks = backgroundTasks
+            backgroundTasks.removeAll()
+            speedLock.unlock()
+
+            for t in tasks { t.cancel() }
+            listener.cancel()
+            Task {
+                await coordinator.cancelAllWaiters()
+            }
+            try? outputHandle.close()
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+
+        private func updateSpeedSample(verified: Int64, at now: Date) -> Double {
+            speedLock.lock()
+            defer { speedLock.unlock() }
+            let dt = now.timeIntervalSince(lastSampledDate)
+            if dt >= 0.45 {
+                let inst = Double(max(0, verified - lastSampledBytes)) / dt
+                smoothedSpeedBytesPerSec = smoothedSpeedBytesPerSec <= 0 ? inst : (smoothedSpeedBytesPerSec * 0.65 + inst * 0.35)
+                lastSampledBytes = verified
+                lastSampledDate = now
+            }
+            return smoothedSpeedBytesPerSec
+        }
+
+        fileprivate func serveConnection(_ connection: NWConnection) {
+            connection.start(queue: queue)
+            readHTTPHeader(on: connection, buffer: Data()) { [weak self] headerText in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                guard let headerText = headerText else {
+                    connection.cancel()
+                    return
+                }
+                Task {
+                    await self.respondToHTTPRequest(headerText, on: connection)
+                }
+            }
+        }
+
+        private func readHTTPHeader(on connection: NWConnection, buffer: Data, completion: @escaping (String?) -> Void) {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+                guard let self else {
+                    completion(nil)
+                    return
+                }
+                if error != nil {
+                    completion(nil)
+                    return
+                }
+                var updated = buffer
+                if let data = data {
+                    updated.append(data)
+                }
+                if let range = updated.range(of: Data("\r\n\r\n".utf8)),
+                   let text = String(data: updated[..<range.lowerBound], encoding: .utf8) {
+                    completion(text)
+                    return
+                }
+                if isComplete || updated.count > 65_536 {
+                    completion(String(data: updated, encoding: .utf8))
+                    return
+                }
+                self.readHTTPHeader(on: connection, buffer: updated, completion: completion)
+            }
+        }
+
+        private func respondToHTTPRequest(_ headerText: String, on connection: NWConnection) async {
+            let lines = headerText.components(separatedBy: "\r\n")
+            guard let requestLine = lines.first else {
+                connection.cancel()
+                return
+            }
+            let parts = requestLine.split(separator: " ")
+            let method = parts.first.map(String.init)?.uppercased() ?? "GET"
+
+            if totalBytes <= 0 {
+                await sendRaw(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), on: connection)
+                connection.cancel()
+                return
+            }
+
+            var reqStart: Int64 = 0
+            var reqEnd: Int64 = totalBytes - 1
+            var isRangeRequest = false
+
+            for line in lines.dropFirst() {
+                let lower = line.lowercased()
+                if lower.hasPrefix("range:") {
+                    if let eqRange = lower.range(of: "bytes=") {
+                        let spec = String(lower[eqRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+                        if bounds.count == 2 {
+                            let sStr = bounds[0].trimmingCharacters(in: .whitespaces)
+                            let eStr = bounds[1].trimmingCharacters(in: .whitespaces)
+                            if let parsedStart = Int64(sStr) {
+                                reqStart = max(0, parsedStart)
+                                reqEnd = Int64(eStr).map { min(totalBytes - 1, $0) } ?? (totalBytes - 1)
+                                isRangeRequest = true
+                            } else if let suffix = Int64(eStr), suffix > 0 {
+                                reqStart = max(0, totalBytes - suffix)
+                                reqEnd = totalBytes - 1
+                                isRangeRequest = true
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+
+            if reqStart > reqEnd || reqStart >= totalBytes {
+                let header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalBytes)\r\nConnection: close\r\n\r\n"
+                await sendRaw(Data(header.utf8), on: connection)
+                connection.cancel()
+                return
+            }
+
+            let contentLength = reqEnd - reqStart + 1
+            var responseHeader = isRangeRequest ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            responseHeader += "Content-Type: \(mimeType)\r\n"
+            responseHeader += "Accept-Ranges: bytes\r\n"
+            responseHeader += "Content-Length: \(contentLength)\r\n"
+            if isRangeRequest {
+                responseHeader += "Content-Range: bytes \(reqStart)-\(reqEnd)/\(totalBytes)\r\n"
+            }
+            responseHeader += "Connection: close\r\n\r\n"
+
+            let sentHeader = await sendRaw(Data(responseHeader.utf8), on: connection)
+            guard sentHeader, method != "HEAD" else {
+                connection.cancel()
+                return
+            }
+
+            guard let readHandle = FileHandle(forReadingAtPath: tempURL.path) else {
+                connection.cancel()
+                return
+            }
+            defer {
+                try? readHandle.close()
+                connection.cancel()
+            }
+
+            let chunkSize = 262_144
+            var cursor = reqStart
+            while cursor <= reqEnd && !Task.isCancelled && !isStopped() {
+                let remaining = reqEnd - cursor + 1
+                let toRead = Int(min(Int64(chunkSize), remaining))
+                let ready = await coordinator.waitForByteRange(fileOffset: cursor, length: toRead, timeoutSeconds: 50)
+                if !ready || isStopped() || Task.isCancelled {
+                    break
+                }
+
+                var chunkData: Data?
+                do {
+                    try readHandle.seek(toOffset: UInt64(cursor))
+                    chunkData = try readHandle.read(upToCount: toRead)
+                } catch {
+                    chunkData = nil
+                }
+
+                guard let bytesToSend = chunkData, !bytesToSend.isEmpty else {
+                    break
+                }
+
+                let ok = await sendRaw(bytesToSend, on: connection)
+                if !ok {
+                    break
+                }
+                cursor += Int64(bytesToSend.count)
+            }
+        }
+
+        private func isStopped() -> Bool {
+            speedLock.lock()
+            let val = stopped
+            speedLock.unlock()
+            return val
+        }
+
+        private func sendRaw(_ data: Data, on connection: NWConnection) async -> Bool {
+            await withCheckedContinuation { cont in
+                connection.send(content: data, completion: .contentProcessed { err in
+                    cont.resume(returning: err == nil)
+                })
+            }
+        }
+
+        deinit {
+            stop()
+        }
+    }
+
+    static func startP2PVideoStream(
+        torrentData: Data,
+        extraTrackers: [String],
+        targetFileIndex: Int,
+        targetPath: String,
+        targetSizeBytes: Int64,
+        fileName: String,
+        maxPeerWorkers: Int = 14
+    ) async throws -> P2PVideoStreamSession {
+        let layout = try TorrentBencodeParser.parseBitTorrentLayout(from: torrentData)
+
+        let matchedSpan = layout.files.first(where: { $0.fileIndex == targetFileIndex })
+            ?? layout.files.first(where: { $0.path.caseInsensitiveCompare(targetPath) == .orderedSame })
+            ?? layout.files.first(where: {
+                ($0.path as NSString).lastPathComponent.caseInsensitiveCompare(fileName) == .orderedSame
+                    && (targetSizeBytes <= 0 || $0.length == targetSizeBytes)
+            })
+            ?? layout.files.first
+
+        guard let targetSpan = matchedSpan, targetSpan.length > 0 else {
+            throw TorrentToolError.noDownloadLinkFound
+        }
+
+        let targetStart = targetSpan.byteOffset
+        let targetEnd = targetStart + targetSpan.length
+        let firstPiece = Int(targetStart / layout.pieceLength)
+        let lastPiece = Int((targetEnd - 1) / layout.pieceLength)
+        let peerID = generatePeerID()
+        let mergedTrackers = Array(Set(layout.trackers + extraTrackers))
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("out_stream_\(UUID().uuidString).part")
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        let handle = try FileHandle(forUpdating: tempURL)
+
+        let coordinator = PieceDownloadCoordinator(
+            layout: layout,
+            firstPiece: firstPiece,
+            lastPiece: lastPiece,
+            targetStart: targetStart,
+            targetEnd: targetEnd,
+            outputHandle: handle,
+            initialPeers: []
+        )
+        await coordinator.prepareVideoStreamingOrder()
+
+        let tcpParams = NWParameters.tcp
+        tcpParams.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: tcpParams, on: .any)
+
+        let assignedPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            var didResume = false
+            let queue = DispatchQueue(label: "com.out.p2p.listener.boot")
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !didResume, let p = listener.port?.rawValue, p > 0 {
+                        didResume = true
+                        cont.resume(returning: p)
+                    }
+                case .failed(let err):
+                    if !didResume {
+                        didResume = true
+                        listener.cancel()
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "mp4", "m4v": mime = "video/mp4"
+        case "mov": mime = "video/quicktime"
+        case "mkv": mime = "video/x-matroska"
+        case "webm": mime = "video/webm"
+        case "avi": mime = "video/x-msvideo"
+        case "ts": mime = "video/mp2t"
+        default: mime = "application/octet-stream"
+        }
+
+        let safeName = sanitizeFileName(fileName)
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video.mp4"
+        guard let streamURL = URL(string: "http://127.0.0.1:\(assignedPort)/\(safeName)") else {
+            listener.cancel()
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw TorrentToolError.networkFailure("Impossible d'ouvrir l'adresse de streaming locale.")
+        }
+
+        let session = P2PVideoStreamSession(
+            streamURL: streamURL,
+            totalBytes: targetSpan.length,
+            coordinator: coordinator,
+            tempURL: tempURL,
+            outputHandle: handle,
+            mimeType: mime,
+            listener: listener
+        )
+
+        listener.newConnectionHandler = { [weak session] conn in
+            session?.serveConnection(conn)
+        }
+
+        let workerLimit = max(6, min(20, maxPeerWorkers))
+        var spawned: [Task<Void, Never>] = []
+
+        // Découverte des pairs + réannonce continue pour maintenir le débit fluide
+        spawned.append(Task {
+            let initial = await discoverPeers(
+                infoHashBytes: layout.infoHashBytes,
+                peerID: peerID,
+                trackers: mergedTrackers,
+                maxPeers: 90
+            )
+            await coordinator.enqueuePeers(initial)
+
+            var lastReannounce = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await coordinator.reclaimStalledPieces()
+                let snap = await coordinator.snapshot()
+                if snap.isFinished { break }
+                if snap.pendingPeerCount == 0 && snap.activePeers < 4 && Date().timeIntervalSince(lastReannounce) > 12 {
+                    lastReannounce = Date()
+                    let fresh = await discoverPeers(
+                        infoHashBytes: layout.infoHashBytes,
+                        peerID: peerID,
+                        trackers: mergedTrackers,
+                        maxPeers: 60
+                    )
+                    await coordinator.enqueuePeers(fresh)
+                }
+            }
+        })
+
+        for _ in 0..<workerLimit {
+            spawned.append(Task {
+                await runPeerDownloadWorker(
+                    coordinator: coordinator,
+                    infoHashBytes: layout.infoHashBytes,
+                    peerID: peerID,
+                    totalPiecesCount: layout.pieceHashes.count
+                )
+            })
+        }
+
+        session.attachTasks(spawned)
+        return session
     }
 }

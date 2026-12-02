@@ -25,6 +25,7 @@ final class TorrentViewModel: ObservableObject {
     @Published private(set) var isLoadingCloudList: Bool = false
     @Published private(set) var statusBanner: String?
     @Published var errorMessage: String?
+    @Published var activeVideoPlayerItem: OUTVideoPlayerLaunchItem?
 
     // MARK: - Réglages Débrideur & API Médias
 
@@ -655,6 +656,99 @@ final class TorrentViewModel: ObservableObject {
             explicitCategory: nil
         )
         downloadSingleVersion(entry, forceDebridUnlock: true)
+    }
+
+    func isVideoFile(_ entry: TorrentFileEntry) -> Bool {
+        OUTVideoFormatSupport.isVideoExtension(entry.fileExtension)
+    }
+
+    func watchVideo(_ entry: TorrentFileEntry, titleOverride: String? = nil, forceDebridUnlock: Bool = false) {
+        let displayTitle = titleOverride ?? (entry.parsed.normalizedTitle.isEmpty ? entry.name : entry.parsed.normalizedTitle)
+        let isHTTPDirect = (entry.directURL?.lowercased().hasPrefix("http://") ?? false)
+            || (entry.directURL?.lowercased().hasPrefix("https://") ?? false)
+        let useDebridForStream = forceDebridUnlock || shouldUseDebrid
+
+        if useDebridForStream {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: displayTitle,
+                fileName: entry.name,
+                fileSizeBytes: entry.sizeBytes,
+                source: .debridResolve(
+                    entry: entry,
+                    manifest: activeManifest,
+                    provider: debridConfig.activeProvider,
+                    customBaseURL: debridConfig.customBaseURL,
+                    apiKey: activeDebridAPIKey,
+                    forceUnlock: forceDebridUnlock
+                )
+            )
+        } else if isHTTPDirect, let directStr = entry.directURL, let url = URL(string: directStr) {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: displayTitle,
+                fileName: entry.name,
+                fileSizeBytes: entry.sizeBytes,
+                source: .direct(url: url, isLocalFile: false, sourceLabel: "Streaming direct")
+            )
+        } else {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: displayTitle,
+                fileName: entry.name,
+                fileSizeBytes: entry.sizeBytes,
+                source: .p2pTorrent(entry: entry, manifest: activeManifest)
+            )
+        }
+        AppHaptics.medium()
+    }
+
+    func watchDownloadedVideo(_ task: TorrentDownloadTask) {
+        guard let url = task.localFileURL else { return }
+        activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+            title: task.fileName,
+            fileName: url.lastPathComponent,
+            fileSizeBytes: task.expectedBytes,
+            source: .direct(url: url, isLocalFile: true, sourceLabel: "Fichier local")
+        )
+        AppHaptics.medium()
+    }
+
+    func watchStandaloneVideoURL(_ rawURL: String) {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            errorMessage = "Lien vidéo invalide."
+            return
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("magnet:?") {
+            Task {
+                await loadFromUserInput(trimmed)
+                if let firstVideo = activeManifest?.files.first(where: { isVideoFile($0) }) {
+                    watchVideo(firstVideo)
+                }
+            }
+            return
+        }
+
+        let name = url.lastPathComponent.removingPercentEncoding ?? "video"
+        let cleanName = name.isEmpty ? "video" : name
+        if shouldUseDebrid && hasActiveDebridKey {
+            let entry = TorrentBencodeParser.makeEntry(
+                idPrefix: "stream",
+                index: 1,
+                path: cleanName,
+                sizeBytes: 0,
+                directURL: trimmed,
+                explicitCategory: .movie
+            )
+            watchVideo(entry, titleOverride: cleanName, forceDebridUnlock: true)
+        } else {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: cleanName,
+                fileName: cleanName,
+                fileSizeBytes: 0,
+                source: .direct(url: url, isLocalFile: false, sourceLabel: "Streaming direct")
+            )
+        }
+        AppHaptics.medium()
     }
 
     func downloadFolder(_ node: TorrentFolderNode, destinationFolderName: String? = nil) {

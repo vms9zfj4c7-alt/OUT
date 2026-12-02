@@ -262,6 +262,25 @@ struct MediaVersionPickerView: View {
 
                     Spacer()
 
+                    if viewModel.isVideoFile(chosen.entry) {
+                        Button {
+                            let metaTitle = group.metadata?.title ?? group.displayTitle
+                            viewModel.watchVideo(chosen.entry, titleOverride: metaTitle)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                Text("Regarder")
+                                    .fontWeight(.semibold)
+                            }
+                            .font(.subheadline)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 11)
+                            .background(Color.indigo, in: Capsule())
+                            .foregroundStyle(Color.white)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle())
+                    }
+
                     Button {
                         viewModel.downloadSingleVersion(chosen.entry)
                         dismiss()
@@ -272,7 +291,7 @@ struct MediaVersionPickerView: View {
                                 .fontWeight(.semibold)
                         }
                         .font(.subheadline)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .background(group.category.accentColor, in: Capsule())
                         .foregroundStyle(Color.white)

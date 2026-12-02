@@ -106,6 +106,9 @@ struct TorrentToolView: View {
                 viewModel.renameSavedSource(source.id, newTitle: newTitle, newFolder: newFolder)
             }
         }
+        .fullScreenCover(item: $viewModel.activeVideoPlayerItem) { launchItem in
+            OUTVideoPlayerView(item: launchItem)
+        }
         .fileImporter(
             isPresented: $showingQuickFileImporter,
             allowedContentTypes: [.item],
@@ -702,6 +705,9 @@ struct TorrentToolView: View {
                                     onDownloadFile: { chosenFile in
                                         viewModel.downloadSingleVersion(chosenFile)
                                     },
+                                    onWatchFile: { chosenFile in
+                                        viewModel.watchVideo(chosenFile)
+                                    },
                                     onDownloadFolder: { chosenFolder in
                                         viewModel.downloadFolder(chosenFolder)
                                     },
@@ -723,6 +729,9 @@ struct TorrentToolView: View {
                                     onDownload: {
                                         viewModel.downloadSingleVersion(file)
                                     },
+                                    onWatch: viewModel.isVideoFile(file) ? {
+                                        viewModel.watchVideo(file)
+                                    } : nil,
                                     onDelete: {
                                         viewModel.removeEntryFromActiveManifest(file.id)
                                     }
@@ -944,9 +953,28 @@ struct TorrentToolView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             } else if task.phase == .completed {
-                Label("Enregistré dans l'onglet Fichiers OUT", systemImage: "folder.fill")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.green)
+                HStack(spacing: 10) {
+                    Label("Enregistré dans l'onglet Fichiers OUT", systemImage: "folder.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.green)
+
+                    Spacer()
+
+                    if let localURL = task.localFileURL,
+                       OUTVideoFormatSupport.isVideoExtension(localURL.pathExtension) {
+                        Button {
+                            viewModel.watchDownloadedVideo(task)
+                        } label: {
+                            Label("Regarder", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.indigo, in: Capsule())
+                                .foregroundStyle(Color.white)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle())
+                    }
+                }
             }
         }
         .padding(14)
@@ -1071,6 +1099,7 @@ struct TorrentToolView: View {
 private struct TorrentFolderTreeRow: View {
     let node: TorrentFolderNode
     let onDownloadFile: (TorrentFileEntry) -> Void
+    let onWatchFile: (TorrentFileEntry) -> Void
     let onDownloadFolder: (TorrentFolderNode) -> Void
     let onSaveFolder: (TorrentFolderNode) -> Void
     let onDeleteFolder: (TorrentFolderNode) -> Void
@@ -1151,6 +1180,7 @@ private struct TorrentFolderTreeRow: View {
                         TorrentFolderTreeRow(
                             node: sub,
                             onDownloadFile: onDownloadFile,
+                            onWatchFile: onWatchFile,
                             onDownloadFolder: onDownloadFolder,
                             onSaveFolder: onSaveFolder,
                             onDeleteFolder: onDeleteFolder,
@@ -1163,6 +1193,9 @@ private struct TorrentFolderTreeRow: View {
                             onDownload: {
                                 onDownloadFile(file)
                             },
+                            onWatch: OUTVideoFormatSupport.isVideoExtension(file.fileExtension) ? {
+                                onWatchFile(file)
+                            } : nil,
                             onDelete: {
                                 onDeleteFile(file)
                             }
@@ -1178,6 +1211,7 @@ private struct TorrentFolderTreeRow: View {
 private struct TorrentTreeFileRow: View {
     let entry: TorrentFileEntry
     let onDownload: () -> Void
+    var onWatch: (() -> Void)? = nil
     let onDelete: () -> Void
 
     var body: some View {
@@ -1208,6 +1242,18 @@ private struct TorrentTreeFileRow: View {
 
             Spacer(minLength: 8)
 
+            if let onWatch = onWatch {
+                Button {
+                    onWatch()
+                } label: {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Color.indigo)
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+                .accessibilityLabel("Regarder \(entry.name)")
+            }
+
             Button {
                 onDownload()
             } label: {
@@ -1219,6 +1265,13 @@ private struct TorrentTreeFileRow: View {
             .accessibilityLabel("Télécharger uniquement \(entry.name)")
 
             Menu {
+                if let onWatch = onWatch {
+                    Button {
+                        onWatch()
+                    } label: {
+                        Label("Regarder en streaming", systemImage: "play.fill")
+                    }
+                }
                 Button {
                     onDownload()
                 } label: {

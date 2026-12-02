@@ -60,10 +60,23 @@ struct LocalFilesView: View {
                                     .tint(.orange)
                                 }
                                 .contextMenu {
-                                    Button {
-                                        viewModel.openItem(item)
-                                    } label: {
-                                        Label(item.isDirectory ? "Ouvrir" : "Aperçu", systemImage: item.isDirectory ? "folder" : "eye")
+                                    if !item.isDirectory && OUTVideoFormatSupport.isVideoExtension(item.fileExtension) {
+                                        Button {
+                                            viewModel.openItem(item)
+                                        } label: {
+                                            Label("Regarder (Lecteur vidéo)", systemImage: "play.fill")
+                                        }
+                                        Button {
+                                            viewModel.previewWithQuickLook(item)
+                                        } label: {
+                                            Label("Aperçu QuickLook", systemImage: "eye")
+                                        }
+                                    } else {
+                                        Button {
+                                            viewModel.openItem(item)
+                                        } label: {
+                                            Label(item.isDirectory ? "Ouvrir" : "Aperçu", systemImage: item.isDirectory ? "folder" : "eye")
+                                        }
                                     }
                                     if ftpViewModel.isConnected && !item.isDirectory {
                                         Button {
@@ -247,6 +260,11 @@ struct LocalFilesView: View {
             Color.clear
                 .sheet(item: $viewModel.previewItem) { item in
                     QuickLookPreviewSheet(item: item)
+                }
+
+            Color.clear
+                .fullScreenCover(item: $viewModel.activeVideoPlayerItem) { launchItem in
+                    OUTVideoPlayerView(item: launchItem)
                 }
 
             Color.clear

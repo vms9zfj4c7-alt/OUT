@@ -15,6 +15,7 @@ final class LocalFilesViewModel: ObservableObject {
     @Published private(set) var currentFolderPath: String
     @Published private(set) var navigationDirection: OUTNavigationDirection = .forward
     @Published var previewItem: PreviewFileItem?
+    @Published var activeVideoPlayerItem: OUTVideoPlayerLaunchItem?
     @Published var statusNotice: String?
     @Published var errorMessage: String?
 
@@ -97,13 +98,25 @@ final class LocalFilesViewModel: ObservableObject {
             closeSearch()
             service.enterDirectory(item)
             currentFolderPath = service.currentDirectory.standardizedFileURL.path
+        } else if OUTVideoFormatSupport.isVideoExtension(item.fileExtension) {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: item.name,
+                fileName: item.name,
+                fileSizeBytes: item.size ?? 0,
+                source: .direct(url: item.url, isLocalFile: true, sourceLabel: "Coffre local OUT")
+            )
         } else {
-            let fileURLs = filteredItems.filter { !$0.isDirectory }.map(\.url)
-            if let idx = fileURLs.firstIndex(of: item.url) {
-                previewItem = PreviewFileItem(urls: fileURLs, initialIndex: idx)
-            } else {
-                previewItem = PreviewFileItem(url: item.url)
-            }
+            previewWithQuickLook(item)
+        }
+    }
+
+    func previewWithQuickLook(_ item: LocalFileItem) {
+        guard !item.isDirectory else { return }
+        let fileURLs = filteredItems.filter { !$0.isDirectory }.map(\.url)
+        if let idx = fileURLs.firstIndex(of: item.url) {
+            previewItem = PreviewFileItem(urls: fileURLs, initialIndex: idx)
+        } else {
+            previewItem = PreviewFileItem(url: item.url)
         }
     }
 

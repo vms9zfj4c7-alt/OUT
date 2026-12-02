@@ -133,6 +133,17 @@ struct TorrentSourceInputSheet: View {
                         Label("Débrider et télécharger ce fichier", systemImage: "bolt.circle.fill")
                     }
                     .disabled(directUnlockURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        let urlToStream = directUnlockURL
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            viewModel.watchStandaloneVideoURL(urlToStream)
+                        }
+                    } label: {
+                        Label("Regarder en streaming dans l'app", systemImage: "play.circle.fill")
+                    }
+                    .disabled(directUnlockURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } header: {
                     Text("Débrider un lien direct")
                 } footer: {
