@@ -483,6 +483,20 @@ final class TorrentViewModel: ObservableObject {
         let apiKey = activeDebridAPIKey
         let destDir = resolvedDestinationDirectory(forSubfolder: targetSubfolder)
 
+        if entry.directURL == nil,
+           manifestSnapshot?.rawTorrentData == nil,
+           manifestSnapshot?.magnetURI == nil,
+           manifestSnapshot?.infoHash == nil,
+           entry.debridTorrentID == nil,
+           manifestSnapshot?.debridTorrentID == nil {
+            failTask(
+                taskID,
+                message: "Élément de démonstration sans lien réel : importez un fichier .torrent, un lien magnet ou une liste contenant de vraies URLs."
+            )
+            AppHaptics.warning()
+            return
+        }
+
         let job = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1138,10 +1152,48 @@ final class TorrentViewModel: ObservableObject {
         // Si le lien semble pointer vers un fichier direct volumineux ou un hébergeur connu sans être une liste/torrent
         let listOrTorrentExts = ["torrent", "txt", "json", "csv", "m3u", "m3u8", "dat", "xml"]
         let isExplicitSourceExt = listOrTorrentExts.contains(url.pathExtension.lowercased())
+        let host = (url.host ?? "").lowercased()
+        let knownHosterDomains = [
+            "1fichier.", "rapidgator.", "rg.to", "mega.nz", "mediafire.", "gofile.",
+            "pixeldrain.", "real-debrid.", "alldebrid.", "turbobit.", "ddownload.",
+            "nitroflare.", "katfile.", "workupload.", "vikingfile.", "buzzheavier.",
+            "krakenfiles.", "modsfire.", "uploadhaven.", "usersdrive.", "bunkr.", "qiwi.gg"
+        ]
+        if !isExplicitSourceExt && knownHosterDomains.contains(where: { host.contains($0) }) {
+            let name = url.lastPathComponent.removingPercentEncoding ?? "Lien hébergeur"
+            let entry = TorrentBencodeParser.makeEntry(
+                idPrefix: "link",
+                index: 1,
+                path: (name.isEmpty || name == "/") ? host : name,
+                sizeBytes: 0,
+                directURL: rawURL,
+                explicitCategory: nil
+            )
+            let manifest = TorrentSourceManifest(
+                id: UUID(),
+                title: entry.parsed.normalizedTitle,
+                kind: .directLinks,
+                infoHash: nil,
+                magnetURI: nil,
+                rawTorrentData: nil,
+                trackers: [],
+                files: [entry],
+                rootFolders: [],
+                rootFiles: [entry],
+                totalBytes: 0,
+                debridProvider: nil,
+                debridTorrentID: nil,
+                debridStatus: "Lien prêt à débrider",
+                createdAt: Date(),
+                notes: rawURL
+            )
+            applyManifest(manifest)
+            return
+        }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
-        req.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
         if !isExplicitSourceExt && !lowerPath.hasSuffix("/") {
             var head = URLRequest(url: url)
@@ -1226,6 +1278,39 @@ final class TorrentViewModel: ObservableObject {
             let manifest = try TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: url.lastPathComponent)
             applyManifest(enrichManifestStatusNote(manifest))
         } else {
+            let respMime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let sniff = String(decoding: data.prefix(512), as: UTF8.self).lowercased()
+            if !isExplicitSourceExt && (respMime.contains("text/html") || sniff.contains("<!doctype html") || sniff.contains("<html")) {
+                let name = url.lastPathComponent.removingPercentEncoding ?? "Lien web"
+                let entry = TorrentBencodeParser.makeEntry(
+                    idPrefix: "link",
+                    index: 1,
+                    path: name.isEmpty ? (url.host ?? "Lien") : name,
+                    sizeBytes: 0,
+                    directURL: rawURL,
+                    explicitCategory: nil
+                )
+                let manifest = TorrentSourceManifest(
+                    id: UUID(),
+                    title: entry.parsed.normalizedTitle,
+                    kind: .directLinks,
+                    infoHash: nil,
+                    magnetURI: nil,
+                    rawTorrentData: nil,
+                    trackers: [],
+                    files: [entry],
+                    rootFolders: [],
+                    rootFiles: [entry],
+                    totalBytes: 0,
+                    debridProvider: nil,
+                    debridTorrentID: nil,
+                    debridStatus: "Lien prêt à débrider",
+                    createdAt: Date(),
+                    notes: rawURL
+                )
+                applyManifest(manifest)
+                return
+            }
             let manifest = try TorrentBencodeParser.parseMediaList(data: data, fileName: url.lastPathComponent.isEmpty ? "Catalogue URL" : url.lastPathComponent)
             applyManifest(manifest)
         }

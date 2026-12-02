@@ -450,8 +450,10 @@ enum DebridService {
                 throw TorrentToolError.emptyInput
             }
 
+            // Attend que AllDebrid termine la conversion / cache (statusCode == 4) avant de lire les fichiers
+            _ = try? await waitForAllDebridReady(id: magnetID, apiKey: cleanKey, maxWaitSeconds: 18)
             var files: [TorrentFileEntry] = []
-            for _ in 0..<8 {
+            for _ in 0..<6 {
                 files = (try? await fetchAllDebridMagnetFiles(id: magnetID, apiKey: cleanKey)) ?? []
                 if !files.isEmpty { break }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -465,26 +467,27 @@ enum DebridService {
                 entries: files,
                 provider: .allDebrid,
                 debridTorrentID: "\(magnetID)",
-                statusText: files.isEmpty ? "Conversion en cours" : "Fichiers prêts"
+                statusText: files.isEmpty ? "Conversion en cours sur AllDebrid" : "Fichiers prêts"
             )
 
         case .torbox:
             let createdID = try await createTorBoxTorrent(magnet: magnetURI, rawData: rawTorrentData, apiKey: cleanKey)
             var item = try await fetchTorBoxTorrentByID(id: "\(createdID)", apiKey: cleanKey)
-            for _ in 0..<8 {
+            for _ in 0..<12 {
                 let files = (item["files"] as? [[String: Any]]) ?? []
                 if !files.isEmpty { break }
-                try await Task.sleep(nanoseconds: 1_000_000_000)
+                try await Task.sleep(nanoseconds: 1_200_000_000)
                 item = try await fetchTorBoxTorrentByID(id: "\(createdID)", apiKey: cleanKey)
             }
             return buildTorBoxManifest(from: item, fallbackTitle: titleHint ?? "Torrent TorBox")
 
         case .premiumize:
-            guard let source = magnetURI else {
-                throw TorrentToolError.debridAPIError("Utilisez un lien Magnet pour inspecter instantanément sur Premiumize.")
+            let source = magnetURI ?? titleHint.flatMap { _ in nil }
+            guard let src = source else {
+                throw TorrentToolError.debridAPIError("Utilisez un lien Magnet ou un .torrent avec info_hash pour Premiumize.")
             }
             return try await inspectPremiumizeDirectDL(
-                source: source,
+                source: src,
                 titleHint: titleHint ?? "Torrent Premiumize",
                 apiKey: cleanKey
             )
@@ -497,17 +500,26 @@ enum DebridService {
     /// Fallback optionnel si aucun débrideur n'est encore configuré : tente d'obtenir le .torrent en cache public HTTPS par hash.
     static func fetchPublicCachedTorrentFallback(hash: String) async throws -> Data {
         let cleanHash = hash.uppercased()
-        let urlStr = "https://itorrents.org/torrent/\(cleanHash).torrent"
-        var req = URLRequest(url: URL(string: urlStr)!)
-        req.timeoutInterval = 12
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              data.first == UInt8(ascii: "d") else {
-            throw TorrentToolError.debridAPIError("Métadonnées magnet non disponibles hors débrideur. Configurez votre débrideur pour ouvrir ce magnet.")
+        let lowerHash = hash.lowercased()
+        let candidateURLs = [
+            "https://itorrents.org/torrent/\(cleanHash).torrent",
+            "https://torrage.info/torrent.php?h=\(cleanHash)",
+            "https://btcache.me/torrent/\(cleanHash)",
+            "https://itorrents.org/torrent/\(lowerHash).torrent"
+        ]
+        for urlStr in candidateURLs {
+            guard let url = URL(string: urlStr) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+            if let (data, response) = try? await URLSession.shared.data(for: req),
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               data.first == UInt8(ascii: "d") {
+                return data
+            }
         }
-        return data
+        throw TorrentToolError.debridAPIError("Métadonnées magnet absentes des caches publics.")
     }
 
     // MARK: - Résolution et téléchargement d'UN SEUL fichier exact
@@ -521,24 +533,32 @@ enum DebridService {
         forceDebridURLUnlock: Bool = false,
         onPhase: @escaping (TorrentDownloadPhase) -> Void
     ) async throws -> URL {
-        // 1. Lien direct déjà prêt (HTTP/HTTPS issu d'une liste ou déjà débridé)
+        // 1. Lien direct (HTTP/HTTPS issu d'une liste ou déjà débridé)
         if let direct = entry.directURL, !direct.isEmpty {
             let lower = direct.lowercased()
             if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleanKey.isEmpty {
+                    guard let url = URL(string: direct) else { throw TorrentToolError.noDownloadLinkFound }
+                    return url
+                }
                 if !forceDebridURLUnlock && isLikelyDirectDownloadURL(direct, provider: provider) {
                     guard let url = URL(string: direct) else { throw TorrentToolError.noDownloadLinkFound }
                     return url
                 }
-                if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    guard let url = URL(string: direct) else { throw TorrentToolError.noDownloadLinkFound }
-                    return url
+                do {
+                    return try await unrestrictSingleURL(
+                        direct,
+                        provider: provider,
+                        customBaseURL: customBaseURL,
+                        apiKey: cleanKey
+                    )
+                } catch {
+                    if !forceDebridURLUnlock, looksLikeDirectBinaryFileURL(direct), let fallbackURL = URL(string: direct) {
+                        return fallbackURL
+                    }
+                    throw error
                 }
-                return try await unrestrictSingleURL(
-                    direct,
-                    provider: provider,
-                    customBaseURL: customBaseURL,
-                    apiKey: apiKey
-                )
             } else if lower.hasPrefix("magnet:?") {
                 // Un lien magnet individuel dans une liste
                 let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -570,6 +590,14 @@ enum DebridService {
             throw TorrentToolError.missingDebridAPIKey(provider)
         }
 
+        let resolvedMagnetURI: String? = {
+            if let m = manifest?.magnetURI, !m.isEmpty { return m }
+            if let h = manifest?.infoHash, !h.isEmpty {
+                return TorrentBencodeParser.buildMagnetURI(hash: h, displayName: manifest?.title ?? entry.name, trackers: manifest?.trackers ?? [])
+            }
+            return nil
+        }()
+
         switch provider {
         case .realDebrid:
             onPhase(.preparingDebrid)
@@ -577,64 +605,62 @@ enum DebridService {
             if torrentID == nil {
                 if let rawData = manifest?.rawTorrentData {
                     torrentID = try await addRDTorrentFile(rawData: rawData, apiKey: cleanKey)
-                } else if let magnet = manifest?.magnetURI {
+                } else if let magnet = resolvedMagnetURI {
                     torrentID = try await addRDMagnet(magnet: magnet, apiKey: cleanKey)
                 }
             }
             guard let rdID = torrentID else {
-                throw TorrentToolError.debridAPIError("Impossible d'obtenir l'identifiant du torrent Real-Debrid.")
+                throw TorrentToolError.debridAPIError("Source sans lien magnet ni .torrent exploitable par Real-Debrid.")
             }
 
             var info = try await fetchRDTorrentInfo(id: rdID, apiKey: cleanKey)
-            for _ in 0..<12 where ((info["status"] as? String) == "magnet_conversion") {
+            for _ in 0..<25 where ((info["status"] as? String) == "magnet_conversion") {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 info = try await fetchRDTorrentInfo(id: rdID, apiKey: cleanKey)
             }
 
             let rdFiles = (info["files"] as? [[String: Any]]) ?? []
             let matchedRDFileID = matchRealDebridFileID(entry: entry, in: rdFiles) ?? entry.debridFileID ?? "\(entry.fileIndex)"
-            let currentSelected = rdFiles.filter { ($0["selected"] as? Int ?? 0) == 1 }
+            let currentSelected = rdFiles.filter { ($0["selected"] as? NSNumber)?.intValue == 1 }
             let existingLinks = (info["links"] as? [String]) ?? []
             let currentStatus = (info["status"] as? String) ?? ""
 
             let chosenHosterLink: String
             if currentStatus == "downloaded",
-               let selIndex = currentSelected.firstIndex(where: { "\($0["id"] as? Int ?? -1)" == matchedRDFileID }),
+               let selIndex = currentSelected.firstIndex(where: { "\(($0["id"] as? NSNumber)?.intValue ?? -1)" == matchedRDFileID }),
                selIndex < existingLinks.count {
-                // Déjà téléchargé et correspondance exacte trouvée
                 chosenHosterLink = existingLinks[selIndex]
             } else {
                 // Sélection stricte d'UN SEUL fileID sur Real-Debrid
                 onPhase(.selectingSingleFile)
                 var selectTargetID = rdID
+                var targetFileID = matchedRDFileID
                 if currentStatus != "waiting_files_selection" && currentStatus != "magnet_conversion" {
-                    // Ré-ajoute proprement pour sélectionner uniquement CE fichier si une sélection différente existait
                     if let rawData = manifest?.rawTorrentData {
                         selectTargetID = try await addRDTorrentFile(rawData: rawData, apiKey: cleanKey)
-                    } else if let magnet = manifest?.magnetURI {
+                    } else if let magnet = resolvedMagnetURI {
                         selectTargetID = try await addRDMagnet(magnet: magnet, apiKey: cleanKey)
-                    } else if let hash = manifest?.infoHash {
-                        selectTargetID = try await addRDMagnet(
-                            magnet: TorrentBencodeParser.buildMagnetURI(hash: hash),
-                            apiKey: cleanKey
-                        )
                     }
                     var waitInfo = try await fetchRDTorrentInfo(id: selectTargetID, apiKey: cleanKey)
-                    for _ in 0..<12 where ((waitInfo["status"] as? String) == "magnet_conversion") {
+                    for _ in 0..<25 where ((waitInfo["status"] as? String) == "magnet_conversion") {
                         try await Task.sleep(nanoseconds: 1_000_000_000)
                         waitInfo = try await fetchRDTorrentInfo(id: selectTargetID, apiKey: cleanKey)
                     }
+                    let refreshedFiles = (waitInfo["files"] as? [[String: Any]]) ?? []
+                    if let rematched = matchRealDebridFileID(entry: entry, in: refreshedFiles) {
+                        targetFileID = rematched
+                    }
                 }
 
-                try await selectRDFileIDs(id: selectTargetID, fileIDs: [matchedRDFileID], apiKey: cleanKey)
+                try await selectRDFileIDs(id: selectTargetID, fileIDs: [targetFileID], apiKey: cleanKey)
                 onPhase(.waitingDebridReady)
 
                 var readyInfo = try await fetchRDTorrentInfo(id: selectTargetID, apiKey: cleanKey)
                 var attempts = 0
-                while ((readyInfo["status"] as? String) != "downloaded") && attempts < 45 {
+                while ((readyInfo["status"] as? String) != "downloaded") && attempts < 60 {
                     let st = (readyInfo["status"] as? String) ?? ""
                     if ["magnet_error", "error", "virus", "dead"].contains(st) {
-                        throw TorrentToolError.debridAPIError("Real-Debrid a refusé ce torrent (\(st)).")
+                        throw TorrentToolError.debridAPIError("Real-Debrid a renvoyé l'état : \(st).")
                     }
                     attempts += 1
                     try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -643,7 +669,7 @@ enum DebridService {
 
                 guard (readyInfo["status"] as? String) == "downloaded",
                       let finalLink = (readyInfo["links"] as? [String])?.first else {
-                    throw TorrentToolError.fileNotCachedOrTimedOut("Real-Debrid continue de télécharger le fichier côté serveur. Ouvrez l'onglet Débrideur dans quelques instants.")
+                    throw TorrentToolError.fileNotCachedOrTimedOut("Real-Debrid télécharge encore ce fichier côté serveur. Réessayez dans l'onglet Débrideur.")
                 }
                 chosenHosterLink = finalLink
             }
@@ -666,21 +692,28 @@ enum DebridService {
                     apiKey: cleanKey
                 )
             }
-            guard let inspected = try? await inspectMagnetOrTorrentViaDebrid(
-                magnetURI: manifest?.magnetURI,
-                rawTorrentData: manifest?.rawTorrentData,
-                titleHint: manifest?.title,
-                provider: .allDebrid,
-                customBaseURL: customBaseURL,
-                apiKey: cleanKey
-            ) else {
-                throw TorrentToolError.debridAPIError("Impossible de préparer ce fichier sur AllDebrid.")
+
+            let magnetID: Int
+            if let existingStr = entry.debridTorrentID ?? manifest?.debridTorrentID,
+               let parsedID = Int(existingStr) {
+                magnetID = parsedID
+            } else if let rawData = manifest?.rawTorrentData {
+                magnetID = try await uploadAllDebridTorrentFile(rawData: rawData, apiKey: cleanKey).id
+            } else if let magnet = resolvedMagnetURI {
+                magnetID = try await uploadAllDebridMagnet(magnet: magnet, apiKey: cleanKey).id
+            } else {
+                throw TorrentToolError.debridAPIError("Source sans lien magnet ni .torrent exploitable par AllDebrid.")
             }
-            let matched = matchEntryByPathOrName(target: entry, candidates: inspected.files)
-            guard let link = matched?.debridFileID ?? matched?.directURL else {
-                throw TorrentToolError.fileNotCachedOrTimedOut("Ce torrent n'est pas encore prêt sur AllDebrid.")
-            }
+
+            onPhase(.waitingDebridReady)
+            try await waitForAllDebridReady(id: magnetID, apiKey: cleanKey, maxWaitSeconds: 60)
+
             onPhase(.selectingSingleFile)
+            let files = try await fetchAllDebridMagnetFiles(id: magnetID, apiKey: cleanKey)
+            let matched = matchEntryByPathOrName(target: entry, candidates: files)
+            guard let link = matched?.debridFileID ?? matched?.directURL else {
+                throw TorrentToolError.fileNotCachedOrTimedOut("Lien du fichier introuvable sur AllDebrid.")
+            }
             return try await unrestrictSingleURL(
                 link,
                 provider: .allDebrid,
@@ -693,18 +726,20 @@ enum DebridService {
             let torrentID: String
             if let existing = entry.debridTorrentID ?? manifest?.debridTorrentID {
                 torrentID = existing
-            } else {
+            } else if manifest?.rawTorrentData != nil || resolvedMagnetURI != nil {
                 let created = try await createTorBoxTorrent(
-                    magnet: manifest?.magnetURI,
+                    magnet: resolvedMagnetURI,
                     rawData: manifest?.rawTorrentData,
                     apiKey: cleanKey
                 )
                 torrentID = "\(created)"
+            } else {
+                throw TorrentToolError.debridAPIError("Source sans lien magnet ni .torrent exploitable par TorBox.")
             }
 
             onPhase(.waitingDebridReady)
             var item = try await fetchTorBoxTorrentByID(id: torrentID, apiKey: cleanKey)
-            for _ in 0..<30 {
+            for _ in 0..<40 {
                 let present = ((item["download_present"] as? Bool) ?? false) || ((item["download_finished"] as? Bool) ?? false)
                 if present { break }
                 try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -712,8 +747,8 @@ enum DebridService {
             }
 
             let tbFiles = (item["files"] as? [[String: Any]]) ?? []
-            let fid = entry.debridFileID
-                ?? matchTorBoxFileID(entry: entry, in: tbFiles)
+            let fid = matchTorBoxFileID(entry: entry, in: tbFiles)
+                ?? (entry.debridTorrentID != nil ? entry.debridFileID : nil)
                 ?? "\(max(0, entry.fileIndex - 1))"
 
             onPhase(.selectingSingleFile)
@@ -739,8 +774,8 @@ enum DebridService {
 
         case .premiumize:
             onPhase(.preparingDebrid)
-            guard let magnet = manifest?.magnetURI else {
-                throw TorrentToolError.debridAPIError("Lien magnet requis pour Premiumize directdl.")
+            guard let magnet = resolvedMagnetURI else {
+                throw TorrentToolError.debridAPIError("Lien magnet ou info_hash requis pour Premiumize.")
             }
             let inspected = try await inspectPremiumizeDirectDL(
                 source: magnet,
@@ -1065,6 +1100,37 @@ enum DebridService {
         return (id, first["name"] as? String)
     }
 
+    private static func waitForAllDebridReady(id: Int, apiKey: String, maxWaitSeconds: Int) async throws {
+        let attempts = max(1, maxWaitSeconds / 2)
+        for _ in 0..<attempts {
+            let data = try await request(
+                url: "\(adBase)/v4.1/magnet/status?id=\(id)",
+                headers: ["Authorization": "Bearer \(apiKey)"]
+            )
+            let env = try parseJSONDictionary(data)
+            try validateAllDebridEnvelope(env)
+            let magnetsRaw = (env["data"] as? [String: Any])?["magnets"]
+            let item: [String: Any]?
+            if let dict = magnetsRaw as? [String: Any] {
+                item = dict
+            } else if let arr = magnetsRaw as? [[String: Any]] {
+                item = arr.first
+            } else {
+                item = nil
+            }
+            if let item {
+                let code = (item["statusCode"] as? NSNumber)?.intValue ?? 0
+                if code == 4 { return }
+                if code >= 5 {
+                    let msg = (item["status"] as? String) ?? "Erreur AllDebrid (\(code))"
+                    throw TorrentToolError.debridAPIError(msg)
+                }
+            }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        throw TorrentToolError.fileNotCachedOrTimedOut("AllDebrid met encore ce torrent en cache. Patientez quelques instants.")
+    }
+
     private static func fetchAllDebridMagnetFiles(id: Int, apiKey: String) async throws -> [TorrentFileEntry] {
         let body = formEncoded([("id[]", "\(id)")])
         let data = try await request(
@@ -1145,10 +1211,25 @@ enum DebridService {
         let env = try parseJSONDictionary(data)
         try validateTorBoxEnvelope(env)
         let payload = env["data"] as? [String: Any]
-        guard let tid = (payload?["torrent_id"] as? NSNumber)?.intValue else {
-            throw TorrentToolError.debridAPIError("TorBox a mis ce torrent en file d'attente sans identifiant immédiat.")
+        if let tid = (payload?["torrent_id"] as? NSNumber)?.intValue {
+            return tid
         }
-        return tid
+        if let qid = (payload?["queued_id"] as? NSNumber)?.intValue {
+            return qid
+        }
+        if let hash = payload?["hash"] as? String, !hash.isEmpty {
+            let listData = try await request(
+                url: "\(tbBase)/torrents/mylist?bypass_cache=true",
+                headers: ["Authorization": "Bearer \(apiKey)"]
+            )
+            let listEnv = try parseJSONDictionary(listData)
+            if let rows = listEnv["data"] as? [[String: Any]],
+               let found = rows.first(where: { (($0["hash"] as? String) ?? "").caseInsensitiveCompare(hash) == .orderedSame }),
+               let existingID = (found["id"] as? NSNumber)?.intValue {
+                return existingID
+            }
+        }
+        throw TorrentToolError.debridAPIError("TorBox a mis ce torrent en file d'attente sans identifiant immédiat.")
     }
 
     private static func fetchTorBoxTorrentByID(id: String, apiKey: String) async throws -> [String: Any] {
@@ -1371,23 +1452,24 @@ enum DebridService {
     }
 
     private static func matchRealDebridFileID(entry: TorrentFileEntry, in rdFiles: [[String: Any]]) -> String? {
-        if let targetID = entry.debridFileID,
-           rdFiles.contains(where: { "\($0["id"] as? Int ?? -1)" == targetID }) {
+        if entry.debridTorrentID != nil,
+           let targetID = entry.debridFileID,
+           rdFiles.contains(where: { "\(($0["id"] as? NSNumber)?.intValue ?? -1)" == targetID }) {
             return targetID
         }
         let targetName = entry.name.lowercased()
-        let targetPath = entry.path.lowercased()
+        let targetPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
         if let byPath = rdFiles.first(where: {
             let p = (($0["path"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            return p == targetPath || p.hasSuffix("/\(targetName)")
-        }), let id = byPath["id"] as? Int {
+            return p == targetPath || p.hasSuffix("/\(targetName)") || p == targetName
+        }), let id = (byPath["id"] as? NSNumber)?.intValue {
             return "\(id)"
         }
         if let bySizeAndName = rdFiles.first(where: {
             let p = (($0["path"] as? String) ?? "").lowercased()
             let bytes = ($0["bytes"] as? NSNumber)?.int64Value ?? -1
             return p.hasSuffix(targetName) && (entry.sizeBytes <= 0 || bytes == entry.sizeBytes)
-        }), let id = bySizeAndName["id"] as? Int {
+        }), let id = (bySizeAndName["id"] as? NSNumber)?.intValue {
             return "\(id)"
         }
         return nil
@@ -1420,7 +1502,11 @@ enum DebridService {
         let hosterPatterns = [
             "1fichier.com", "rapidgator.net", "rg.to", "nitroflare", "uploaded.",
             "mega.nz", "mediafire.com", "turbobit", "ddownload", "katfile",
-            "send.cm", "pixeldrain.com/u/", "real-debrid.com/d/", "alldebrid.com/f/"
+            "send.cm", "pixeldrain.com/u/", "real-debrid.com/d/", "alldebrid.com/f/",
+            "gofile.io", "buzzheavier.com", "vikingfile.com", "krakenfiles.com",
+            "modsfire.com", "workupload.com", "uploadhaven.com", "usersdrive.com",
+            "terabox", "hxfile.co", "uploady.io", "filerice.com", "smash.com",
+            "bunkr", "qiwi.gg", "uptobox", "dailyuploads"
         ]
         if hosterPatterns.contains(where: { lower.contains($0) }) {
             return false
@@ -1428,7 +1514,20 @@ enum DebridService {
         if provider == .allDebrid && lower.contains("alldebrid.com") {
             return false
         }
+        if !looksLikeDirectBinaryFileURL(urlString) {
+            return false
+        }
         return true
+    }
+
+    private static func looksLikeDirectBinaryFileURL(_ urlString: String) -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        let ext = url.pathExtension.lowercased()
+        let directExts: Set<String> = [
+            "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "iso",
+            "nsp", "xci", "cia", "3ds", "zip", "rar", "7z", "tar", "gz", "bin", "dmg", "pkg"
+        ]
+        return directExts.contains(ext)
     }
 
     private static func rdStatusLabel(_ status: String) -> String {
@@ -1527,7 +1626,7 @@ enum DebridService {
 
     private static func formEncoded(_ pairs: [(String, String)]) -> Data {
         var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "+&=/?:")
+        allowed.remove(charactersIn: "+&=/?:;#@!$'()*[],")
         let encoded = pairs.map { key, value in
             let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
             let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
@@ -1599,7 +1698,9 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         fileName: String
     ) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
-            let task = session.downloadTask(with: url)
+            var req = URLRequest(url: url)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            let task = session.downloadTask(with: req)
             let now = Date()
             let job = ActiveJob(
                 taskID: jobID,
@@ -1667,6 +1768,16 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         }
         sessionTaskIDByJobID.removeValue(forKey: job.taskID)
         lock.unlock()
+
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
+            let preview = (try? Data(contentsOf: location)).flatMap {
+                String(data: $0.prefix(180), encoding: .utf8)
+            } ?? ""
+            job.continuation.resume(
+                throwing: TorrentToolError.networkFailure("Le serveur a renvoyé HTTP \(http.statusCode)\(preview.isEmpty ? "" : " : \(preview)")")
+            )
+            return
+        }
 
         do {
             let safeName = sanitizeFileName(

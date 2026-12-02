@@ -23,18 +23,23 @@ enum DirectTorrentEngine {
         case haveAll
         case haveNone
         case piece(index: Int, begin: Int, block: [UInt8])
+        case rejectRequest(index: Int, begin: Int, length: Int)
         case extended(id: UInt8, payload: [UInt8])
         case other(UInt8)
     }
 
-    // Trackers publics fiables utilisés uniquement en renfort si le magnet en a peu ou aucun
+    // Trackers publics fiables (UDP + HTTPS + HTTP) utilisés en renfort si le magnet en a peu ou aucun
     private static let fallbackPublicTrackers: [String] = [
         "udp://tracker.opentrackr.org:1337/announce",
+        "https://tracker.opentrackr.org:443/announce",
         "udp://open.stealth.si:80/announce",
         "udp://tracker.torrent.eu.org:451/announce",
         "udp://exodus.desync.com:6969/announce",
         "udp://explodie.org:6969/announce",
-        "https://tracker.opentrackr.org:443/announce"
+        "https://tracker.tamersunion.org:443/announce",
+        "https://tracker.gbitt.info:443/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+        "udp://tracker.bittor.pw:1337/announce"
     ]
 
     private static let dhtBootstrapNodes: [(host: String, port: UInt16)] = [
@@ -178,6 +183,7 @@ enum DirectTorrentEngine {
 
         let workerCount = min(14, max(4, initialPeers.count))
         var latestReannounce = Date()
+        var discoveryRetries = 0
         let transferStartedAt = Date()
 
         onStatus("Connexion aux pairs P2P...")
@@ -209,18 +215,20 @@ enum DirectTorrentEngine {
                         return
                     }
 
-                    if snap.activePeers == 0 && snap.pendingPeerCount == 0 && snap.verifiedTargetBytes == 0 && now.timeIntervalSince(transferStartedAt) > 25 {
+                    if snap.activePeers == 0 && snap.pendingPeerCount == 0 && snap.verifiedTargetBytes == 0
+                        && discoveryRetries >= 2 && now.timeIntervalSince(transferStartedAt) > 60 {
                         throw TorrentToolError.networkFailure("Aucun pair P2P disponible pour envoyer ce fichier actuellement.")
                     }
 
                     // Ré-interroge les trackers/DHT si on manque de pairs en cours de route
-                    if snap.pendingPeerCount == 0 && snap.activePeers < 2 && now.timeIntervalSince(latestReannounce) > 15 {
+                    if snap.pendingPeerCount == 0 && snap.activePeers < 2 && now.timeIntervalSince(latestReannounce) > 10 {
                         latestReannounce = now
+                        discoveryRetries += 1
                         let fresh = await discoverPeers(
                             infoHashBytes: layout.infoHashBytes,
                             peerID: peerID,
                             trackers: mergedTrackers,
-                            maxPeers: 60
+                            maxPeers: 80
                         )
                         await coordinator.enqueuePeers(fresh)
                     }
@@ -278,7 +286,7 @@ enum DirectTorrentEngine {
             combinedTrackers.append(pub)
         }
 
-        let limitedTrackers = Array(combinedTrackers.prefix(12))
+        let limitedTrackers = Array(combinedTrackers.prefix(16))
         var discovered: Set<PeerEndpoint> = []
 
         await withTaskGroup(of: [PeerEndpoint].self) { group in
@@ -288,7 +296,7 @@ enum DirectTorrentEngine {
                 }
             }
             group.addTask {
-                await queryMainlineDHT(infoHashBytes: infoHashBytes, maxNodesToFollow: 8)
+                await queryMainlineDHT(infoHashBytes: infoHashBytes, maxNodesToFollow: 14)
             }
 
             for await batch in group {
@@ -409,7 +417,8 @@ enum DirectTorrentEngine {
     private static func queryMainlineDHT(infoHashBytes: [UInt8], maxNodesToFollow: Int) async -> [PeerEndpoint] {
         let myNodeID = (0..<20).map { _ in UInt8.random(in: 0...255) }
         var foundPeers: Set<PeerEndpoint> = []
-        var nextNodes: [(host: String, port: UInt16)] = []
+        var visitedNodes: Set<PeerEndpoint> = []
+        var frontier: [(nodeID: [UInt8]?, endpoint: PeerEndpoint)] = []
 
         func buildGetPeersPacket() -> Data {
             let args: TorrentBencodeParser.BencodeNode = .dictionary([
@@ -425,9 +434,21 @@ enum DirectTorrentEngine {
             return TorrentBencodeParser.encode(msg)
         }
 
+        func xorCloser(_ a: [UInt8]?, _ b: [UInt8]?) -> Bool {
+            guard let lhs = a, lhs.count == 20 else { return false }
+            guard let rhs = b, rhs.count == 20 else { return true }
+            for i in 0..<20 {
+                let da = lhs[i] ^ infoHashBytes[i]
+                let db = rhs[i] ^ infoHashBytes[i]
+                if da != db { return da < db }
+            }
+            return false
+        }
+
         let queryPayload = buildGetPeersPacket()
 
-        await withTaskGroup(of: (peers: [PeerEndpoint], nodes: [(String, UInt16)]).self) { group in
+        // Étape 1 : Noeuds bootstrap Mainline DHT
+        await withTaskGroup(of: (peers: [PeerEndpoint], nodes: [(nodeID: [UInt8], endpoint: PeerEndpoint)]).self) { group in
             for bootstrap in dhtBootstrapNodes {
                 group.addTask {
                     await singleDHTQuery(host: bootstrap.host, port: bootstrap.port, payload: queryPayload)
@@ -435,20 +456,42 @@ enum DirectTorrentEngine {
             }
             for await res in group {
                 res.peers.forEach { foundPeers.insert($0) }
-                nextNodes.append(contentsOf: res.nodes)
+                for n in res.nodes where !visitedNodes.contains(n.endpoint) {
+                    frontier.append((n.nodeID, n.endpoint))
+                }
             }
         }
 
-        if foundPeers.count < 25 && !nextNodes.isEmpty {
-            let round2Nodes = Array(nextNodes.prefix(maxNodesToFollow))
-            await withTaskGroup(of: (peers: [PeerEndpoint], nodes: [(String, UInt16)]).self) { group in
-                for node in round2Nodes {
+        // Étapes 2 à 4 : Descente itérative Kademlia vers les noeuds les plus proches de l'infoHash
+        for _ in 0..<3 {
+            if foundPeers.count >= 45 || frontier.isEmpty { break }
+            let sorted = frontier.sorted { xorCloser($0.nodeID, $1.nodeID) }
+            var batch: [PeerEndpoint] = []
+            var remaining: [(nodeID: [UInt8]?, endpoint: PeerEndpoint)] = []
+
+            for candidate in sorted {
+                if visitedNodes.contains(candidate.endpoint) { continue }
+                if batch.count < maxNodesToFollow {
+                    visitedNodes.insert(candidate.endpoint)
+                    batch.append(candidate.endpoint)
+                } else {
+                    remaining.append(candidate)
+                }
+            }
+            frontier = remaining
+            if batch.isEmpty { break }
+
+            await withTaskGroup(of: (peers: [PeerEndpoint], nodes: [(nodeID: [UInt8], endpoint: PeerEndpoint)]).self) { group in
+                for ep in batch {
                     group.addTask {
-                        await singleDHTQuery(host: node.host, port: node.port, payload: queryPayload)
+                        await singleDHTQuery(host: ep.host, port: ep.port, payload: queryPayload)
                     }
                 }
                 for await res in group {
                     res.peers.forEach { foundPeers.insert($0) }
+                    for n in res.nodes where !visitedNodes.contains(n.endpoint) {
+                        frontier.append((n.nodeID, n.endpoint))
+                    }
                 }
             }
         }
@@ -460,7 +503,7 @@ enum DirectTorrentEngine {
         host: String,
         port: UInt16,
         payload: Data
-    ) async -> (peers: [PeerEndpoint], nodes: [(String, UInt16)]) {
+    ) async -> (peers: [PeerEndpoint], nodes: [(nodeID: [UInt8], endpoint: PeerEndpoint)]) {
         let sock = UDPExchangeSocket(host: host, port: port)
         defer { sock.close() }
         do {
@@ -478,17 +521,18 @@ enum DirectTorrentEngine {
                 }
             }
 
-            var nodes: [(String, UInt16)] = []
+            var nodes: [(nodeID: [UInt8], endpoint: PeerEndpoint)] = []
             if let compactNodes = rDict.dictValue(for: "nodes")?.rawBytesValue() {
                 var idx = 0
                 while idx + 26 <= compactNodes.count {
+                    let nid = Array(compactNodes[idx..<(idx + 20)])
                     let ip0 = compactNodes[idx + 20]
                     let ip1 = compactNodes[idx + 21]
                     let ip2 = compactNodes[idx + 22]
                     let ip3 = compactNodes[idx + 23]
                     let p = (UInt16(compactNodes[idx + 24]) << 8) | UInt16(compactNodes[idx + 25])
                     if p > 0 && ip0 != 0 && ip0 != 127 {
-                        nodes.append(("\(ip0).\(ip1).\(ip2).\(ip3)", p))
+                        nodes.append((nid, PeerEndpoint(host: "\(ip0).\(ip1).\(ip2).\(ip3)", port: p)))
                     }
                     idx += 26
                 }
@@ -506,8 +550,8 @@ enum DirectTorrentEngine {
         infoHashBytes: [UInt8],
         peerID: [UInt8]
     ) async throws -> Data {
-        let maxTry = min(peers.count, 30)
-        let batchSize = 8
+        let maxTry = min(peers.count, 50)
+        let batchSize = 12
         var cursor = 0
 
         while cursor < maxTry {
@@ -1023,12 +1067,12 @@ enum DirectTorrentEngine {
             var isChoked = true
             var peerHasAll = false
             var availablePieces: Set<Int> = []
-            let maxPipeline = 6
+            let maxPipeline = 14
 
             while !Task.isCancelled {
                 if await coordinator.isCompleted() { return }
 
-                let msg = try await socket.readWireMessage(timeoutSeconds: 18.0)
+                let msg = try await socket.readWireMessage(timeoutSeconds: 32.0)
                 guard let msg = msg else { continue }
 
                 switch msg {
@@ -1037,6 +1081,11 @@ enum DirectTorrentEngine {
 
                 case .choke:
                     isChoked = true
+                    for b in pendingBlocks {
+                        await coordinator.releaseRequestedBlock(pieceIndex: b.index, begin: b.begin)
+                    }
+                    pendingBlocks.removeAll()
+                    try? await socket.send(buildSimpleWireMessage(id: 2))
 
                 case .unchoke:
                     isChoked = false
@@ -1072,6 +1121,10 @@ enum DirectTorrentEngine {
                         let pexPeers = parseCompactIPv4Peers(added)
                         await coordinator.enqueuePeers(pexPeers)
                     }
+
+                case .rejectRequest(let index, let begin, _):
+                    pendingBlocks.removeAll { $0.index == index && $0.begin == begin }
+                    await coordinator.releaseRequestedBlock(pieceIndex: index, begin: begin)
 
                 case .piece(let index, let begin, let block):
                     pendingBlocks.removeAll { $0.index == index && $0.begin == begin }
@@ -1136,7 +1189,8 @@ enum DirectTorrentEngine {
             (key: Array("ut_pex".utf8), value: .integer(Int64(utPexID)))
         ], rawStart: 0, rawEnd: 0)
         let root: TorrentBencodeParser.BencodeNode = .dictionary([
-            (key: Array("m".utf8), value: mDict)
+            (key: Array("m".utf8), value: mDict),
+            (key: Array("reqq".utf8), value: .integer(250))
         ], rawStart: 0, rawEnd: 0)
         let payload = TorrentBencodeParser.encode(root)
 
@@ -1265,7 +1319,7 @@ enum DirectTorrentEngine {
             if len == 0 {
                 return .keepAlive
             }
-            guard len > 0 && len <= 131_072 else {
+            guard len > 0 && len <= 4_194_304 else {
                 throw TorrentToolError.networkFailure("Message BitTorrent trop volumineux.")
             }
             let payload = try await readExact(len, timeoutSeconds: timeoutSeconds)
@@ -1287,6 +1341,12 @@ enum DirectTorrentEngine {
                 return .piece(index: idx, begin: begin, block: Array(payload[9...]))
             case 14: return .haveAll
             case 15: return .haveNone
+            case 16:
+                guard payload.count >= 13 else { return nil }
+                let idx = Int(readUInt32(payload, at: 1))
+                let begin = Int(readUInt32(payload, at: 5))
+                let length = Int(readUInt32(payload, at: 9))
+                return .rejectRequest(index: idx, begin: begin, length: length)
             case 20:
                 guard payload.count >= 2 else { return nil }
                 return .extended(id: payload[1], payload: Array(payload[2...]))
@@ -1389,23 +1449,23 @@ enum DirectTorrentEngine {
                 }
                 timer.resume()
 
+                self.connection.receiveMessage { data, _, _, rErr in
+                    guard gate.tryEnter() else { return }
+                    timer.cancel()
+                    if let rErr = rErr {
+                        cont.resume(throwing: rErr)
+                    } else if let data = data {
+                        cont.resume(returning: data)
+                    } else {
+                        cont.resume(throwing: TorrentToolError.networkFailure("Paquet UDP vide."))
+                    }
+                }
+
                 connection.send(content: payload, completion: .contentProcessed { err in
                     if let err = err {
                         if gate.tryEnter() {
                             timer.cancel()
                             cont.resume(throwing: err)
-                        }
-                        return
-                    }
-                    self.connection.receiveMessage { data, _, _, rErr in
-                        guard gate.tryEnter() else { return }
-                        timer.cancel()
-                        if let rErr = rErr {
-                            cont.resume(throwing: rErr)
-                        } else if let data = data {
-                            cont.resume(returning: data)
-                        } else {
-                            cont.resume(throwing: TorrentToolError.networkFailure("Paquet UDP vide."))
                         }
                     }
                 })
