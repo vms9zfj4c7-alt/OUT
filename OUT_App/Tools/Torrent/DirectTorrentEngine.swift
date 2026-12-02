@@ -1619,7 +1619,7 @@ enum DirectTorrentEngine {
             }
         }
 
-        private func readHTTPHeader(on connection: NWConnection, buffer: Data, completion: @escaping (String?) -> Void) {
+        private func readHTTPHeader(on connection: NWConnection, buffer: Data, completion: @escaping @Sendable (String?) -> Void) {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
                 guard let self else {
                     completion(nil)
@@ -1819,24 +1819,20 @@ enum DirectTorrentEngine {
 
         let tcpParams = NWParameters.tcp
         tcpParams.allowLocalEndpointReuse = true
-        let listener = try NWListener(using: tcpParams, on: .any)
+        let listener = try NWListener(using: tcpParams)
 
         let assignedPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            var didResume = false
+            let oneShot = OneShotPortContinuation(cont)
             let queue = DispatchQueue(label: "com.out.p2p.listener.boot")
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if !didResume, let p = listener.port?.rawValue, p > 0 {
-                        didResume = true
-                        cont.resume(returning: p)
+                    if let p = listener.port?.rawValue, p > 0 {
+                        oneShot.resume(returning: p)
                     }
                 case .failed(let err):
-                    if !didResume {
-                        didResume = true
-                        listener.cancel()
-                        cont.resume(throwing: err)
-                    }
+                    listener.cancel()
+                    oneShot.resume(throwing: err)
                 default:
                     break
                 }
@@ -1924,5 +1920,30 @@ enum DirectTorrentEngine {
 
         session.attachTasks(spawned)
         return session
+    }
+
+    private final class OneShotPortContinuation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<UInt16, Error>?
+
+        init(_ continuation: CheckedContinuation<UInt16, Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(returning port: UInt16) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: port)
+        }
+
+        func resume(throwing error: Error) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(throwing: error)
+        }
     }
 }

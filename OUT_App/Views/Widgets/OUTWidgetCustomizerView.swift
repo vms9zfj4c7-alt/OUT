@@ -100,7 +100,7 @@ struct OUTWidgetCustomizerView: View {
                             colors: [
                                 custom.effectivePrimaryColor.opacity(0.28),
                                 custom.effectiveSecondaryColor.opacity(0.22),
-                                Color(.systemIndigo).opacity(0.16)
+                                Color.indigo.opacity(0.16)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -185,71 +185,12 @@ struct OUTWidgetCustomizerView: View {
             widgetFrameSurface {
                 switch previewSize {
                 case .small:
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 4) {
-                            Image(systemName: custom.homeDisplayMode.symbolName)
-                                .font(.caption2.weight(.bold))
-                                .foregroundColor(accentFg)
-                            Text(resolvedHeaderTitle(for: resolvedMode))
-                                .font(.caption2.weight(.bold))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        if resolvedMode == .cantineToday, let menu = snap.todayMenu {
-                            Text(menu.mainCourse)
-                                .font(.footnote.weight(.bold))
-                                .lineLimit(2)
-                            if let side = menu.sideDish {
-                                Text(side)
-                                    .font(.caption2)
-                                    .foregroundColor(secondaryFg)
-                                    .lineLimit(1)
-                            }
-                            if custom.showCantineStarterAndDessert, let dessert = menu.dessert {
-                                Text(dessert)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundColor(accentFg)
-                                    .lineLimit(1)
-                            }
-                        } else if resolvedMode == .coursesOnly, let ev = snap.nextCalendarEvents.first {
-                            Text(ev.title)
-                                .font(.footnote.weight(.bold))
-                                .lineLimit(2)
-                            Text(ev.timeText)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(ev.isHappeningNow ? accentFg : secondaryFg)
-                            if custom.showCourseRoomAndSource, let room = ev.location {
-                                Text(room)
-                                    .font(.caption2)
-                                    .foregroundColor(secondaryFg)
-                            }
-                        } else {
-                            if let menu = snap.todayMenu {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "fork.knife")
-                                        .font(.caption2)
-                                        .foregroundColor(accentFg)
-                                    Text(menu.mainCourse)
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                            }
-                            Divider().opacity(0.3)
-                            if let ev = snap.nextCalendarEvents.first {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "clock")
-                                        .font(.caption2)
-                                        .foregroundColor(accentFg)
-                                    Text(ev.title)
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                Text(ev.timeText)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundColor(secondaryFg)
-                            }
-                        }
-                    }
+                    previewSmallBody(
+                        mode: resolvedMode,
+                        snap: snap,
+                        accentFg: accentFg,
+                        secondaryFg: secondaryFg
+                    )
                     .frame(width: 146, height: 126, alignment: .leading)
 
                 case .medium, .lockScreen:
@@ -262,82 +203,171 @@ struct OUTWidgetCustomizerView: View {
                     .frame(maxWidth: .infinity, height: 126, alignment: .leading)
 
                 case .large:
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label(resolvedHeaderTitle(for: resolvedMode), systemImage: custom.homeDisplayMode.symbolName)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundColor(accentFg)
-                            Spacer()
-                            if custom.showCantineSchoolName, let school = snap.todayMenu?.schoolName {
-                                Text(school)
-                                    .font(.caption2)
-                                    .foregroundColor(secondaryFg)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        if resolvedMode != .coursesOnly && resolvedMode != .transfersAndVault, let menu = snap.todayMenu {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("MENU DU JOUR")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundColor(accentFg)
-                                if custom.showCantineStarterAndDessert, let starter = menu.starter {
-                                    Text("Entrée : \(starter)")
-                                        .font(.caption2)
-                                        .foregroundColor(secondaryFg)
-                                        .lineLimit(1)
-                                }
-                                Text(menu.mainCourse)
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                                if custom.showCantineStarterAndDessert, let dessert = menu.dessert {
-                                    Text("Dessert : \(dessert)")
-                                        .font(.caption2)
-                                        .foregroundColor(accentFg)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(custom.prefersLightForeground ? 0.14 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-
-                        if resolvedMode != .cantineToday && resolvedMode != .transfersAndVault {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(snap.nextCalendarEvents.prefix(min(custom.maxCoursesInWidget, 3)))) { ev in
-                                    HStack(spacing: 6) {
-                                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(ev.isHappeningNow ? accentFg : secondaryFg.opacity(0.45))
-                                            .frame(width: 2.5, height: 18)
-                                        Text(ev.title)
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text([ev.timeText, custom.showCourseRoomAndSource ? ev.location : nil].compactMap { $0 }.joined(separator: " • "))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundColor(secondaryFg)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(minLength: 0)
-                        HStack {
-                            Text("\(snap.localFilesCount) fichiers • \(snap.localTotalSizeText)")
-                            Spacer()
-                            if let wifi = snap.wifiIPv4 {
-                                Text("Wi-Fi \(wifi)")
-                            }
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(secondaryFg)
-                    }
+                    previewLargeBody(
+                        mode: resolvedMode,
+                        snap: snap,
+                        accentFg: accentFg,
+                        secondaryFg: secondaryFg
+                    )
                     .frame(maxWidth: .infinity, height: 194, alignment: .leading)
                 }
             }
             .foregroundColor(custom.prefersLightForeground ? .white : .primary)
             .shadow(color: primary.opacity(0.18), radius: 14, y: 6)
+        }
+    }
+
+    @ViewBuilder
+    private func previewSmallBody(
+        mode: OUTWidgetHomeDisplayMode,
+        snap: OUTWidgetSnapshot,
+        accentFg: Color,
+        secondaryFg: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: custom.homeDisplayMode.symbolName)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(accentFg)
+                Text(resolvedHeaderTitle(for: mode))
+                    .font(.caption2.weight(.bold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if mode == .cantineToday, let menu = snap.todayMenu {
+                Text(menu.mainCourse)
+                    .font(.footnote.weight(.bold))
+                    .lineLimit(2)
+                if let side = menu.sideDish {
+                    Text(side)
+                        .font(.caption2)
+                        .foregroundColor(secondaryFg)
+                        .lineLimit(1)
+                }
+                if custom.showCantineStarterAndDessert, let dessert = menu.dessert {
+                    Text(dessert)
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(accentFg)
+                        .lineLimit(1)
+                }
+            } else if mode == .coursesOnly, let ev = snap.nextCalendarEvents.first {
+                Text(ev.title)
+                    .font(.footnote.weight(.bold))
+                    .lineLimit(2)
+                Text(ev.timeText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(ev.isHappeningNow ? accentFg : secondaryFg)
+                if custom.showCourseRoomAndSource, let room = ev.location {
+                    Text(room)
+                        .font(.caption2)
+                        .foregroundColor(secondaryFg)
+                }
+            } else {
+                if let menu = snap.todayMenu {
+                    HStack(spacing: 4) {
+                        Image(systemName: "fork.knife")
+                            .font(.caption2)
+                            .foregroundColor(accentFg)
+                        Text(menu.mainCourse)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                }
+                Divider().opacity(0.3)
+                if let ev = snap.nextCalendarEvents.first {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                            .foregroundColor(accentFg)
+                        Text(ev.title)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    Text(ev.timeText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(secondaryFg)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previewLargeBody(
+        mode: OUTWidgetHomeDisplayMode,
+        snap: OUTWidgetSnapshot,
+        accentFg: Color,
+        secondaryFg: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(resolvedHeaderTitle(for: mode), systemImage: custom.homeDisplayMode.symbolName)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(accentFg)
+                Spacer()
+                if custom.showCantineSchoolName, let school = snap.todayMenu?.schoolName {
+                    Text(school)
+                        .font(.caption2)
+                        .foregroundColor(secondaryFg)
+                        .lineLimit(1)
+                }
+            }
+
+            if mode != .coursesOnly && mode != .transfersAndVault, let menu = snap.todayMenu {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("MENU DU JOUR")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(accentFg)
+                    if custom.showCantineStarterAndDessert, let starter = menu.starter {
+                        Text("Entrée : \(starter)")
+                            .font(.caption2)
+                            .foregroundColor(secondaryFg)
+                            .lineLimit(1)
+                    }
+                    Text(menu.mainCourse)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                    if custom.showCantineStarterAndDessert, let dessert = menu.dessert {
+                        Text("Dessert : \(dessert)")
+                            .font(.caption2)
+                            .foregroundColor(accentFg)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(custom.prefersLightForeground ? 0.14 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if mode != .cantineToday && mode != .transfersAndVault {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(snap.nextCalendarEvents.prefix(min(custom.maxCoursesInWidget, 3)))) { ev in
+                        HStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(ev.isHappeningNow ? accentFg : secondaryFg.opacity(0.45))
+                                .frame(width: 2.5, height: 18)
+                            Text(ev.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                            Text([ev.timeText, custom.showCourseRoomAndSource ? ev.location : nil].compactMap { $0 }.joined(separator: " • "))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(secondaryFg)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+            HStack {
+                Text("\(snap.localFilesCount) fichiers • \(snap.localTotalSizeText)")
+                Spacer()
+                if let wifi = snap.wifiIPv4 {
+                    Text("Wi-Fi \(wifi)")
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundColor(secondaryFg)
         }
     }
 

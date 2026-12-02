@@ -137,7 +137,8 @@ struct TorrentSourceInputSheet: View {
                     Button {
                         let urlToStream = directUnlockURL
                         dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
                             viewModel.watchStandaloneVideoURL(urlToStream)
                         }
                     } label: {

@@ -25,7 +25,7 @@ jobs:
       - name: Build unsigned iOS app
         run: |
           set -o pipefail
-          xcodebuild \
+          if ! xcodebuild \
             -project OUT.xcodeproj \
             -scheme OUT \
             -configuration Release \
@@ -35,7 +35,12 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            clean build | tee xcodebuild.log
+            clean build | tee xcodebuild.log; then
+            grep -E "error:|BUILD FAILED" xcodebuild.log | head -n 15 | while IFS= read -r errline; do
+              echo "::error::$errline"
+            done
+            exit 1
+          fi
 
       - name: Upload build log on failure
         if: failure()

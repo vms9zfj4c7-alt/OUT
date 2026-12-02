@@ -196,6 +196,49 @@ struct OUTVideoPlayerLaunchItem: Identifiable {
     let source: Source
 }
 
+private final class StreamLifecycleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startupTask: Task<Void, Never>?
+    private var telemetryTask: Task<Void, Never>?
+    private var p2pSession: DirectTorrentEngine.P2PVideoStreamSession?
+
+    func setStartupTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        startupTask = task
+        lock.unlock()
+    }
+
+    func setTelemetryTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        telemetryTask?.cancel()
+        telemetryTask = task
+        lock.unlock()
+    }
+
+    func setP2PSession(_ session: DirectTorrentEngine.P2PVideoStreamSession?) {
+        lock.lock()
+        let old = p2pSession
+        p2pSession = session
+        lock.unlock()
+        old?.stop()
+    }
+
+    func disposeAll() {
+        lock.lock()
+        let sTask = startupTask
+        let tTask = telemetryTask
+        let session = p2pSession
+        startupTask = nil
+        telemetryTask = nil
+        p2pSession = nil
+        lock.unlock()
+
+        sTask?.cancel()
+        tTask?.cancel()
+        session?.stop()
+    }
+}
+
 // MARK: - Contrôleur lecteur AVPlayer + Streaming P2P & Télémétrie fluidité
 
 @MainActor
@@ -217,7 +260,6 @@ final class OUTVideoPlayerController: ObservableObject {
     @Published private(set) var loadedProgressRatio: Double = 0
 
     @Published var playbackRate: Float = 1.0
-    @Published private(set) var isBoostHoldActive: Bool = false
     @Published var videoGravityMode: VideoGravityMode = .fit
     @Published var isControlsLocked: Bool = false
 
@@ -242,21 +284,17 @@ final class OUTVideoPlayerController: ObservableObject {
 
     let player = AVPlayer()
     private let item: OUTVideoPlayerLaunchItem
+    private let lifecycleBox = StreamLifecycleBox()
 
-    private var p2pSession: DirectTorrentEngine.P2PVideoStreamSession?
-    private var startupTask: Task<Void, Never>?
-    private var telemetryTask: Task<Void, Never>?
     private var periodicTimeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var bufferEmptyObservation: NSKeyValueObservation?
     private var keepUpObservation: NSKeyValueObservation?
     private var rangesObservation: NSKeyValueObservation?
-    private var waitReasonObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
 
     private var resumeSavedAt: Date = .distantPast
-    private var rateBeforeBoost: Float = 1.0
     private var didStart = false
 
     init(item: OUTVideoPlayerLaunchItem) {
@@ -266,23 +304,20 @@ final class OUTVideoPlayerController: ObservableObject {
     }
 
     deinit {
-        startupTask?.cancel()
-        telemetryTask?.cancel()
-        p2pSession?.stop()
+        lifecycleBox.disposeAll()
     }
 
     func startIfNeeded() {
         guard !didStart else { return }
         didStart = true
-        startupTask = Task { [weak self] in
+        let task = Task { [weak self] in
             await self?.prepareAndPlay()
         }
+        lifecycleBox.setStartupTask(task)
     }
 
     func shutdown() {
         persistResumePositionIfNeeded()
-        startupTask?.cancel()
-        telemetryTask?.cancel()
         if let token = periodicTimeObserver {
             player.removeTimeObserver(token)
             periodicTimeObserver = nil
@@ -291,7 +326,6 @@ final class OUTVideoPlayerController: ObservableObject {
         bufferEmptyObservation?.invalidate()
         keepUpObservation?.invalidate()
         rangesObservation?.invalidate()
-        waitReasonObservation?.invalidate()
         timeControlObservation?.invalidate()
         if let endObserver = endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -299,8 +333,7 @@ final class OUTVideoPlayerController: ObservableObject {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
-        p2pSession?.stop()
-        p2pSession = nil
+        lifecycleBox.disposeAll()
     }
 
     // MARK: - Contrôles lecture & Avance rapide
@@ -341,31 +374,8 @@ final class OUTVideoPlayerController: ObservableObject {
         if isPlaying {
             player.rate = newRate
         }
-        showTemporaryBanner("Vitesse \(formatRate(newRate))")
+        showTemporaryBanner("Vitesse \(Self.formatRateText(newRate))")
         AppHaptics.selection()
-    }
-
-    func beginFastForwardBoost() {
-        guard !isBoostHoldActive else { return }
-        rateBeforeBoost = playbackRate
-        isBoostHoldActive = true
-        let boosted: Float = playbackRate >= 2.0 ? 3.0 : 2.0
-        playbackRate = boosted
-        if !isPlaying {
-            player.playImmediately(atRate: boosted)
-        } else {
-            player.rate = boosted
-        }
-        AppHaptics.light()
-    }
-
-    func endFastForwardBoost() {
-        guard isBoostHoldActive else { return }
-        isBoostHoldActive = false
-        playbackRate = rateBeforeBoost
-        if isPlaying {
-            player.rate = rateBeforeBoost
-        }
     }
 
     func cycleVideoGravity() {
@@ -406,28 +416,31 @@ final class OUTVideoPlayerController: ObservableObject {
     }
 
     func selectAudioTrack(index: Int) {
-        guard let item = player.currentItem,
+        guard let currentItem = player.currentItem,
               let choice = audioOptions.first(where: { $0.id == index }) else {
             return
         }
-        Task {
-            if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
-                item.select(choice.option, in: group)
-                selectedAudioIndex = index
+        let asset = currentItem.asset
+        Task { [weak self] in
+            if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
+                currentItem.select(choice.option, in: group)
+                self?.selectedAudioIndex = index
             }
         }
     }
 
     func selectSubtitleTrack(index: Int?) {
-        guard let item = player.currentItem else { return }
-        Task {
-            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
-                if let index = index, let choice = subtitleOptions.first(where: { $0.id == index }) {
-                    item.select(choice.option, in: group)
-                    selectedSubtitleIndex = index
+        guard let currentItem = player.currentItem else { return }
+        let asset = currentItem.asset
+        let targetChoice = index.flatMap { id in subtitleOptions.first(where: { $0.id == id }) }
+        Task { [weak self] in
+            if let group = try? await asset.loadMediaSelectionGroup(for: .legible) {
+                if let choice = targetChoice {
+                    currentItem.select(choice.option, in: group)
+                    self?.selectedSubtitleIndex = index
                 } else {
-                    item.select(nil, in: group)
-                    selectedSubtitleIndex = nil
+                    currentItem.select(nil, in: group)
+                    self?.selectedSubtitleIndex = nil
                 }
             }
         }
@@ -486,7 +499,7 @@ final class OUTVideoPlayerController: ObservableObject {
                     fileName: entry.name,
                     maxPeerWorkers: smoothnessConfig.p2pPeerWorkers
                 )
-                self.p2pSession = session
+                lifecycleBox.setP2PSession(session)
                 startP2PTelemetryLoop(session: session)
                 startPlayer(with: session.streamURL, isLocalFile: false)
             }
@@ -571,7 +584,7 @@ final class OUTVideoPlayerController: ObservableObject {
         player.replaceCurrentItem(with: playerItem)
 
         attachObservers(for: playerItem)
-        loadMediaTracks(from: asset)
+        loadMediaTracksFromCurrentItem()
 
         if smoothnessConfig.rememberPlaybackPosition, let saved = loadSavedPosition(), saved > 5 {
             let cm = CMTime(seconds: saved, preferredTimescale: 600)
@@ -594,9 +607,9 @@ final class OUTVideoPlayerController: ObservableObject {
         }
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         periodicTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let sec = time.seconds
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let sec = time.seconds
                 if sec.isFinite && sec >= 0 {
                     self.currentTime = sec
                 }
@@ -609,20 +622,23 @@ final class OUTVideoPlayerController: ObservableObject {
         }
 
         statusObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+            let st = observed.status
+            let dur = observed.duration.seconds
+            let errText = observed.error?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                switch observed.status {
+                switch st {
                 case .readyToPlay:
                     self.isPreparingSource = false
-                    if observed.duration.seconds.isFinite && observed.duration.seconds > 0 {
-                        self.duration = observed.duration.seconds
+                    if dur.isFinite && dur > 0 {
+                        self.duration = dur
                     }
-                    self.loadMediaTracks(from: observed.asset)
+                    self.loadMediaTracksFromCurrentItem()
                 case .failed:
                     self.isPreparingSource = false
                     self.isBuffering = false
                     let ext = (self.item.fileName as NSString).pathExtension.lowercased()
-                    let rawErr = observed.error?.localizedDescription ?? "Format ou connexion incompatible."
+                    let rawErr = errText ?? "Format ou connexion incompatible."
                     if OUTVideoFormatSupport.isLikelyNonNativeContainer(ext) {
                         self.errorMessage = "iOS ne lit pas nativement les conteneurs .\(ext.uppercased()) (\(rawErr)). Utilisez un fichier .MP4/.MOV ou ouvrez-le via Partager dans VLC / Infuse."
                     } else {
@@ -636,14 +652,16 @@ final class OUTVideoPlayerController: ObservableObject {
         }
 
         bufferEmptyObservation = playerItem.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, _ in
+            let isEmpty = observed.isPlaybackBufferEmpty
             Task { @MainActor [weak self] in
-                self?.isBuffering = observed.isPlaybackBufferEmpty
+                self?.isBuffering = isEmpty
             }
         }
 
         keepUpObservation = playerItem.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observed, _ in
+            let keepUp = observed.isPlaybackLikelyToKeepUp
             Task { @MainActor [weak self] in
-                if observed.isPlaybackLikelyToKeepUp {
+                if keepUp {
                     self?.isBuffering = false
                 }
             }
@@ -655,10 +673,11 @@ final class OUTVideoPlayerController: ObservableObject {
             }
         }
 
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, _ in
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
+            let tcStatus = observedPlayer.timeControlStatus
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                switch p.timeControlStatus {
+                switch tcStatus {
                 case .playing:
                     self.isPlaying = true
                     self.isBuffering = false
@@ -676,7 +695,7 @@ final class OUTVideoPlayerController: ObservableObject {
         }
 
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
@@ -689,51 +708,45 @@ final class OUTVideoPlayerController: ObservableObject {
     }
 
     private func startP2PTelemetryLoop(session: DirectTorrentEngine.P2PVideoStreamSession) {
-        telemetryTask?.cancel()
-        telemetryTask = Task { [weak self] in
+        let task = Task { [weak self] in
             while !Task.isCancelled {
                 let stats = await session.telemetry()
-                await MainActor.run {
-                    guard let self else { return }
-                    self.streamSpeedBytesPerSec = stats.speedBytesPerSec
-                    self.connectedPeersCount = stats.activePeers
-                    if self.isPreparingSource {
-                        if stats.activePeers > 0 {
-                            self.preparingStatus = "Flux P2P actif · \(stats.activePeers) pair(s) · Mise en tampon..."
-                        } else {
-                            self.preparingStatus = "Recherche de pairs P2P (Trackers & DHT)..."
-                        }
+                guard let self else { break }
+                self.streamSpeedBytesPerSec = stats.speedBytesPerSec
+                self.connectedPeersCount = stats.activePeers
+                if self.isPreparingSource {
+                    if stats.activePeers > 0 {
+                        self.preparingStatus = "Flux P2P actif · \(stats.activePeers) pair(s) · Mise en tampon..."
+                    } else {
+                        self.preparingStatus = "Recherche de pairs P2P (Trackers & DHT)..."
                     }
                 }
                 try? await Task.sleep(nanoseconds: 900_000_000)
             }
         }
+        lifecycleBox.setTelemetryTask(task)
     }
 
-    private func loadMediaTracks(from asset: AVAsset) {
-        Task {
+    private func loadMediaTracksFromCurrentItem() {
+        guard let currentItem = player.currentItem else { return }
+        let asset = currentItem.asset
+        Task { [weak self] in
+            guard let self else { return }
             if let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible) {
-                var list: [MediaTrackChoice] = []
-                for (i, opt) in audioGroup.options.enumerated() {
-                    let name = opt.displayName
-                    list.append(MediaTrackChoice(id: i, displayName: name, option: opt))
+                let list = audioGroup.options.enumerated().map { idx, opt in
+                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: opt)
                 }
-                let selected = player.currentItem?.currentMediaSelection.selectedMediaOption(in: audioGroup)
-                await MainActor.run {
-                    self.audioOptions = list
-                    self.selectedAudioIndex = list.first(where: { $0.option == selected })?.id
-                }
+                let selected = self.player.currentItem?.currentMediaSelection.selectedMediaOption(in: audioGroup)
+                self.audioOptions = list
+                self.selectedAudioIndex = list.first(where: { $0.option == selected })?.id
             }
             if let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible) {
-                var list: [MediaTrackChoice] = []
-                for (i, opt) in subGroup.options.enumerated() {
-                    list.append(MediaTrackChoice(id: i, displayName: opt.displayName, option: opt))
+                let list = subGroup.options.enumerated().map { idx, opt in
+                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: opt)
                 }
-                let selected = player.currentItem?.currentMediaSelection.selectedMediaOption(in: subGroup)
-                await MainActor.run {
-                    self.subtitleOptions = list
-                    self.selectedSubtitleIndex = list.first(where: { $0.option == selected })?.id
-                }
+                let selected = self.player.currentItem?.currentMediaSelection.selectedMediaOption(in: subGroup)
+                self.subtitleOptions = list
+                self.selectedSubtitleIndex = list.first(where: { $0.option == selected })?.id
             }
         }
     }
@@ -772,7 +785,7 @@ final class OUTVideoPlayerController: ObservableObject {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
+        try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
     }
 
@@ -780,19 +793,17 @@ final class OUTVideoPlayerController: ObservableObject {
         statusBannerMessage = text
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            await MainActor.run {
-                if self?.statusBannerMessage == text {
-                    self?.statusBannerMessage = nil
-                }
+            if self?.statusBannerMessage == text {
+                self?.statusBannerMessage = nil
             }
         }
     }
 
-    private func formatRate(_ r: Float) -> String {
-        if r == Float(Int(r)) {
-            return "\(Int(r))x"
+    static func formatRateText(_ rate: Float) -> String {
+        if rate == Float(Int(rate)) {
+            return "\(Int(rate))x"
         }
-        return String(format: "%.2gx", r)
+        return String(format: "%.2gx", rate)
     }
 
     // MARK: - Sauvegarde position de reprise
@@ -851,19 +862,30 @@ final class OUTVideoPlayerController: ObservableObject {
 
 // MARK: - Surface vidéo AVPlayerLayer native sans barre bloquante
 
+private final class OUTPlayerContainerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        guard let layer = self.layer as? AVPlayerLayer else {
+            fatalError("Expected AVPlayerLayer")
+        }
+        return layer
+    }
+}
+
 private struct OUTAVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
 
-    func makeUIView(context: Context) -> PlayerContainerView {
-        let view = PlayerContainerView()
+    func makeUIView(context: Context) -> OUTPlayerContainerView {
+        let view = OUTPlayerContainerView()
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
         return view
     }
 
-    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+    func updateUIView(_ uiView: OUTPlayerContainerView, context: Context) {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
@@ -871,20 +893,11 @@ private struct OUTAVPlayerLayerView: UIViewRepresentable {
             uiView.playerLayer.videoGravity = videoGravity
         }
     }
-
-    final class PlayerContainerView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer {
-            guard let layer = self.layer as? AVPlayerLayer else {
-                fatalError("Expected AVPlayerLayer")
-            }
-            return layer
-        }
-    }
 }
 
 // MARK: - Interface Lecteur Vidéo Cinéma Style Apple TV
 
+@MainActor
 struct OUTVideoPlayerView: View {
     let item: OUTVideoPlayerLaunchItem
     @StateObject private var controller: OUTVideoPlayerController
@@ -921,17 +934,14 @@ struct OUTVideoPlayerView: View {
             )
             .ignoresSafeArea()
 
-            // Zones gestuelles : double-tap gauche (-10s) / droite (+10s), tap simple HUD, maintien x2
             if !controller.isControlsLocked {
                 gestureLayer
             }
 
-            // Halo visuel avance / recul rapide
             if let side = skipRippleSide {
                 skipFeedbackOverlay(side: side)
             }
 
-            // HUD principal
             if showControls {
                 if controller.isControlsLocked {
                     lockedControlsOverlay
@@ -940,12 +950,10 @@ struct OUTVideoPlayerView: View {
                 }
             }
 
-            // Indicateur chargement / P2P buffer initial
             if controller.isPreparingSource || (controller.isBuffering && !isScrubbing && controller.errorMessage == nil) {
                 bufferingOverlay
             }
 
-            // Bandeau temporaire (vitesse / fluidité / reprise)
             if let banner = controller.statusBannerMessage {
                 VStack {
                     Text(banner)
@@ -961,7 +969,6 @@ struct OUTVideoPlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            // Erreur lecture / codec avec partage rapide VLC / Infuse
             if let err = controller.errorMessage {
                 errorOverlay(message: err)
             }
@@ -981,7 +988,7 @@ struct OUTVideoPlayerView: View {
         }
     }
 
-    // MARK: - Couche gestes cinéma
+    // MARK: - Couche gestes cinéma (Double-tap gauche/droite, Tap simple HUD)
 
     private var gestureLayer: some View {
         GeometryReader { geo in
@@ -1003,13 +1010,6 @@ struct OUTVideoPlayerView: View {
                     .onTapGesture(count: 1) {
                         toggleControlsVisibility()
                     }
-                    .onLongPressGesture(minimumDuration: 0.35, perform: {}, onPressingChanged: { pressing in
-                        if pressing {
-                            controller.beginFastForwardBoost()
-                        } else {
-                            controller.endFastForwardBoost()
-                        }
-                    })
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -1081,15 +1081,18 @@ struct OUTVideoPlayerView: View {
 
             Spacer()
 
-            // Bouton Fluidité / Connexion temps réel
             Button {
                 showingSmoothnessSheet = true
                 cancelAutoHide()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: controller.smoothnessConfig.preset.symbolName)
-                    Text(controller.smoothnessConfig.preset == .custom ? "\(Int(controller.smoothnessConfig.forwardBufferSeconds)) s" : controller.smoothnessConfig.preset.rawValue)
-                        .lineLimit(1)
+                    Text(
+                        controller.smoothnessConfig.preset == .custom
+                            ? "\(Int(controller.smoothnessConfig.forwardBufferSeconds)) s"
+                            : controller.smoothnessConfig.preset.rawValue
+                    )
+                    .lineLimit(1)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.white)
@@ -1099,7 +1102,6 @@ struct OUTVideoPlayerView: View {
             }
             .buttonStyle(TactileScaleButtonStyle())
 
-            // Format d'image
             Button {
                 controller.cycleVideoGravity()
                 scheduleControlsAutoHide()
@@ -1113,7 +1115,6 @@ struct OUTVideoPlayerView: View {
             .buttonStyle(TactileScaleButtonStyle())
             .accessibilityLabel("Format d'écran")
 
-            // Verrouillage tactile
             Button {
                 controller.isControlsLocked = true
                 AppHaptics.selection()
@@ -1151,12 +1152,10 @@ struct OUTVideoPlayerView: View {
             Button {
                 triggerSkip(side: .backward)
             } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "gobackward.\(controller.smoothnessConfig.skipStepSeconds)")
-                        .font(.title.weight(.semibold))
-                }
-                .foregroundStyle(Color.white)
-                .frame(width: 52, height: 52)
+                Image(systemName: skipSymbolName(forward: false, step: controller.smoothnessConfig.skipStepSeconds))
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 52, height: 52)
             }
             .buttonStyle(TactileScaleButtonStyle())
 
@@ -1176,12 +1175,10 @@ struct OUTVideoPlayerView: View {
             Button {
                 triggerSkip(side: .forward)
             } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "goforward.\(controller.smoothnessConfig.skipStepSeconds)")
-                        .font(.title.weight(.semibold))
-                }
-                .foregroundStyle(Color.white)
-                .frame(width: 52, height: 52)
+                Image(systemName: skipSymbolName(forward: true, step: controller.smoothnessConfig.skipStepSeconds))
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 52, height: 52)
             }
             .buttonStyle(TactileScaleButtonStyle())
 
@@ -1204,200 +1201,212 @@ struct OUTVideoPlayerView: View {
 
     private var bottomTimelineHUD: some View {
         VStack(spacing: 12) {
-            // Barre temporelle avec jauge de tampon en arrière-plan
-            VStack(spacing: 6) {
-                let effectiveDuration = max(1, controller.duration)
-                let displayedTime = isScrubbing ? scrubSliderTime : controller.currentTime
-
-                Slider(
-                    value: Binding(
-                        get: { isScrubbing ? scrubSliderTime : controller.currentTime },
-                        set: { newVal in
-                            isScrubbing = true
-                            scrubSliderTime = newVal
-                            cancelAutoHide()
-                        }
-                    ),
-                    in: 0...effectiveDuration,
-                    onEditingChanged: { editing in
-                        if !editing {
-                            controller.seek(toSeconds: scrubSliderTime)
-                            isScrubbing = false
-                            scheduleControlsAutoHide()
-                        }
-                    }
-                )
-                .tint(.white)
-
-                HStack {
-                    Text(OUTVideoPlayerController.formatTimestamp(displayedTime))
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(Color.white)
-
-                    Spacer()
-
-                    if controller.isBoostHoldActive {
-                        Label("Avance rapide \(formatRateText(controller.playbackRate))", systemImage: "forward.fill")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.yellow)
-                    } else if controller.bufferedSecondsAhead > 0 {
-                        Text("Tampon +\(Int(controller.bufferedSecondsAhead)) s")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.68))
-                    }
-
-                    Spacer()
-
-                    Button {
-                        showingRemainingTime.toggle()
-                    } label: {
-                        Text(showingRemainingTime
-                             ? "-\(OUTVideoPlayerController.formatTimestamp(max(0, controller.duration - displayedTime)))"
-                             : OUTVideoPlayerController.formatTimestamp(controller.duration))
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(Color.white.opacity(0.85))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Barre d'options rapides : Vitesse, Boost Fluidité, Pistes Audio/ST, Partager
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    Menu {
-                        ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0], id: \.self) { rate in
-                            Button {
-                                controller.setPlaybackRate(rate)
-                                scheduleControlsAutoHide()
-                            } label: {
-                                if controller.playbackRate == rate {
-                                    Label(formatRateText(rate), systemImage: "checkmark")
-                                } else {
-                                    Text(formatRateText(rate))
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("Vitesse \(formatRateText(controller.playbackRate))", systemImage: "gauge.with.dots.needle.67percent")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                    }
-
-                    Button {
-                        let target: Float = controller.playbackRate >= 2.0 ? 1.0 : 2.0
-                        controller.setPlaybackRate(target)
-                        scheduleControlsAutoHide()
-                    } label: {
-                        Label(controller.playbackRate >= 2.0 ? "Normal 1x" : "Avance 2x", systemImage: "forward.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(controller.playbackRate >= 2.0 ? Color.black : Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(
-                                controller.playbackRate >= 2.0 ? Color.yellow : Color.white.opacity(0.16),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(TactileScaleButtonStyle())
-
-                    Button {
-                        controller.boostAndStabilizeBuffer()
-                        scheduleControlsAutoHide()
-                    } label: {
-                        Label("Stabiliser connexion", systemImage: "bolt.horizontal.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.indigo.opacity(0.65), in: Capsule())
-                    }
-                    .buttonStyle(TactileScaleButtonStyle())
-
-                    Button {
-                        showingSmoothnessSheet = true
-                        cancelAutoHide()
-                    } label: {
-                        Label("Options & Fluidité", systemImage: "slider.horizontal.3")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                    }
-                    .buttonStyle(TactileScaleButtonStyle())
-
-                    if !controller.audioOptions.isEmpty || !controller.subtitleOptions.isEmpty {
-                        Menu {
-                            if !controller.audioOptions.isEmpty {
-                                Section("Piste Audio") {
-                                    ForEach(controller.audioOptions) { opt in
-                                        Button {
-                                            controller.selectAudioTrack(index: opt.id)
-                                        } label: {
-                                            if controller.selectedAudioIndex == opt.id {
-                                                Label(opt.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(opt.displayName)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !controller.subtitleOptions.isEmpty {
-                                Section("Sous-titres") {
-                                    Button {
-                                        controller.selectSubtitleTrack(index: nil)
-                                    } label: {
-                                        if controller.selectedSubtitleIndex == nil {
-                                            Label("Désactivés", systemImage: "checkmark")
-                                        } else {
-                                            Text("Désactivés")
-                                        }
-                                    }
-                                    ForEach(controller.subtitleOptions) { opt in
-                                        Button {
-                                            controller.selectSubtitleTrack(index: opt.id)
-                                        } label: {
-                                            if controller.selectedSubtitleIndex == opt.id {
-                                                Label(opt.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(opt.displayName)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label("Audio / ST", systemImage: "captions.bubble")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.16), in: Capsule())
-                        }
-                    }
-
-                    if let url = controller.resolvedMediaURL {
-                        ShareLink(item: url) {
-                            Label("VLC / Partager", systemImage: "square.and.arrow.up")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.16), in: Capsule())
-                        }
-                    }
-                }
-            }
+            timelineScrubberView
+            quickControlsStrip
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 22)
     }
 
-    // MARK: - Écrans secondaires (Verrouillé / Chargement / Erreur / Double-Tap Feedback)
+    private var timelineScrubberView: some View {
+        let effectiveDuration = max(1.0, controller.duration)
+        let displayedTime = isScrubbing ? scrubSliderTime : controller.currentTime
+
+        return VStack(spacing: 6) {
+            Slider(
+                value: Binding(
+                    get: { isScrubbing ? scrubSliderTime : controller.currentTime },
+                    set: { newVal in
+                        isScrubbing = true
+                        scrubSliderTime = newVal
+                        cancelAutoHide()
+                    }
+                ),
+                in: 0.0...effectiveDuration,
+                onEditingChanged: { editing in
+                    if !editing {
+                        controller.seek(toSeconds: scrubSliderTime)
+                        isScrubbing = false
+                        scheduleControlsAutoHide()
+                    }
+                }
+            )
+            .tint(.white)
+
+            HStack {
+                Text(OUTVideoPlayerController.formatTimestamp(displayedTime))
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(Color.white)
+
+                Spacer()
+
+                if controller.bufferedSecondsAhead > 0 {
+                    Text("Tampon +\(Int(controller.bufferedSecondsAhead)) s")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.white.opacity(0.68))
+                }
+
+                Spacer()
+
+                Button {
+                    showingRemainingTime.toggle()
+                } label: {
+                    Text(
+                        showingRemainingTime
+                            ? "-\(OUTVideoPlayerController.formatTimestamp(max(0.0, controller.duration - displayedTime)))"
+                            : OUTVideoPlayerController.formatTimestamp(controller.duration)
+                    )
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(Color.white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var quickControlsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                speedMenuButton
+
+                Button {
+                    let target: Float = controller.playbackRate >= 2.0 ? 1.0 : 2.0
+                    controller.setPlaybackRate(target)
+                    scheduleControlsAutoHide()
+                } label: {
+                    Label(controller.playbackRate >= 2.0 ? "Normal 1x" : "Avance 2x", systemImage: "forward.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(controller.playbackRate >= 2.0 ? Color.black : Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            controller.playbackRate >= 2.0 ? Color.yellow : Color.white.opacity(0.16),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+
+                Button {
+                    controller.boostAndStabilizeBuffer()
+                    scheduleControlsAutoHide()
+                } label: {
+                    Label("Stabiliser connexion", systemImage: "bolt.horizontal.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.indigo.opacity(0.65), in: Capsule())
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+
+                Button {
+                    showingSmoothnessSheet = true
+                    cancelAutoHide()
+                } label: {
+                    Label("Options & Fluidité", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+
+                if !controller.audioOptions.isEmpty || !controller.subtitleOptions.isEmpty {
+                    tracksMenuButton
+                }
+
+                if let url = controller.resolvedMediaURL {
+                    ShareLink(item: url) {
+                        Label("VLC / Partager", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.16), in: Capsule())
+                    }
+                }
+            }
+        }
+    }
+
+    private var speedMenuButton: some View {
+        let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+        return Menu {
+            ForEach(speeds, id: \.self) { rate in
+                Button {
+                    controller.setPlaybackRate(rate)
+                    scheduleControlsAutoHide()
+                } label: {
+                    if controller.playbackRate == rate {
+                        Label(OUTVideoPlayerController.formatRateText(rate), systemImage: "checkmark")
+                    } else {
+                        Text(OUTVideoPlayerController.formatRateText(rate))
+                    }
+                }
+            }
+        } label: {
+            Label("Vitesse \(OUTVideoPlayerController.formatRateText(controller.playbackRate))", systemImage: "gauge.with.dots.needle.67percent")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.16), in: Capsule())
+        }
+    }
+
+    private var tracksMenuButton: some View {
+        Menu {
+            if !controller.audioOptions.isEmpty {
+                Section("Piste Audio") {
+                    ForEach(controller.audioOptions) { opt in
+                        Button {
+                            controller.selectAudioTrack(index: opt.id)
+                        } label: {
+                            if controller.selectedAudioIndex == opt.id {
+                                Label(opt.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(opt.displayName)
+                            }
+                        }
+                    }
+                }
+            }
+            if !controller.subtitleOptions.isEmpty {
+                Section("Sous-titres") {
+                    Button {
+                        controller.selectSubtitleTrack(index: nil)
+                    } label: {
+                        if controller.selectedSubtitleIndex == nil {
+                            Label("Désactivés", systemImage: "checkmark")
+                        } else {
+                            Text("Désactivés")
+                        }
+                    }
+                    ForEach(controller.subtitleOptions) { opt in
+                        Button {
+                            controller.selectSubtitleTrack(index: opt.id)
+                        } label: {
+                            if controller.selectedSubtitleIndex == opt.id {
+                                Label(opt.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(opt.displayName)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Audio / ST", systemImage: "captions.bubble")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.16), in: Capsule())
+        }
+    }
+
+    // MARK: - Écrans secondaires
 
     private var lockedControlsOverlay: some View {
         VStack {
@@ -1452,7 +1461,7 @@ struct OUTVideoPlayerView: View {
                 Spacer()
             }
             VStack(spacing: 6) {
-                Image(systemName: side == .backward ? "gobackward.\(controller.smoothnessConfig.skipStepSeconds)" : "goforward.\(controller.smoothnessConfig.skipStepSeconds)")
+                Image(systemName: skipSymbolName(forward: side == .forward, step: controller.smoothnessConfig.skipStepSeconds))
                     .font(.system(size: 30, weight: .bold))
                 Text("\(side == .backward ? "-" : "+")\(skipRippleCount * controller.smoothnessConfig.skipStepSeconds) s")
                     .font(.caption.monospacedDigit().weight(.bold))
@@ -1506,6 +1515,16 @@ struct OUTVideoPlayerView: View {
 
     // MARK: - Helpers gestes HUD
 
+    private func skipSymbolName(forward: Bool, step: Int) -> String {
+        let base = forward ? "goforward" : "gobackward"
+        switch step {
+        case 5, 10, 15, 30, 45, 60:
+            return "\(base).\(step)"
+        default:
+            return "\(base).10"
+        }
+    }
+
     private func triggerSkip(side: SkipSide) {
         let step = Double(controller.smoothnessConfig.skipStepSeconds)
         controller.seekRelative(seconds: side == .backward ? -step : step)
@@ -1537,26 +1556,19 @@ struct OUTVideoPlayerView: View {
 
     private func scheduleControlsAutoHide() {
         autoHideWorkItem?.cancel()
-        let item = DispatchWorkItem {
+        let work = DispatchWorkItem {
             if controller.isPlaying && !isScrubbing && !showingSmoothnessSheet {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showControls = false
                 }
             }
         }
-        autoHideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: item)
+        autoHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
 
     private func cancelAutoHide() {
         autoHideWorkItem?.cancel()
-    }
-
-    private func formatRateText(_ rate: Float) -> String {
-        if rate == Float(Int(rate)) {
-            return "\(Int(rate))x"
-        }
-        return String(format: "%.2gx", rate)
     }
 }
 
@@ -1569,158 +1581,9 @@ struct VideoSmoothnessSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    ForEach([StreamFluidityPreset.fastStart, .balanced, .antiStutter, .dataSaver]) { preset in
-                        let isSelected = controller.smoothnessConfig.preset == preset
-                        Button {
-                            controller.applyPreset(preset)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: preset.symbolName)
-                                    .font(.title3)
-                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                    .frame(width: 28)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.rawValue)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(preset.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Profils de fluidité connexion")
-                }
-
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Mémoire tampon (Buffer)")
-                            Spacer()
-                            Text("\(Int(controller.smoothnessConfig.forwardBufferSeconds)) secondes")
-                                .font(.subheadline.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.indigo)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { controller.smoothnessConfig.forwardBufferSeconds },
-                                set: { val in
-                                    controller.smoothnessConfig.preset = .custom
-                                    controller.smoothnessConfig.forwardBufferSeconds = val
-                                }
-                            ),
-                            in: 2...90,
-                            step: 1
-                        )
-                    }
-
-                    Picker(
-                        "Limite de débit",
-                        selection: Binding(
-                            get: { controller.smoothnessConfig.peakBitRateMbps },
-                            set: { val in
-                                controller.smoothnessConfig.preset = .custom
-                                controller.smoothnessConfig.peakBitRateMbps = val
-                            }
-                        )
-                    ) {
-                        Text("Illimité (Qualité max)").tag(0.0)
-                        Text("15 Mbps (HD fluide)").tag(15.0)
-                        Text("8 Mbps (Équilibré)").tag(8.0)
-                        Text("4 Mbps (Connexion moyenne)").tag(4.0)
-                        Text("2 Mbps (Connexion très faible)").tag(2.0)
-                    }
-
-                    Toggle(
-                        "Précharger pendant la pause",
-                        isOn: Binding(
-                            get: { controller.smoothnessConfig.preloadWhilePaused },
-                            set: { val in
-                                controller.smoothnessConfig.preset = .custom
-                                controller.smoothnessConfig.preloadWhilePaused = val
-                            }
-                        )
-                    )
-
-                    Toggle(
-                        "Attendre un tampon sûr (anti-micro-coupures)",
-                        isOn: Binding(
-                            get: { controller.smoothnessConfig.automaticallyWaitsToMinimizeStalling },
-                            set: { val in
-                                controller.smoothnessConfig.preset = .custom
-                                controller.smoothnessConfig.automaticallyWaitsToMinimizeStalling = val
-                            }
-                        )
-                    )
-
-                    Picker(
-                        "Connexions P2P simultanées",
-                        selection: Binding(
-                            get: { controller.smoothnessConfig.p2pPeerWorkers },
-                            set: { val in
-                                controller.smoothnessConfig.preset = .custom
-                                controller.smoothnessConfig.p2pPeerWorkers = val
-                            }
-                        )
-                    ) {
-                        Text("10 pairs (Léger)").tag(10)
-                        Text("14 pairs (Standard)").tag(14)
-                        Text("20 pairs (Turbo)").tag(20)
-                    }
-                } header: {
-                    Text("Réglages avancés de connexion")
-                }
-
-                Section {
-                    Picker(
-                        "Pas du double-tap / avance rapide",
-                        selection: Binding(
-                            get: { controller.smoothnessConfig.skipStepSeconds },
-                            set: { controller.smoothnessConfig.skipStepSeconds = $0 }
-                        )
-                    ) {
-                        Text("5 secondes").tag(5)
-                        Text("10 secondes").tag(10)
-                        Text("15 secondes").tag(15)
-                        Text("30 secondes").tag(30)
-                        Text("60 secondes").tag(60)
-                    }
-
-                    Picker("Vitesse de lecture", selection: Binding(
-                        get: { controller.playbackRate },
-                        set: { controller.setPlaybackRate($0) }
-                    )) {
-                        Text("0.5x").tag(Float(0.5))
-                        Text("0.75x").tag(Float(0.75))
-                        Text("1.0x (Normal)").tag(Float(1.0))
-                        Text("1.25x").tag(Float(1.25))
-                        Text("1.5x").tag(Float(1.5))
-                        Text("2.0x").tag(Float(2.0))
-                        Text("3.0x").tag(Float(3.0))
-                        Text("4.0x").tag(Float(4.0))
-                    }
-
-                    Toggle(
-                        "Reprendre la lecture au dernier point",
-                        isOn: Binding(
-                            get: { controller.smoothnessConfig.rememberPlaybackPosition },
-                            set: { controller.smoothnessConfig.rememberPlaybackPosition = $0 }
-                        )
-                    )
-                } header: {
-                    Text("Avance rapide & Confort")
-                }
+                presetsSection
+                networkSection
+                fastForwardSection
             }
             .navigationTitle("Fluidité & Lecture")
             .navigationBarTitleDisplayMode(.inline)
@@ -1730,6 +1593,163 @@ struct VideoSmoothnessSettingsSheet: View {
                         .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    private var presetsSection: some View {
+        let presets: [StreamFluidityPreset] = [.fastStart, .balanced, .antiStutter, .dataSaver]
+        return Section("Profils de fluidité connexion") {
+            ForEach(presets) { preset in
+                let isSelected = controller.smoothnessConfig.preset == preset
+                Button {
+                    controller.applyPreset(preset)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: preset.symbolName)
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                            .frame(width: 28)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(preset.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(preset.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var networkSection: some View {
+        Section("Réglages avancés de connexion") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Mémoire tampon (Buffer)")
+                    Spacer()
+                    Text("\(Int(controller.smoothnessConfig.forwardBufferSeconds)) secondes")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.indigo)
+                }
+                Slider(
+                    value: Binding(
+                        get: { controller.smoothnessConfig.forwardBufferSeconds },
+                        set: { val in
+                            controller.smoothnessConfig.preset = .custom
+                            controller.smoothnessConfig.forwardBufferSeconds = val
+                        }
+                    ),
+                    in: 2.0...90.0,
+                    step: 1.0
+                )
+            }
+
+            Picker(
+                "Limite de débit",
+                selection: Binding(
+                    get: { controller.smoothnessConfig.peakBitRateMbps },
+                    set: { val in
+                        controller.smoothnessConfig.preset = .custom
+                        controller.smoothnessConfig.peakBitRateMbps = val
+                    }
+                )
+            ) {
+                Text("Illimité (Qualité max)").tag(0.0)
+                Text("15 Mbps (HD fluide)").tag(15.0)
+                Text("8 Mbps (Équilibré)").tag(8.0)
+                Text("4 Mbps (Connexion moyenne)").tag(4.0)
+                Text("2 Mbps (Connexion très faible)").tag(2.0)
+            }
+
+            Toggle(
+                "Précharger pendant la pause",
+                isOn: Binding(
+                    get: { controller.smoothnessConfig.preloadWhilePaused },
+                    set: { val in
+                        controller.smoothnessConfig.preset = .custom
+                        controller.smoothnessConfig.preloadWhilePaused = val
+                    }
+                )
+            )
+
+            Toggle(
+                "Attendre un tampon sûr (anti-micro-coupures)",
+                isOn: Binding(
+                    get: { controller.smoothnessConfig.automaticallyWaitsToMinimizeStalling },
+                    set: { val in
+                        controller.smoothnessConfig.preset = .custom
+                        controller.smoothnessConfig.automaticallyWaitsToMinimizeStalling = val
+                    }
+                )
+            )
+
+            Picker(
+                "Connexions P2P simultanées",
+                selection: Binding(
+                    get: { controller.smoothnessConfig.p2pPeerWorkers },
+                    set: { val in
+                        controller.smoothnessConfig.preset = .custom
+                        controller.smoothnessConfig.p2pPeerWorkers = val
+                    }
+                )
+            ) {
+                Text("10 pairs (Léger)").tag(10)
+                Text("14 pairs (Standard)").tag(14)
+                Text("20 pairs (Turbo)").tag(20)
+            }
+        }
+    }
+
+    private var fastForwardSection: some View {
+        Section("Avance rapide & Confort") {
+            Picker(
+                "Pas du double-tap / avance rapide",
+                selection: Binding(
+                    get: { controller.smoothnessConfig.skipStepSeconds },
+                    set: { controller.smoothnessConfig.skipStepSeconds = $0 }
+                )
+            ) {
+                Text("5 secondes").tag(5)
+                Text("10 secondes").tag(10)
+                Text("15 secondes").tag(15)
+                Text("30 secondes").tag(30)
+                Text("60 secondes").tag(60)
+            }
+
+            Picker(
+                "Vitesse de lecture",
+                selection: Binding(
+                    get: { controller.playbackRate },
+                    set: { controller.setPlaybackRate($0) }
+                )
+            ) {
+                Text("0.5x").tag(Float(0.5))
+                Text("0.75x").tag(Float(0.75))
+                Text("1.0x (Normal)").tag(Float(1.0))
+                Text("1.25x").tag(Float(1.25))
+                Text("1.5x").tag(Float(1.5))
+                Text("2.0x").tag(Float(2.0))
+                Text("3.0x").tag(Float(3.0))
+                Text("4.0x").tag(Float(4.0))
+            }
+
+            Toggle(
+                "Reprendre la lecture au dernier point",
+                isOn: Binding(
+                    get: { controller.smoothnessConfig.rememberPlaybackPosition },
+                    set: { controller.smoothnessConfig.rememberPlaybackPosition = $0 }
+                )
+            )
         }
     }
 }
