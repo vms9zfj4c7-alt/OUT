@@ -286,7 +286,7 @@ struct MediaCatalogAPISettingsSheet: View {
                 if let feedback = testFeedback {
                     Section("Résultat du test") {
                         Label(feedback, systemImage: testIsSuccess ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(testIsSuccess ? .green : .orange)
+                            .foregroundStyle(testIsSuccess ? Color.green : Color.orange)
                     }
                 }
             }
@@ -466,7 +466,7 @@ struct DebridSettingsSheet: View {
                         HStack(spacing: 12) {
                             Image(systemName: status.isPremium ? "crown.fill" : "person.crop.circle.fill")
                                 .font(.title2)
-                                .foregroundStyle(status.isPremium ? .green : .orange)
+                                .foregroundStyle(status.isPremium ? Color.green : Color.orange)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(status.username)
                                     .font(.headline)

@@ -140,7 +140,7 @@ struct TorrentToolView: View {
                         HStack(spacing: 5) {
                             Image(systemName: "sparkles.tv.fill")
                                 .font(.caption2)
-                                .foregroundStyle(viewModel.hasConfiguredCatalogAPI ? .indigo : .secondary)
+                                .foregroundStyle(viewModel.hasConfiguredCatalogAPI ? Color.indigo : Color.secondary)
                             Text(viewModel.hasConfiguredCatalogAPI ? "API Catalogue active" : "Configurer API Films/Jeux")
                                 .font(.caption.weight(.semibold))
                         }
@@ -155,7 +155,7 @@ struct TorrentToolView: View {
                         HStack(spacing: 4) {
                             if viewModel.isEnrichingMetadata {
                                 ProgressView()
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
                             }
                             Text(banner)
                                 .font(.caption2.weight(.medium))
@@ -379,7 +379,7 @@ struct TorrentToolView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(.black.opacity(0.45), in: Capsule())
+                            .background(Color.black.opacity(0.45), in: Capsule())
                         }
                     }
 
@@ -462,7 +462,7 @@ struct TorrentToolView: View {
                                     isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(isSelected ? .white : .primary)
+                                .foregroundStyle(isSelected ? Color.white : Color.primary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -557,7 +557,7 @@ struct TorrentToolView: View {
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
-                        .background(.black.opacity(0.6), in: Capsule())
+                        .background(Color.black.opacity(0.6), in: Capsule())
                         .foregroundStyle(.white)
                         .padding(8)
                 }
@@ -597,7 +597,7 @@ struct TorrentToolView: View {
         if group.isMergedMultipleVersions {
             let formats = Set(group.versions.compactMap { $0.entry.parsed.fileFormat.isEmpty ? nil : $0.entry.parsed.fileFormat })
             let regions = Set(group.versions.compactMap { $0.entry.parsed.region })
-            let merged = Array(regions.prefix(2) + formats.prefix(2)).joined(separator: " · ")
+            let merged = (Array(regions.prefix(2)) + Array(formats.prefix(2))).joined(separator: " · ")
             return merged.isEmpty ? "\(group.versions.count) fichiers fusionnés" : merged
         }
         return group.primaryVersion?.versionTitle ?? group.platformHint ?? group.year
@@ -768,7 +768,7 @@ struct TorrentToolView: View {
                     HStack(spacing: 6) {
                         Text(task.phase.rawValue)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(task.phase == .failed ? .red : (task.phase == .completed ? .green : .indigo))
+                            .foregroundStyle(task.phase == .failed ? Color.red : (task.phase == .completed ? Color.green : Color.indigo))
                         if let debrid = task.usedDebrid {
                             Text("· \(debrid.displayName)")
                                 .font(.caption2)
@@ -881,7 +881,7 @@ struct TorrentToolView: View {
                         HStack(spacing: 12) {
                             Image(systemName: torrent.isReady ? "checkmark.seal.fill" : "clock.arrow.circlepath")
                                 .font(.title3)
-                                .foregroundStyle(torrent.isReady ? .green : .orange)
+                                .foregroundStyle(torrent.isReady ? Color.green : Color.orange)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(torrent.name)
                                     .font(.subheadline.weight(.semibold))

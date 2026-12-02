@@ -545,7 +545,8 @@ enum TorrentBencodeParser {
             return makeEntry(idPrefix: "url", index: index, path: path, sizeBytes: 0, directURL: trimmed, explicitCategory: nil)
         } else if lower.hasPrefix("magnet:?") {
             let parsed = try? parseMagnetURI(trimmed)
-            let title = parsed?.displayName ?? "Magnet_\(parsed?.infoHash.prefix(8) ?? "\(index)")"
+            let shortHash = parsed.map { String($0.infoHash.prefix(8)) } ?? "\(index)"
+            let title = parsed?.displayName ?? "Magnet_\(shortHash)"
             return makeEntry(idPrefix: "mag", index: index, path: title, sizeBytes: parsed?.exactLength ?? 0, directURL: trimmed, explicitCategory: nil)
         } else {
             return makeEntry(idPrefix: "txt", index: index, path: trimmed, sizeBytes: 0, directURL: nil, explicitCategory: nil)

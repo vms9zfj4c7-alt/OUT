@@ -162,7 +162,9 @@ enum DebridService {
             let data = try await request(url: url.absoluteString)
             let obj = try parseJSONDictionary(data)
             try validatePremiumizeEnvelope(obj)
-            let custID = (obj["customer_id"] as? String) ?? "\(obj["customer_id"] ?? "Premiumize")"
+            let custID = (obj["customer_id"] as? String)
+                ?? (obj["customer_id"] as? NSNumber)?.stringValue
+                ?? "Premiumize"
             let premUntil = obj["premium_until"] as? Double
             let isPrem = (premUntil ?? 0) > Date().timeIntervalSince1970
             let expText = premUntil.map {
@@ -269,7 +271,7 @@ enum DebridService {
                 guard let idNum = (t["id"] as? NSNumber)?.intValue else { return nil }
                 let progress = ((t["progress"] as? Double) ?? 0) * 100
                 let state = (t["download_state"] as? String) ?? ""
-                let finished = (t["download_finished"] as? Bool) ?? false || (t["download_present"] as? Bool) ?? false
+                let finished = ((t["download_finished"] as? Bool) ?? false) || ((t["download_present"] as? Bool) ?? false)
                 return DebridCloudTorrentSummary(
                     id: "\(idNum)",
                     provider: .torbox,
@@ -702,7 +704,7 @@ enum DebridService {
             onPhase(.waitingDebridReady)
             var item = try await fetchTorBoxTorrentByID(id: torrentID, apiKey: cleanKey)
             for _ in 0..<30 {
-                let present = (item["download_present"] as? Bool) ?? false || (item["download_finished"] as? Bool) ?? false
+                let present = ((item["download_present"] as? Bool) ?? false) || ((item["download_finished"] as? Bool) ?? false)
                 if present { break }
                 try await Task.sleep(nanoseconds: 1_500_000_000)
                 item = try await fetchTorBoxTorrentByID(id: torrentID, apiKey: cleanKey)
