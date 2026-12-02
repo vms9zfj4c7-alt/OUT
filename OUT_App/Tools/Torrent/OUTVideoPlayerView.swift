@@ -311,7 +311,8 @@ final class OUTVideoPlayerController: ObservableObject {
         guard !didStart else { return }
         didStart = true
         let task = Task { [weak self] in
-            await self?.prepareAndPlay()
+            guard let self else { return }
+            await self.prepareAndPlay()
         }
         lifecycleBox.setStartupTask(task)
     }

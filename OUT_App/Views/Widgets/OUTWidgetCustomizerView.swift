@@ -200,7 +200,7 @@ struct OUTWidgetCustomizerView: View {
                         accentFg: accentFg,
                         secondaryFg: secondaryFg
                     )
-                    .frame(maxWidth: .infinity, height: 126, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 126, maxHeight: 126, alignment: .leading)
 
                 case .large:
                     previewLargeBody(
@@ -209,7 +209,7 @@ struct OUTWidgetCustomizerView: View {
                         accentFg: accentFg,
                         secondaryFg: secondaryFg
                     )
-                    .frame(maxWidth: .infinity, height: 194, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 194, maxHeight: 194, alignment: .leading)
                 }
             }
             .foregroundColor(custom.prefersLightForeground ? .white : .primary)

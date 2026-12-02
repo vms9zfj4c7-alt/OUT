@@ -635,7 +635,7 @@ enum DirectTorrentEngine {
 
     // MARK: - Coordinateur & Workers de téléchargement par pièces ciblées
 
-    private actor PieceDownloadCoordinator {
+    fileprivate actor PieceDownloadCoordinator {
         struct ProgressSnapshot {
             let verifiedTargetBytes: Int64
             let totalTargetBytes: Int64
