@@ -19,6 +19,7 @@ final class TorrentViewModel: ObservableObject {
     @Published private(set) var cloudTorrents: [DebridCloudTorrentSummary] = []
 
     @Published private(set) var isInspectingSource: Bool = false
+    @Published private(set) var inspectingStatusText: String = "Détection des dossiers et fusion des versions."
     @Published private(set) var isEnrichingMetadata: Bool = false
     @Published private(set) var isLoadingCloudList: Bool = false
     @Published private(set) var statusBanner: String?
@@ -89,6 +90,10 @@ final class TorrentViewModel: ObservableObject {
 
     var hasActiveDebridKey: Bool {
         !activeDebridAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var shouldUseDebrid: Bool {
+        hasActiveDebridKey && !debridConfig.preferDirectP2P
     }
 
     var tmdbAPIKey: String {
@@ -352,16 +357,34 @@ final class TorrentViewModel: ObservableObject {
 
     func downloadSingleVersion(_ entry: TorrentFileEntry, forceDebridUnlock: Bool = false) {
         let taskID = UUID()
+        let isHTTPDirect = (entry.directURL?.lowercased().hasPrefix("http://") ?? false)
+            || (entry.directURL?.lowercased().hasPrefix("https://") ?? false)
+        let useDebridForJob = forceDebridUnlock || shouldUseDebrid
+
+        let initialPhase: TorrentDownloadPhase
+        let initialDetail: String?
+        if useDebridForJob {
+            initialPhase = .preparingDebrid
+            initialDetail = debridConfig.activeProvider.displayName
+        } else if isHTTPDirect {
+            initialPhase = .downloading
+            initialDetail = "Lien direct HTTP"
+        } else {
+            initialPhase = .searchingPeers
+            initialDetail = "P2P direct (sans débrideur)"
+        }
+
         let initialTask = TorrentDownloadTask(
             id: taskID,
             fileName: entry.name,
             sourcePath: entry.path,
             expectedBytes: entry.sizeBytes,
-            phase: .preparingDebrid,
+            phase: initialPhase,
             progress: 0,
             bytesReceived: 0,
             speedBytesPerSec: 0,
-            usedDebrid: hasActiveDebridKey ? debridConfig.activeProvider : nil,
+            usedDebrid: useDebridForJob ? debridConfig.activeProvider : nil,
+            statusDetail: initialDetail,
             localFileURL: nil,
             errorMessage: nil,
             startedAt: Date()
@@ -379,29 +402,40 @@ final class TorrentViewModel: ObservableObject {
         let job = Task { [weak self] in
             guard let self else { return }
             do {
-                let resolvedURL = try await DebridService.resolveSingleFileDirectURL(
-                    entry: entry,
-                    manifest: manifestSnapshot,
-                    provider: provider,
-                    customBaseURL: customBase,
-                    apiKey: apiKey,
-                    forceDebridURLUnlock: forceDebridUnlock,
-                    onPhase: { newPhase in
-                        Task { @MainActor [weak self] in
-                            self?.setTaskPhase(taskID, phase: newPhase)
+                let savedURL: URL
+                if useDebridForJob || isHTTPDirect {
+                    let resolvedURL = try await DebridService.resolveSingleFileDirectURL(
+                        entry: entry,
+                        manifest: manifestSnapshot,
+                        provider: provider,
+                        customBaseURL: customBase,
+                        apiKey: apiKey,
+                        forceDebridURLUnlock: forceDebridUnlock,
+                        onPhase: { newPhase in
+                            Task { @MainActor [weak self] in
+                                self?.setTaskPhase(taskID, phase: newPhase)
+                            }
                         }
-                    }
-                )
+                    )
 
-                try Task.checkCancellation()
-                self.setTaskPhase(taskID, phase: .downloading)
+                    try Task.checkCancellation()
+                    self.setTaskPhase(taskID, phase: .downloading)
 
-                let savedURL = try await self.downloadRunner.download(
-                    jobID: taskID,
-                    from: resolvedURL,
-                    destinationDirectory: destDir,
-                    fileName: entry.name
-                )
+                    savedURL = try await self.downloadRunner.download(
+                        jobID: taskID,
+                        from: resolvedURL,
+                        destinationDirectory: destDir,
+                        fileName: entry.name
+                    )
+                } else {
+                    // Téléchargement direct P2P BitTorrent sans aucun débrideur (uniquement les pièces du fichier choisi)
+                    savedURL = try await self.downloadViaDirectP2P(
+                        taskID: taskID,
+                        entry: entry,
+                        manifest: manifestSnapshot,
+                        destinationDirectory: destDir
+                    )
+                }
 
                 self.completeTask(taskID, savedURL: savedURL)
                 self.localFilesService.refresh()
@@ -430,6 +464,98 @@ final class TorrentViewModel: ObservableObject {
         }
 
         activeDownloadJobTasks[taskID] = job
+    }
+
+    private func downloadViaDirectP2P(
+        taskID: UUID,
+        entry: TorrentFileEntry,
+        manifest: TorrentSourceManifest?,
+        destinationDirectory: URL
+    ) async throws -> URL {
+        var torrentData = manifest?.rawTorrentData
+        var extraTrackers = manifest?.trackers ?? []
+
+        // Si l'entrée provient d'un magnet sans fichier .torrent complet, on résout d'abord ses métadonnées en P2P
+        if torrentData == nil {
+            let magnetCandidate: String?
+            if let entryDirect = entry.directURL, entryDirect.lowercased().hasPrefix("magnet:?") {
+                magnetCandidate = entryDirect
+            } else {
+                magnetCandidate = manifest?.magnetURI
+            }
+
+            if let magStr = magnetCandidate,
+               let parsed = try? TorrentBencodeParser.parseMagnetURI(magStr) {
+                extraTrackers.append(contentsOf: parsed.trackers)
+                setTaskPhase(taskID, phase: .fetchingMetadata, detail: "Extraction métadonnées BEP 9...")
+                if let cached = try? await DebridService.fetchPublicCachedTorrentFallback(hash: parsed.infoHash) {
+                    torrentData = cached
+                } else {
+                    let fetchedManifest = try await DirectTorrentEngine.fetchMagnetMetadata(
+                        infoHashHex: parsed.infoHash,
+                        trackers: extraTrackers,
+                        displayName: parsed.displayName ?? entry.name,
+                        onStatus: { statusMsg in
+                            Task { @MainActor [weak self] in
+                                self?.setTaskDetail(taskID, detail: statusMsg)
+                            }
+                        }
+                    )
+                    torrentData = fetchedManifest.rawTorrentData
+                }
+            } else if let hash = manifest?.infoHash {
+                setTaskPhase(taskID, phase: .fetchingMetadata, detail: "Extraction métadonnées BEP 9...")
+                let fetchedManifest = try await DirectTorrentEngine.fetchMagnetMetadata(
+                    infoHashHex: hash,
+                    trackers: extraTrackers,
+                    displayName: entry.name,
+                    onStatus: { statusMsg in
+                        Task { @MainActor [weak self] in
+                            self?.setTaskDetail(taskID, detail: statusMsg)
+                        }
+                    }
+                )
+                torrentData = fetchedManifest.rawTorrentData
+            }
+        }
+
+        guard let finalTorrentData = torrentData else {
+            throw TorrentToolError.invalidTorrentFormat("Données torrent introuvables pour le téléchargement direct.")
+        }
+
+        try Task.checkCancellation()
+        setTaskPhase(taskID, phase: .searchingPeers, detail: "Connexion aux pairs P2P...")
+
+        return try await DirectTorrentEngine.downloadSingleFile(
+            torrentData: finalTorrentData,
+            extraTrackers: extraTrackers,
+            targetFileIndex: entry.fileIndex,
+            targetPath: entry.path,
+            targetSizeBytes: entry.sizeBytes,
+            destinationDirectory: destinationDirectory,
+            outputFileName: entry.name,
+            onStatus: { statusMsg in
+                Task { @MainActor [weak self] in
+                    self?.setTaskDetail(taskID, detail: statusMsg)
+                }
+            },
+            onProgress: { received, total, speed, activePeers in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.setTaskPhase(
+                        taskID,
+                        phase: .downloading,
+                        detail: activePeers > 0 ? "P2P direct · \(activePeers) pair(s)" : "P2P direct · attente pairs..."
+                    )
+                    self.updateDownloadProgress(
+                        taskID: taskID,
+                        bytesReceived: received,
+                        totalBytes: total,
+                        speed: speed
+                    )
+                }
+            }
+        )
     }
 
     func unrestrictAndDownloadStandaloneURL(_ rawURL: String) async {
@@ -540,7 +666,8 @@ final class TorrentViewModel: ObservableObject {
     // MARK: - Helpers internes
 
     private func handleParsedMagnet(_ parsed: TorrentBencodeParser.ParsedMagnet) async throws {
-        if hasActiveDebridKey {
+        if shouldUseDebrid {
+            inspectingStatusText = "Ouverture du magnet via \(debridConfig.activeProvider.displayName)..."
             let manifest = try await DebridService.inspectMagnetOrTorrentViaDebrid(
                 magnetURI: parsed.normalizedURI,
                 rawTorrentData: nil,
@@ -553,7 +680,8 @@ final class TorrentViewModel: ObservableObject {
             return
         }
 
-        // Sans clé débrideur : tente le cache .torrent HTTPS public pour détecter dossiers/fichiers
+        // Sans débrideur (ou P2P direct actif) : cache rapide .torrent puis résolution P2P BEP 9 native
+        inspectingStatusText = "Recherche des métadonnées du magnet..."
         if let cachedData = try? await DebridService.fetchPublicCachedTorrentFallback(hash: parsed.infoHash) {
             let manifest = try TorrentBencodeParser.parseTorrentFile(
                 data: cachedData,
@@ -563,7 +691,21 @@ final class TorrentViewModel: ObservableObject {
             return
         }
 
-        // Sinon, crée une entrée magnet exploitable dès qu'un débrideur est configuré
+        if let p2pManifest = try? await DirectTorrentEngine.fetchMagnetMetadata(
+            infoHashHex: parsed.infoHash,
+            trackers: parsed.trackers,
+            displayName: parsed.displayName,
+            onStatus: { msg in
+                Task { @MainActor [weak self] in
+                    self?.inspectingStatusText = msg
+                }
+            }
+        ) {
+            applyManifest(p2pManifest)
+            return
+        }
+
+        // Si aucun pair n'était joignable dans les 15s, garde le magnet prêt pour téléchargement ou réessai ultérieur
         let fallbackName = parsed.displayName ?? "Magnet \(String(parsed.infoHash.prefix(8)))"
         let singleEntry = TorrentBencodeParser.makeEntry(
             idPrefix: "mag",
@@ -587,7 +729,7 @@ final class TorrentViewModel: ObservableObject {
             totalBytes: parsed.exactLength ?? 0,
             debridProvider: nil,
             debridTorrentID: nil,
-            debridStatus: "Configurez un débrideur pour explorer les dossiers de ce magnet",
+            debridStatus: "Prêt en P2P direct (tapez Télécharger pour relancer la recherche de pairs)",
             createdAt: Date(),
             notes: "InfoHash : \(parsed.infoHash)"
         )
@@ -788,9 +930,17 @@ final class TorrentViewModel: ObservableObject {
         }
     }
 
-    private func setTaskPhase(_ id: UUID, phase: TorrentDownloadPhase) {
+    private func setTaskPhase(_ id: UUID, phase: TorrentDownloadPhase, detail: String? = nil) {
         guard let idx = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
         downloadTasks[idx].phase = phase
+        if let detail = detail {
+            downloadTasks[idx].statusDetail = detail
+        }
+    }
+
+    private func setTaskDetail(_ id: UUID, detail: String) {
+        guard let idx = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
+        downloadTasks[idx].statusDetail = detail
     }
 
     private func updateDownloadProgress(taskID: UUID, bytesReceived: Int64, totalBytes: Int64, speed: Double) {

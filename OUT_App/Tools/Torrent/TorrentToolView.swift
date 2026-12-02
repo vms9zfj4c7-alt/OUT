@@ -44,8 +44,8 @@ struct TorrentToolView: View {
                 Button {
                     showingDebridSheet = true
                 } label: {
-                    Image(systemName: "bolt.shield.fill")
-                        .foregroundStyle(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.accentColor : Color.secondary)
+                    Image(systemName: viewModel.shouldUseDebrid ? "bolt.shield.fill" : "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(viewModel.shouldUseDebrid ? viewModel.debridConfig.activeProvider.accentColor : Color.blue)
                 }
                 .accessibilityLabel("Débrideur")
 
@@ -184,7 +184,7 @@ struct TorrentToolView: View {
                 .controlSize(.large)
             Text("Analyse en cours...")
                 .font(.headline)
-            Text("Détection des dossiers et regroupement des versions multiples.")
+            Text(viewModel.inspectingStatusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -669,7 +669,12 @@ struct TorrentToolView: View {
                         Text(task.phase.rawValue)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(task.phase == .failed ? Color.red : (task.phase == .completed ? Color.green : Color.indigo))
-                        if let debrid = task.usedDebrid {
+                        if let detail = task.statusDetail, !detail.isEmpty {
+                            Text("· \(detail)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let debrid = task.usedDebrid {
                             Text("· \(debrid.displayName)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -694,7 +699,7 @@ struct TorrentToolView: View {
                 }
             }
 
-            if task.phase == .downloading || task.phase == .waitingDebridReady || task.phase == .preparingDebrid || task.phase == .selectingSingleFile {
+            if task.phase.isActive {
                 ProgressView(value: task.phase == .downloading ? task.progress : 0.15)
                     .tint(.indigo)
 
@@ -751,15 +756,15 @@ struct TorrentToolView: View {
 
             if !viewModel.hasActiveDebridKey {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Ajoutez une clé Real-Debrid, AllDebrid, TorBox ou Premiumize pour télécharger uniquement le fichier choisi.")
+                    Text("Mode P2P direct actif (sans débrideur) : les liens magnet et .torrent sont téléchargés directement en P2P. Optionnel : ajoutez un débrideur ci-dessous pour passer par serveur.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
                         showingDebridSheet = true
                     } label: {
-                        Label("Configurer mon débrideur", systemImage: "bolt.shield.fill")
+                        Label("Ajouter un débrideur (optionnel)", systemImage: "bolt.shield.fill")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)

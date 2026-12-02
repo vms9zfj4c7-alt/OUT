@@ -364,6 +364,7 @@ struct DebridSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedProvider: DebridProvider = .realDebrid
+    @State private var preferDirectP2P: Bool = false
     @State private var apiKeyInput: String = ""
     @State private var customBaseURL: String = ""
     @State private var revealKey: Bool = false
@@ -372,6 +373,12 @@ struct DebridSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("Télécharger en P2P direct (sans débrideur)", isOn: $preferDirectP2P)
+                } footer: {
+                    Text("Télécharge directement les liens magnet et .torrent via Trackers/DHT sans aucun service payant. Désactivez pour utiliser votre débrideur ci-dessous.")
+                }
+
                 Section("Fournisseur Débrideur") {
                     Picker("Service", selection: $selectedProvider) {
                         ForEach(DebridProvider.allCases) { provider in
@@ -499,6 +506,7 @@ struct DebridSettingsSheet: View {
             }
             .onAppear {
                 selectedProvider = viewModel.debridConfig.activeProvider
+                preferDirectP2P = viewModel.debridConfig.preferDirectP2P
                 customBaseURL = viewModel.debridConfig.customBaseURL
                 apiKeyInput = TorrentKeychainStore.load(slot: .forDebrid(selectedProvider))
             }
@@ -508,7 +516,8 @@ struct DebridSettingsSheet: View {
     private func persistSelection() {
         viewModel.debridConfig = DebridConfiguration(
             activeProvider: selectedProvider,
-            customBaseURL: customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            customBaseURL: customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            preferDirectP2P: preferDirectP2P
         )
         viewModel.saveDebridKey(apiKeyInput, for: selectedProvider)
         Task {

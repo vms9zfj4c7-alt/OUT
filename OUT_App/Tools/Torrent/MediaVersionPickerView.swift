@@ -247,12 +247,12 @@ struct MediaVersionPickerView: View {
                             if chosen.entry.sizeBytes > 0 {
                                 Text(OUTFormatters.formatSize(chosen.entry.sizeBytes))
                             }
-                            if viewModel.hasActiveDebridKey {
+                            if viewModel.shouldUseDebrid {
                                 Text("· \(viewModel.debridConfig.activeProvider.displayName)")
-                            } else if chosen.entry.directURL != nil {
+                            } else if let direct = chosen.entry.directURL, direct.lowercased().hasPrefix("http") {
                                 Text("· Lien direct")
                             } else {
-                                Text("· Débrideur requis")
+                                Text("· P2P direct (sans débrideur)")
                             }
                         }
                         .font(.caption)

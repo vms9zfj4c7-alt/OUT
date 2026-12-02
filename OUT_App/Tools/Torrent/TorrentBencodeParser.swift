@@ -4,13 +4,13 @@ import Foundation
 /// Parseur natif Bencode (.torrent), liens Magnet (Hex & Base32) et listes de films / jeux vidéo.
 enum TorrentBencodeParser {
 
-    // MARK: - Types Bencode internes
+    // MARK: - Nœuds Bencode réutilisables (Torrents, Trackers HTTP, DHT, BEP 10 / 9)
 
-    private indirect enum BencodeValue {
+    indirect enum BencodeNode {
         case integer(Int64)
         case bytes([UInt8])
-        case list([BencodeValue])
-        case dictionary([(key: [UInt8], value: BencodeValue)], rawStart: Int, rawEnd: Int)
+        case list([BencodeNode])
+        case dictionary([(key: [UInt8], value: BencodeNode)], rawStart: Int, rawEnd: Int)
 
         func stringValue() -> String? {
             guard case .bytes(let raw) = self else { return nil }
@@ -18,12 +18,22 @@ enum TorrentBencodeParser {
             return String(bytes: raw, encoding: .isoLatin1)
         }
 
+        func rawBytesValue() -> [UInt8]? {
+            guard case .bytes(let raw) = self else { return nil }
+            return raw
+        }
+
         func int64Value() -> Int64? {
             guard case .integer(let v) = self else { return nil }
             return v
         }
 
-        func dictValue(for key: String) -> BencodeValue? {
+        func listValue() -> [BencodeNode]? {
+            guard case .list(let items) = self else { return nil }
+            return items
+        }
+
+        func dictValue(for key: String) -> BencodeNode? {
             guard case .dictionary(let pairs, _, _) = self else { return nil }
             let target = Array(key.utf8)
             return pairs.first { $0.key == target }?.value
@@ -37,6 +47,185 @@ enum TorrentBencodeParser {
                 return nil
             }
         }
+    }
+
+    struct BitTorrentFileSpan {
+        let fileIndex: Int
+        let path: String
+        let byteOffset: Int64
+        let length: Int64
+    }
+
+    struct BitTorrentLayout {
+        let infoHashBytes: [UInt8]
+        let infoHashHex: String
+        let name: String
+        let pieceLength: Int64
+        let pieceHashes: [Data]
+        let totalLength: Int64
+        let files: [BitTorrentFileSpan]
+        let trackers: [String]
+    }
+
+    static func decodePrefix(_ bytes: [UInt8]) throws -> (node: BencodeNode, nextOffset: Int) {
+        var cursor = 0
+        let node = try decodeValue(bytes: bytes, cursor: &cursor, depth: 0)
+        return (node, cursor)
+    }
+
+    static func encode(_ node: BencodeNode) -> Data {
+        var out = Data()
+        appendEncoded(node, to: &out)
+        return out
+    }
+
+    private static func appendEncoded(_ node: BencodeNode, to out: inout Data) {
+        switch node {
+        case .integer(let v):
+            out.append(contentsOf: "i\(v)e".utf8)
+        case .bytes(let raw):
+            out.append(contentsOf: "\(raw.count):".utf8)
+            out.append(contentsOf: raw)
+        case .list(let items):
+            out.append(UInt8(ascii: "l"))
+            for item in items {
+                appendEncoded(item, to: &out)
+            }
+            out.append(UInt8(ascii: "e"))
+        case .dictionary(let pairs, _, _):
+            out.append(UInt8(ascii: "d"))
+            let sorted = pairs.sorted { lhs, rhs in
+                lhs.key.lexicographicallyPrecedes(rhs.key)
+            }
+            for (k, v) in sorted {
+                out.append(contentsOf: "\(k.count):".utf8)
+                out.append(contentsOf: k)
+                appendEncoded(v, to: &out)
+            }
+            out.append(UInt8(ascii: "e"))
+        }
+    }
+
+    static func wrapRawInfoDictionary(_ infoData: Data, trackers: [String]) -> Data {
+        var out = Data()
+        out.append(UInt8(ascii: "d"))
+        if let first = trackers.first, !first.isEmpty {
+            let k = Array("announce".utf8)
+            let v = Array(first.utf8)
+            out.append(contentsOf: "\(k.count):".utf8)
+            out.append(contentsOf: k)
+            out.append(contentsOf: "\(v.count):".utf8)
+            out.append(contentsOf: v)
+        }
+        if trackers.count > 1 {
+            let k = Array("announce-list".utf8)
+            out.append(contentsOf: "\(k.count):".utf8)
+            out.append(contentsOf: k)
+            let tierNodes = trackers.map { BencodeNode.list([.bytes(Array($0.utf8))]) }
+            appendEncoded(.list(tierNodes), to: &out)
+        }
+        let infoKey = Array("info".utf8)
+        out.append(contentsOf: "\(infoKey.count):".utf8)
+        out.append(contentsOf: infoKey)
+        out.append(infoData)
+        out.append(UInt8(ascii: "e"))
+        return out
+    }
+
+    static func parseBitTorrentLayout(from torrentData: Data) throws -> BitTorrentLayout {
+        let bytes = [UInt8](torrentData)
+        guard !bytes.isEmpty else {
+            throw TorrentToolError.invalidTorrentFormat("Données torrent vides.")
+        }
+        var cursor = 0
+        let root = try decodeValue(bytes: bytes, cursor: &cursor, depth: 0)
+        guard case .dictionary = root else {
+            throw TorrentToolError.invalidTorrentFormat("Racine Bencode invalide.")
+        }
+        guard let infoDict = root.dictValue(for: "info"),
+              case .dictionary = infoDict,
+              let infoRange = infoDict.rawRange() else {
+            throw TorrentToolError.invalidTorrentFormat("Dictionnaire info manquant.")
+        }
+        guard let pieceLength = infoDict.dictValue(for: "piece length")?.int64Value(), pieceLength > 0,
+              let rawPieces = infoDict.dictValue(for: "pieces")?.rawBytesValue(),
+              rawPieces.count >= 20, rawPieces.count % 20 == 0 else {
+            throw TorrentToolError.invalidTorrentFormat("Table des pièces SHA-1 absente ou invalide.")
+        }
+
+        let hashBytes = sha1Bytes(of: bytes[infoRange])
+        let hashHex = hashBytes.map { String(format: "%02x", $0) }.joined()
+        let name = infoDict.dictValue(for: "name.utf-8")?.stringValue()
+            ?? infoDict.dictValue(for: "name")?.stringValue()
+            ?? "Torrent \(String(hashHex.prefix(8)))"
+
+        var pieceHashes: [Data] = []
+        pieceHashes.reserveCapacity(rawPieces.count / 20)
+        var pos = 0
+        while pos + 20 <= rawPieces.count {
+            pieceHashes.append(Data(rawPieces[pos..<(pos + 20)]))
+            pos += 20
+        }
+
+        var trackers: [String] = []
+        if let single = root.dictValue(for: "announce")?.stringValue(), !single.isEmpty {
+            trackers.append(single)
+        }
+        if case .list(let tiers) = root.dictValue(for: "announce-list") {
+            for tier in tiers {
+                if case .list(let urls) = tier {
+                    for u in urls {
+                        if let s = u.stringValue(), !s.isEmpty, !trackers.contains(s) {
+                            trackers.append(s)
+                        }
+                    }
+                }
+            }
+        }
+
+        var spans: [BitTorrentFileSpan] = []
+        var runningOffset: Int64 = 0
+
+        if case .list(let fileDicts) = infoDict.dictValue(for: "files") {
+            for (offset, item) in fileDicts.enumerated() {
+                let len = max(0, item.dictValue(for: "length")?.int64Value() ?? 0)
+                let pathVal = item.dictValue(for: "path.utf-8") ?? item.dictValue(for: "path")
+                var segs: [String] = []
+                if case .list(let sv) = pathVal {
+                    for s in sv {
+                        if let txt = s.stringValue(), !txt.isEmpty { segs.append(txt) }
+                    }
+                }
+                let relPath = segs.isEmpty ? "fichier_\(offset + 1)" : segs.joined(separator: "/")
+                spans.append(BitTorrentFileSpan(
+                    fileIndex: offset + 1,
+                    path: relPath,
+                    byteOffset: runningOffset,
+                    length: len
+                ))
+                runningOffset += len
+            }
+        } else {
+            let len = max(0, infoDict.dictValue(for: "length")?.int64Value() ?? 0)
+            spans.append(BitTorrentFileSpan(
+                fileIndex: 1,
+                path: name,
+                byteOffset: 0,
+                length: len
+            ))
+            runningOffset = len
+        }
+
+        return BitTorrentLayout(
+            infoHashBytes: hashBytes,
+            infoHashHex: hashHex,
+            name: name,
+            pieceLength: pieceLength,
+            pieceHashes: pieceHashes,
+            totalLength: runningOffset,
+            files: spans,
+            trackers: trackers
+        )
     }
 
     // MARK: - Parseur .torrent complet
@@ -650,7 +839,7 @@ enum TorrentBencodeParser {
 
     // MARK: - Décodeur Bencode bas niveau
 
-    private static func decodeValue(bytes: [UInt8], cursor: inout Int, depth: Int) throws -> BencodeValue {
+    private static func decodeValue(bytes: [UInt8], cursor: inout Int, depth: Int) throws -> BencodeNode {
         guard depth < 32 else {
             throw TorrentToolError.invalidTorrentFormat("Profondeur Bencode excessive.")
         }
@@ -676,7 +865,7 @@ enum TorrentBencodeParser {
 
         case UInt8(ascii: "l"):
             cursor += 1
-            var items: [BencodeValue] = []
+            var items: [BencodeNode] = []
             while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
                 items.append(try decodeValue(bytes: bytes, cursor: &cursor, depth: depth + 1))
             }
@@ -689,7 +878,7 @@ enum TorrentBencodeParser {
         case UInt8(ascii: "d"):
             let rawStart = cursor
             cursor += 1
-            var pairs: [(key: [UInt8], value: BencodeValue)] = []
+            var pairs: [(key: [UInt8], value: BencodeNode)] = []
             while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
                 let keyVal = try decodeValue(bytes: bytes, cursor: &cursor, depth: depth + 1)
                 guard case .bytes(let keyBytes) = keyVal else {
@@ -730,13 +919,30 @@ enum TorrentBencodeParser {
 
     // MARK: - Utilitaires crypto / taille / encodage
 
-    private static func sha1Hex(of bytes: ArraySlice<UInt8>) -> String {
+    static func sha1Bytes(of bytes: ArraySlice<UInt8>) -> [UInt8] {
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
         let arr = Array(bytes)
         arr.withUnsafeBytes { ptr in
             _ = CC_SHA1(ptr.baseAddress, CC_LONG(arr.count), &digest)
         }
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return digest
+    }
+
+    static func hexTo20Bytes(_ hex: String) -> [UInt8]? {
+        let chars = Array(hex.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard chars.count == 40 else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(20)
+        for i in stride(from: 0, to: 40, by: 2) {
+            let pair = String(chars[i...i + 1])
+            guard let b = UInt8(pair, radix: 16) else { return nil }
+            out.append(b)
+        }
+        return out
+    }
+
+    private static func sha1Hex(of bytes: ArraySlice<UInt8>) -> String {
+        sha1Bytes(of: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func decodeBase32ToHex(_ base32: String) -> String? {

@@ -348,11 +348,26 @@ enum DebridProvider: String, CaseIterable, Codable, Identifiable, Hashable {
 struct DebridConfiguration: Codable, Hashable {
     var activeProvider: DebridProvider
     var customBaseURL: String
+    var preferDirectP2P: Bool
 
     static let `default` = DebridConfiguration(
         activeProvider: .realDebrid,
-        customBaseURL: ""
+        customBaseURL: "",
+        preferDirectP2P: false
     )
+
+    init(activeProvider: DebridProvider, customBaseURL: String, preferDirectP2P: Bool = false) {
+        self.activeProvider = activeProvider
+        self.customBaseURL = customBaseURL
+        self.preferDirectP2P = preferDirectP2P
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeProvider = try container.decodeIfPresent(DebridProvider.self, forKey: .activeProvider) ?? .realDebrid
+        self.customBaseURL = try container.decodeIfPresent(String.self, forKey: .customBaseURL) ?? ""
+        self.preferDirectP2P = try container.decodeIfPresent(Bool.self, forKey: .preferDirectP2P) ?? false
+    }
 }
 
 struct DebridAccountStatus: Hashable {
@@ -391,6 +406,8 @@ struct MediaMetadataAPIConfig: Codable, Hashable {
 // MARK: - Téléchargements ciblés (fichier unique)
 
 enum TorrentDownloadPhase: String, Hashable {
+    case searchingPeers = "Recherche de pairs P2P"
+    case fetchingMetadata = "Métadonnées Magnet"
     case preparingDebrid = "Envoi au débrideur"
     case selectingSingleFile = "Sélection du fichier unique"
     case waitingDebridReady = "Mise en cache débrideur"
@@ -401,7 +418,7 @@ enum TorrentDownloadPhase: String, Hashable {
 
     var isActive: Bool {
         switch self {
-        case .preparingDebrid, .selectingSingleFile, .waitingDebridReady, .downloading:
+        case .searchingPeers, .fetchingMetadata, .preparingDebrid, .selectingSingleFile, .waitingDebridReady, .downloading:
             return true
         case .completed, .failed, .cancelled:
             return false
@@ -419,6 +436,7 @@ struct TorrentDownloadTask: Identifiable, Hashable {
     var bytesReceived: Int64
     var speedBytesPerSec: Double
     var usedDebrid: DebridProvider?
+    var statusDetail: String?
     var localFileURL: URL?
     var errorMessage: String?
     let startedAt: Date
