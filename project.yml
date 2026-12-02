@@ -19,6 +19,11 @@ settings:
       GCC_OPTIMIZATION_LEVEL: "s"
       DEAD_CODE_STRIPPING: "YES"
 
+packages:
+  VLCKitSPM:
+    url: https://github.com/tylerjonesio/vlckit-spm.git
+    exactVersion: 3.6.0
+
 targets:
   OUT:
     type: application
@@ -34,6 +39,8 @@ targets:
           - "**/*.plist"
       - path: OUT_Shared
     dependencies:
+      - package: VLCKitSPM
+        product: VLCKitSPM
       - target: OUTLiveActivity
       - sdk: Network.framework
       - sdk: QuickLook.framework

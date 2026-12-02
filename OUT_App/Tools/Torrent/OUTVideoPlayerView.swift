@@ -4,6 +4,9 @@ import Combine
 import Foundation
 import SwiftUI
 import UIKit
+#if canImport(VLCKitSPM)
+import VLCKitSPM
+#endif
 
 // MARK: - Identification des fichiers vidéo & Profils de fluidité réseau
 
@@ -13,7 +16,11 @@ enum OUTVideoFormatSupport {
     ]
 
     static let nativeAVPlayerExtensions: Set<String> = [
-        "mp4", "m4v", "mov", "ts", "3gp", "m3u8"
+        "mp4", "m4v", "mov", "3gp", "m3u8"
+    ]
+
+    static let vlcPreferredExtensions: Set<String> = [
+        "mkv", "avi", "webm", "flv", "wmv", "mpg", "mpeg", "m2ts", "mts", "vob", "ogv", "divx"
     ]
 
     static func isVideoExtension(_ ext: String) -> Bool {
@@ -23,6 +30,12 @@ enum OUTVideoFormatSupport {
     static func isLikelyNonNativeContainer(_ ext: String) -> Bool {
         let clean = ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
         return isVideoExtension(clean) && !nativeAVPlayerExtensions.contains(clean)
+    }
+
+    static func prefersVLCEngine(for fileName: String, url: URL) -> Bool {
+        let nameExt = (fileName as NSString).pathExtension.lowercased()
+        let urlExt = url.pathExtension.lowercased()
+        return vlcPreferredExtensions.contains(nameExt) || vlcPreferredExtensions.contains(urlExt)
     }
 }
 
@@ -271,18 +284,33 @@ final class OUTVideoPlayerController: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var resolvedMediaURL: URL?
 
+    enum PlaybackBackend {
+        case avPlayer
+        case vlc
+    }
+
+    @Published private(set) var activeBackend: PlaybackBackend = .avPlayer
     @Published private(set) var audioOptions: [MediaTrackChoice] = []
     @Published private(set) var subtitleOptions: [MediaTrackChoice] = []
     @Published var selectedAudioIndex: Int? = nil
     @Published var selectedSubtitleIndex: Int? = nil
 
     struct MediaTrackChoice: Identifiable, Hashable {
+        enum BackendOption: Hashable {
+            case avOption(AVMediaSelectionOption)
+            case vlcTrackIndex(Int32)
+        }
+
         let id: Int
         let displayName: String
-        let option: AVMediaSelectionOption
+        let option: BackendOption
     }
 
     let player = AVPlayer()
+    #if canImport(VLCKitSPM)
+    let vlcPlayer = VLCMediaPlayer()
+    private let vlcDelegateProxy = OUTVLCPlayerDelegateProxy()
+    #endif
     private let item: OUTVideoPlayerLaunchItem
     private let lifecycleBox = StreamLifecycleBox()
 
@@ -296,11 +324,17 @@ final class OUTVideoPlayerController: ObservableObject {
 
     private var resumeSavedAt: Date = .distantPast
     private var didStart = false
+    private var didAttemptVLCFallback = false
+    private var pendingVLCSeekSeconds: Double?
+    private var currentIsLocalFile = false
 
     init(item: OUTVideoPlayerLaunchItem) {
         self.item = item
         self.smoothnessConfig = VideoStreamSmoothnessConfig.load()
         configureAudioSession()
+        #if canImport(VLCKitSPM)
+        setupVLCCallbacks()
+        #endif
     }
 
     deinit {
@@ -334,19 +368,44 @@ final class OUTVideoPlayerController: ObservableObject {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        #if canImport(VLCKitSPM)
+        vlcDelegateProxy.onStateChanged = nil
+        vlcDelegateProxy.onTimeChanged = nil
+        vlcPlayer.delegate = nil
+        vlcPlayer.stop()
+        vlcPlayer.media = nil
+        vlcPlayer.drawable = nil
+        #endif
         lifecycleBox.disposeAll()
     }
 
     // MARK: - Contrôles lecture & Avance rapide
 
     func togglePlayPause() {
-        if isPlaying {
-            player.pause()
-        } else {
-            if duration > 0 && currentTime >= duration - 1.0 {
-                seek(toSeconds: 0)
+        switch activeBackend {
+        case .avPlayer:
+            if isPlaying {
+                player.pause()
+            } else {
+                if duration > 0 && currentTime >= duration - 1.0 {
+                    seek(toSeconds: 0)
+                }
+                player.playImmediately(atRate: playbackRate)
             }
-            player.playImmediately(atRate: playbackRate)
+        case .vlc:
+            #if canImport(VLCKitSPM)
+            if vlcPlayer.isPlaying {
+                vlcPlayer.pause()
+                isPlaying = false
+            } else {
+                if duration > 0 && currentTime >= duration - 1.0 {
+                    seek(toSeconds: 0)
+                }
+                vlcPlayer.play()
+                vlcPlayer.rate = playbackRate
+                isPlaying = true
+            }
+            #endif
         }
         AppHaptics.light()
     }
@@ -360,20 +419,39 @@ final class OUTVideoPlayerController: ObservableObject {
 
     func seek(toSeconds targetSeconds: Double) {
         let clamped = max(0, targetSeconds)
-        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
-        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
         currentTime = clamped
-        player.seek(to: cm, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshBufferedEstimate()
+        switch activeBackend {
+        case .avPlayer:
+            let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+            let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshBufferedEstimate()
+                }
             }
+        case .vlc:
+            #if canImport(VLCKitSPM)
+            let targetMs = Int32(min(clamped * 1000.0, Double(Int32.max - 1000)))
+            vlcPlayer.time = VLCTime(int: targetMs)
+            if duration > 0 {
+                let ratio = min(1.0, max(0.0, clamped / duration))
+                vlcPlayer.position = Float(ratio)
+            }
+            #endif
         }
     }
 
     func setPlaybackRate(_ newRate: Float) {
         playbackRate = newRate
-        if isPlaying {
-            player.rate = newRate
+        switch activeBackend {
+        case .avPlayer:
+            if isPlaying {
+                player.rate = newRate
+            }
+        case .vlc:
+            #if canImport(VLCKitSPM)
+            vlcPlayer.rate = newRate
+            #endif
         }
         showTemporaryBanner("Vitesse \(Self.formatRateText(newRate))")
         AppHaptics.selection()
@@ -406,44 +484,75 @@ final class OUTVideoPlayerController: ObservableObject {
         smoothnessConfig = next
 
         let resumeAt = currentTime
-        seek(toSeconds: resumeAt)
-        if !isPlaying {
-            player.playImmediately(atRate: playbackRate)
-        } else {
-            player.rate = playbackRate
+        switch activeBackend {
+        case .avPlayer:
+            seek(toSeconds: resumeAt)
+            if !isPlaying {
+                player.playImmediately(atRate: playbackRate)
+            } else {
+                player.rate = playbackRate
+            }
+        case .vlc:
+            #if canImport(VLCKitSPM)
+            if let url = resolvedMediaURL {
+                pendingVLCSeekSeconds = resumeAt
+                startVLCPlayback(with: url, isLocalFile: currentIsLocalFile)
+            }
+            #endif
         }
         showTemporaryBanner("Tampon optimisé (\(Int(next.forwardBufferSeconds)) s)")
         AppHaptics.success()
     }
 
     func selectAudioTrack(index: Int) {
-        guard let currentItem = player.currentItem,
-              let choice = audioOptions.first(where: { $0.id == index }) else {
+        guard let choice = audioOptions.first(where: { $0.id == index }) else {
             return
         }
-        let asset = currentItem.asset
-        Task { [weak self] in
-            if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
-                currentItem.select(choice.option, in: group)
-                self?.selectedAudioIndex = index
+        switch choice.option {
+        case .avOption(let option):
+            guard let currentItem = player.currentItem else { return }
+            let asset = currentItem.asset
+            Task { [weak self] in
+                if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
+                    currentItem.select(option, in: group)
+                    self?.selectedAudioIndex = index
+                }
             }
+        case .vlcTrackIndex(let trackIdx):
+            #if canImport(VLCKitSPM)
+            vlcPlayer.currentAudioTrackIndex = trackIdx
+            selectedAudioIndex = index
+            #endif
         }
     }
 
     func selectSubtitleTrack(index: Int?) {
-        guard let currentItem = player.currentItem else { return }
-        let asset = currentItem.asset
         let targetChoice = index.flatMap { id in subtitleOptions.first(where: { $0.id == id }) }
-        Task { [weak self] in
-            if let group = try? await asset.loadMediaSelectionGroup(for: .legible) {
-                if let choice = targetChoice {
-                    currentItem.select(choice.option, in: group)
-                    self?.selectedSubtitleIndex = index
-                } else {
-                    currentItem.select(nil, in: group)
-                    self?.selectedSubtitleIndex = nil
+        switch activeBackend {
+        case .avPlayer:
+            guard let currentItem = player.currentItem else { return }
+            let asset = currentItem.asset
+            Task { [weak self] in
+                if let group = try? await asset.loadMediaSelectionGroup(for: .legible) {
+                    if let choice = targetChoice, case .avOption(let opt) = choice.option {
+                        currentItem.select(opt, in: group)
+                        self?.selectedSubtitleIndex = index
+                    } else {
+                        currentItem.select(nil, in: group)
+                        self?.selectedSubtitleIndex = nil
+                    }
                 }
             }
+        case .vlc:
+            #if canImport(VLCKitSPM)
+            if let choice = targetChoice, case .vlcTrackIndex(let trackIdx) = choice.option {
+                vlcPlayer.currentVideoSubTitleIndex = trackIdx
+                selectedSubtitleIndex = index
+            } else {
+                vlcPlayer.currentVideoSubTitleIndex = -1
+                selectedSubtitleIndex = nil
+            }
+            #endif
         }
     }
 
@@ -571,6 +680,21 @@ final class OUTVideoPlayerController: ObservableObject {
 
     private func startPlayer(with url: URL, isLocalFile: Bool) {
         resolvedMediaURL = url
+        currentIsLocalFile = isLocalFile
+
+        #if canImport(VLCKitSPM)
+        if OUTVideoFormatSupport.prefersVLCEngine(for: item.fileName, url: url) {
+            pendingVLCSeekSeconds = smoothnessConfig.rememberPlaybackPosition ? loadSavedPosition() : nil
+            startVLCPlayback(with: url, isLocalFile: isLocalFile)
+            return
+        }
+        #endif
+
+        startAVFoundationPlayback(with: url, isLocalFile: isLocalFile)
+    }
+
+    private func startAVFoundationPlayback(with url: URL, isLocalFile: Bool) {
+        activeBackend = .avPlayer
 
         let headers: [String: Any]? = isLocalFile ? nil : [
             "AVURLAssetHTTPHeaderFieldsKey": [
@@ -601,6 +725,172 @@ final class OUTVideoPlayerController: ObservableObject {
             player.play()
         }
     }
+
+    #if canImport(VLCKitSPM)
+    private func setupVLCCallbacks() {
+        vlcDelegateProxy.onStateChanged = { [weak self] player in
+            Task { @MainActor [weak self] in
+                self?.handleVLCStateChanged(player)
+            }
+        }
+        vlcDelegateProxy.onTimeChanged = { [weak self] player in
+            Task { @MainActor [weak self] in
+                self?.handleVLCTimeChanged(player)
+            }
+        }
+        vlcPlayer.delegate = vlcDelegateProxy
+    }
+
+    private func startVLCPlayback(with url: URL, isLocalFile: Bool) {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+
+        activeBackend = .vlc
+        isPreparingSource = true
+        preparingStatus = "Décodage MKV / universel (VLC Engine)..."
+        errorMessage = nil
+        audioOptions = []
+        subtitleOptions = []
+        selectedAudioIndex = nil
+        selectedSubtitleIndex = nil
+
+        if !sourceBadgeText.contains("VLC") {
+            let ext = (item.fileName as NSString).pathExtension.uppercased()
+            let suffix = ext.isEmpty ? "VLC Engine" : "\(ext) · VLC"
+            sourceBadgeText = sourceBadgeText.isEmpty ? suffix : "\(sourceBadgeText) · \(suffix)"
+        }
+
+        let media = VLCMedia(url: url)
+        let cacheMs = max(600, Int(smoothnessConfig.forwardBufferSeconds * 1000))
+        var options: [String: Any] = [
+            "network-caching": cacheMs,
+            "file-caching": min(cacheMs, 6000),
+            "clock-jitter": 0,
+            "clock-synchro": 0
+        ]
+        if isLocalFile {
+            options["file-caching"] = max(600, min(cacheMs, 4000))
+        }
+        media.addOptions(options)
+
+        vlcPlayer.delegate = vlcDelegateProxy
+        vlcPlayer.media = media
+        vlcPlayer.scaleFactor = 0
+        vlcPlayer.play()
+        if playbackRate != 1.0 {
+            vlcPlayer.rate = playbackRate
+        }
+    }
+
+    private func handleVLCStateChanged(_ mediaPlayer: VLCMediaPlayer) {
+        guard activeBackend == .vlc else { return }
+        switch mediaPlayer.state {
+        case .opening:
+            isPreparingSource = true
+            isBuffering = true
+        case .buffering:
+            isBuffering = true
+        case .playing:
+            isPreparingSource = false
+            isBuffering = false
+            isPlaying = true
+            refreshVLCDurationAndTracks(mediaPlayer)
+            if let resumeTarget = pendingVLCSeekSeconds, resumeTarget > 5 {
+                pendingVLCSeekSeconds = nil
+                seek(toSeconds: resumeTarget)
+                showTemporaryBanner("Repris à \(Self.formatTimestamp(resumeTarget))")
+            }
+            if playbackRate != 1.0 {
+                mediaPlayer.rate = playbackRate
+            }
+        case .paused:
+            isPlaying = false
+            isBuffering = false
+        case .stopped:
+            isPlaying = false
+            isBuffering = false
+        case .ended:
+            isPlaying = false
+            isBuffering = false
+            clearSavedPosition()
+        case .error:
+            isPreparingSource = false
+            isBuffering = false
+            isPlaying = false
+            errorMessage = "Impossible de lire ce fichier MKV / vidéo avec le moteur VLC."
+            AppHaptics.warning()
+        case .esAdded:
+            refreshVLCDurationAndTracks(mediaPlayer)
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleVLCTimeChanged(_ mediaPlayer: VLCMediaPlayer) {
+        guard activeBackend == .vlc else { return }
+        let sec = Double(mediaPlayer.time.intValue) / 1000.0
+        if sec.isFinite && sec >= 0 {
+            currentTime = sec
+        }
+        isPreparingSource = false
+        isBuffering = false
+        isPlaying = mediaPlayer.isPlaying
+        refreshVLCDurationAndTracks(mediaPlayer)
+        if duration > 0 {
+            loadedProgressRatio = min(1.0, max(0.0, Double(mediaPlayer.position)))
+        }
+        persistResumePositionThrottled()
+    }
+
+    private func refreshVLCDurationAndTracks(_ mediaPlayer: VLCMediaPlayer) {
+        if let lenMs = mediaPlayer.media?.length.intValue, lenMs > 0 {
+            let totalSec = Double(lenMs) / 1000.0
+            if totalSec.isFinite && totalSec > 0 {
+                duration = totalSec
+            }
+        }
+
+        let rawAudioIds = mediaPlayer.audioTrackIndexes as? [NSNumber] ?? []
+        let rawAudioNames = mediaPlayer.audioTrackNames as? [String] ?? []
+        var parsedAudio: [MediaTrackChoice] = []
+        for idx in 0..<min(rawAudioIds.count, rawAudioNames.count) {
+            let trackId = rawAudioIds[idx].int32Value
+            if trackId < 0 { continue }
+            parsedAudio.append(
+                MediaTrackChoice(
+                    id: Int(trackId),
+                    displayName: rawAudioNames[idx],
+                    option: .vlcTrackIndex(trackId)
+                )
+            )
+        }
+        if parsedAudio != audioOptions {
+            audioOptions = parsedAudio
+        }
+        let curAudio = mediaPlayer.currentAudioTrackIndex
+        selectedAudioIndex = curAudio >= 0 ? Int(curAudio) : nil
+
+        let rawSubIds = mediaPlayer.videoSubTitlesIndexes as? [NSNumber] ?? []
+        let rawSubNames = mediaPlayer.videoSubTitlesNames as? [String] ?? []
+        var parsedSubs: [MediaTrackChoice] = []
+        for idx in 0..<min(rawSubIds.count, rawSubNames.count) {
+            let trackId = rawSubIds[idx].int32Value
+            if trackId < 0 { continue }
+            parsedSubs.append(
+                MediaTrackChoice(
+                    id: Int(trackId),
+                    displayName: rawSubNames[idx],
+                    option: .vlcTrackIndex(trackId)
+                )
+            )
+        }
+        if parsedSubs != subtitleOptions {
+            subtitleOptions = parsedSubs
+        }
+        let curSub = mediaPlayer.currentVideoSubTitleIndex
+        selectedSubtitleIndex = curSub >= 0 ? Int(curSub) : nil
+    }
+    #endif
 
     private func attachObservers(for playerItem: AVPlayerItem) {
         if let token = periodicTimeObserver {
@@ -636,12 +926,22 @@ final class OUTVideoPlayerController: ObservableObject {
                     }
                     self.loadMediaTracksFromCurrentItem()
                 case .failed:
+                    #if canImport(VLCKitSPM)
+                    if !self.didAttemptVLCFallback, let fallbackURL = self.resolvedMediaURL {
+                        self.didAttemptVLCFallback = true
+                        self.pendingVLCSeekSeconds = self.smoothnessConfig.rememberPlaybackPosition
+                            ? self.loadSavedPosition()
+                            : nil
+                        self.startVLCPlayback(with: fallbackURL, isLocalFile: self.currentIsLocalFile)
+                        return
+                    }
+                    #endif
                     self.isPreparingSource = false
                     self.isBuffering = false
                     let ext = (self.item.fileName as NSString).pathExtension.lowercased()
                     let rawErr = errText ?? "Format ou connexion incompatible."
                     if OUTVideoFormatSupport.isLikelyNonNativeContainer(ext) {
-                        self.errorMessage = "iOS ne lit pas nativement les conteneurs .\(ext.uppercased()) (\(rawErr)). Utilisez un fichier .MP4/.MOV ou ouvrez-le via Partager dans VLC / Infuse."
+                        self.errorMessage = "Conteneur .\(ext.uppercased()) non lisible (\(rawErr))."
                     } else {
                         self.errorMessage = rawErr
                     }
@@ -735,19 +1035,29 @@ final class OUTVideoPlayerController: ObservableObject {
             guard let self else { return }
             if let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible) {
                 let list = audioGroup.options.enumerated().map { idx, opt in
-                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: opt)
+                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: .avOption(opt))
                 }
                 let selected = self.player.currentItem?.currentMediaSelection.selectedMediaOption(in: audioGroup)
                 self.audioOptions = list
-                self.selectedAudioIndex = list.first(where: { $0.option == selected })?.id
+                self.selectedAudioIndex = list.first {
+                    if case .avOption(let opt) = $0.option {
+                        return opt == selected
+                    }
+                    return false
+                }?.id
             }
             if let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible) {
                 let list = subGroup.options.enumerated().map { idx, opt in
-                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: opt)
+                    MediaTrackChoice(id: idx, displayName: opt.displayName, option: .avOption(opt))
                 }
                 let selected = self.player.currentItem?.currentMediaSelection.selectedMediaOption(in: subGroup)
                 self.subtitleOptions = list
-                self.selectedSubtitleIndex = list.first(where: { $0.option == selected })?.id
+                self.selectedSubtitleIndex = list.first {
+                    if case .avOption(let opt) = $0.option {
+                        return opt == selected
+                    }
+                    return false
+                }?.id
             }
         }
     }
@@ -896,6 +1206,91 @@ private struct OUTAVPlayerLayerView: UIViewRepresentable {
     }
 }
 
+#if canImport(VLCKitSPM)
+private final class OUTVLCPlayerDelegateProxy: NSObject, VLCMediaPlayerDelegate {
+    var onStateChanged: ((VLCMediaPlayer) -> Void)?
+    var onTimeChanged: ((VLCMediaPlayer) -> Void)?
+
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        guard let player = aNotification.object as? VLCMediaPlayer else { return }
+        onStateChanged?(player)
+    }
+
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        guard let player = aNotification.object as? VLCMediaPlayer else { return }
+        onTimeChanged?(player)
+    }
+}
+
+private final class OUTVLCContainerView: UIView {
+    let drawableHostView = UIView()
+    var gravityMode: VideoGravityMode = .fit {
+        didSet { setNeedsLayout() }
+    }
+    weak var mediaPlayer: VLCMediaPlayer?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        drawableHostView.backgroundColor = .black
+        addSubview(drawableHostView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let bounds = self.bounds
+        guard bounds.width > 0 && bounds.height > 0 else { return }
+
+        guard gravityMode == .fill,
+              let size = mediaPlayer?.videoSize,
+              size.width > 0 && size.height > 0 else {
+            drawableHostView.frame = bounds
+            return
+        }
+
+        let scale = max(bounds.width / size.width, bounds.height / size.height)
+        let targetW = size.width * scale
+        let targetH = size.height * scale
+        drawableHostView.frame = CGRect(
+            x: (bounds.width - targetW) / 2.0,
+            y: (bounds.height - targetH) / 2.0,
+            width: targetW,
+            height: targetH
+        )
+    }
+}
+
+private struct OUTVLCPlayerSurfaceView: UIViewRepresentable {
+    let player: VLCMediaPlayer
+    let gravityMode: VideoGravityMode
+
+    func makeUIView(context: Context) -> OUTVLCContainerView {
+        let view = OUTVLCContainerView()
+        view.mediaPlayer = player
+        view.gravityMode = gravityMode
+        player.drawable = view.drawableHostView
+        return view
+    }
+
+    func updateUIView(_ uiView: OUTVLCContainerView, context: Context) {
+        uiView.mediaPlayer = player
+        if (player.drawable as? UIView) !== uiView.drawableHostView {
+            player.drawable = uiView.drawableHostView
+        }
+        if uiView.gravityMode != gravityMode {
+            uiView.gravityMode = gravityMode
+        } else if gravityMode == .fill {
+            uiView.setNeedsLayout()
+        }
+    }
+}
+#endif
+
 // MARK: - Interface Lecteur Vidéo Cinéma Style Apple TV
 
 @MainActor
@@ -929,11 +1324,27 @@ struct OUTVideoPlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
+            #if canImport(VLCKitSPM)
+            if controller.activeBackend == .vlc {
+                OUTVLCPlayerSurfaceView(
+                    player: controller.vlcPlayer,
+                    gravityMode: controller.videoGravityMode
+                )
+                .ignoresSafeArea()
+            } else {
+                OUTAVPlayerLayerView(
+                    player: controller.player,
+                    videoGravity: controller.videoGravityMode.layerGravity
+                )
+                .ignoresSafeArea()
+            }
+            #else
             OUTAVPlayerLayerView(
                 player: controller.player,
                 videoGravity: controller.videoGravityMode.layerGravity
             )
             .ignoresSafeArea()
+            #endif
 
             if !controller.isControlsLocked {
                 gestureLayer

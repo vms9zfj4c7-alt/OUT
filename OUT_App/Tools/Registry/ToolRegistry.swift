@@ -14,6 +14,7 @@ enum OUTToolID: String, CaseIterable, Identifiable {
     case calendar
     case cantine
     case torrentCatalog
+    case salonShare
     case networkProbe
 
     var id: String { rawValue }
@@ -70,6 +71,14 @@ enum ToolRegistry {
             title: "Torrent & Médias",
             subtitle: "Magnet, .torrent, catalogue Apple, fusion des versions & débrideur",
             accentColor: .purple,
+            targetTab: nil
+        ),
+        OUTToolDescriptor(
+            id: .salonShare,
+            symbolName: "rectangle.connected.to.line.below",
+            title: "Salon de partage",
+            subtitle: "Connexion au site web par code, validation hôte, fichiers, code & cache",
+            accentColor: .mint,
             targetTab: nil
         ),
         OUTToolDescriptor(

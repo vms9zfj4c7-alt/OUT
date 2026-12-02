@@ -9,10 +9,12 @@ struct MainTabView: View {
     @ObservedObject var calendarViewModel: CalendarViewModel
     @ObservedObject var cantineViewModel: CantineViewModel
     @ObservedObject var torrentViewModel: TorrentViewModel
+    @ObservedObject var salonViewModel: SalonViewModel
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
     @State private var openCalendarRequested = false
     @State private var openTorrentRequested = false
+    @State private var openSalonRequested = false
 
     private var selectedTabBinding: Binding<OUTTab> {
         Binding(
@@ -31,8 +33,10 @@ struct MainTabView: View {
                 calendarViewModel: calendarViewModel,
                 cantineViewModel: cantineViewModel,
                 torrentViewModel: torrentViewModel,
+                salonViewModel: salonViewModel,
                 openCalendarRequested: $openCalendarRequested,
                 openTorrentRequested: $openTorrentRequested,
+                openSalonRequested: $openSalonRequested,
                 onOpenTab: switchTab(to:)
             )
             .modifier(
@@ -117,6 +121,13 @@ struct MainTabView: View {
             case "torrent":
                 switchTab(to: .tools)
                 openTorrentRequested = true
+            case "salon":
+                switchTab(to: .tools)
+                openSalonRequested = true
+                if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let code = comps.queryItems?.first(where: { $0.name == "code" })?.value {
+                    Task { await salonViewModel.joinRoom(rawCode: code) }
+                }
             default:
                 break
             }

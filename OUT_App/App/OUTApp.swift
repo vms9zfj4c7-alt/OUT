@@ -12,6 +12,7 @@ struct OUTApp: App {
     @StateObject private var calendarViewModel: CalendarViewModel
     @StateObject private var cantineViewModel: CantineViewModel
     @StateObject private var torrentViewModel: TorrentViewModel
+    @StateObject private var salonViewModel: SalonViewModel
 
     init() {
         let netManager = LocalNetworkManager()
@@ -25,6 +26,9 @@ struct OUTApp: App {
                 localFilesService: localService,
                 widgetCenterStore: store
             )
+        )
+        _salonViewModel = StateObject(
+            wrappedValue: SalonViewModel(localFilesService: localService)
         )
         _localNetworkManager = StateObject(wrappedValue: netManager)
         _ftpViewModel = StateObject(
@@ -55,7 +59,8 @@ struct OUTApp: App {
                 widgetCenterStore: widgetCenterStore,
                 calendarViewModel: calendarViewModel,
                 cantineViewModel: cantineViewModel,
-                torrentViewModel: torrentViewModel
+                torrentViewModel: torrentViewModel,
+                salonViewModel: salonViewModel
             )
             .onChange(of: scenePhase) { newPhase in
                 ftpViewModel.handleScenePhase(newPhase)

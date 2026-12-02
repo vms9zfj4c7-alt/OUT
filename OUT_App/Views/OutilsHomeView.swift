@@ -9,14 +9,17 @@ struct OutilsHomeView: View {
     @ObservedObject var calendarViewModel: CalendarViewModel
     @ObservedObject var cantineViewModel: CantineViewModel
     @ObservedObject var torrentViewModel: TorrentViewModel
+    @ObservedObject var salonViewModel: SalonViewModel
     @Binding var openCalendarRequested: Bool
     @Binding var openTorrentRequested: Bool
+    @Binding var openSalonRequested: Bool
     let onOpenTab: (OUTTab) -> Void
 
     @State private var isShowingWidgetCustomizer = false
     @State private var isShowingCalendarTool = false
     @State private var isShowingCantineTool = false
     @State private var isShowingTorrentTool = false
+    @State private var isShowingSalonTool = false
     @State private var showFeatureNotes: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -210,6 +213,9 @@ struct OutilsHomeView: View {
             .navigationDestination(isPresented: $isShowingTorrentTool) {
                 TorrentToolView(viewModel: torrentViewModel)
             }
+            .navigationDestination(isPresented: $isShowingSalonTool) {
+                SalonToolView(viewModel: salonViewModel)
+            }
             .onChange(of: openCalendarRequested) { requested in
                 guard requested else { return }
                 openCalendarRequested = false
@@ -219,6 +225,11 @@ struct OutilsHomeView: View {
                 guard requested else { return }
                 openTorrentRequested = false
                 isShowingTorrentTool = true
+            }
+            .onChange(of: openSalonRequested) { requested in
+                guard requested else { return }
+                openSalonRequested = false
+                isShowingSalonTool = true
             }
             .onAppear {
                 localNetworkManager.refreshSnapshot()
@@ -253,6 +264,8 @@ struct OutilsHomeView: View {
             CantineToolView(viewModel: cantineViewModel)
         case .torrentCatalog:
             TorrentToolView(viewModel: torrentViewModel)
+        case .salonShare:
+            SalonToolView(viewModel: salonViewModel)
         case .networkProbe:
             NetworkProbeView(
                 initialHost: ftpViewModel.host,
@@ -293,6 +306,8 @@ struct OutilsHomeView: View {
             return torrentViewModel.hasActiveDebridKey
                 ? torrentViewModel.debridConfig.activeProvider.displayName
                 : "Débrideur"
+        case .salonShare:
+            return salonViewModel.statusBadgeSummary()
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         }
