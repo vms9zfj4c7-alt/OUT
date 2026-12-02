@@ -14,6 +14,7 @@ final class TorrentViewModel: ObservableObject {
 
     @Published private(set) var activeManifest: TorrentSourceManifest?
     @Published private(set) var recentManifests: [TorrentSourceManifest] = []
+    @Published private(set) var savedSources: [SavedTorrentSource] = []
     @Published private(set) var catalogGroups: [CatalogMediaGroup] = []
     @Published private(set) var downloadTasks: [TorrentDownloadTask] = []
     @Published private(set) var cloudTorrents: [DebridCloudTorrentSummary] = []
@@ -45,6 +46,10 @@ final class TorrentViewModel: ObservableObject {
     private let downloadRunner = SingleFileDownloadRunner()
 
     private var enrichmentTask: Task<Void, Never>?
+    private var queueWorkerTask: Task<Void, Never>?
+    private var inFlightMetadataIDs: Set<String> = []
+    private var pendingMetadataQueue: [String] = []
+    private var cancellables: Set<AnyCancellable> = []
     private var activeDownloadJobTasks: [UUID: Task<Void, Never>] = [:]
 
     private let debridConfigStorageKey = "out.torrent.debrid.config.v1"
@@ -80,6 +85,17 @@ final class TorrentViewModel: ObservableObject {
                 )
             }
         }
+
+        loadSavedSourcesFromDisk()
+
+        // Dès que l'utilisateur tape une recherche ou change de filtre, charge aussitôt les logos/jaquettes des résultats visibles.
+        Publishers.CombineLatest($searchText, $selectedFilter)
+            .dropFirst()
+            .debounce(for: .milliseconds(160), scheduler: RunLoop.main)
+            .sink { [weak self] _, _ in
+                self?.scheduleVisibleFilteredEnrichment()
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Accesseurs calculés
@@ -104,6 +120,10 @@ final class TorrentViewModel: ObservableObject {
         TorrentKeychainStore.load(slot: .mediaRAWG)
     }
 
+    var steamGridDBAPIKey: String {
+        TorrentKeychainStore.load(slot: .mediaSteamGridDB)
+    }
+
     var omdbAPIKey: String {
         TorrentKeychainStore.load(slot: .mediaOMDb)
     }
@@ -113,7 +133,11 @@ final class TorrentViewModel: ObservableObject {
     }
 
     var hasConfiguredCatalogAPI: Bool {
-        !tmdbAPIKey.isEmpty || !rawgAPIKey.isEmpty || !omdbAPIKey.isEmpty || !mediaAPIConfig.customCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !tmdbAPIKey.isEmpty
+            || !rawgAPIKey.isEmpty
+            || !steamGridDBAPIKey.isEmpty
+            || !omdbAPIKey.isEmpty
+            || !mediaAPIConfig.customCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var activeDownloadCount: Int {
@@ -331,31 +355,81 @@ final class TorrentViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Enrichissement API Catalogue (TMDB / RAWG / OMDb / Wikipédia)
+    // MARK: - Enrichissement API Catalogue (TMDB / SteamGridDB / RAWG / OMDb / Wikipédia)
 
     func refreshAllCatalogMetadata(clearExistingCache: Bool = false) async {
         guard !catalogGroups.isEmpty else { return }
         enrichmentTask?.cancel()
+        queueWorkerTask?.cancel()
+        queueWorkerTask = nil
+        inFlightMetadataIDs.removeAll()
+        pendingMetadataQueue.removeAll()
+
         if clearExistingCache {
             await MediaMetadataService.shared.clearCache()
+            for idx in catalogGroups.indices {
+                catalogGroups[idx].metadata = nil
+            }
         }
-        startBackgroundEnrichment(for: catalogGroups)
+        startBackgroundEnrichment(for: filteredGroups.isEmpty ? catalogGroups : filteredGroups)
     }
 
     func ensureMetadataLoaded(for groupID: String) async {
         guard let index = catalogGroups.firstIndex(where: { $0.id == groupID }) else { return }
         if catalogGroups[index].metadata != nil { return }
+        guard !inFlightMetadataIDs.contains(groupID) else { return }
+
         let group = catalogGroups[index]
-        if let meta = await MediaMetadataService.shared.fetchMetadata(for: group, config: mediaAPIConfig) {
-            if let freshIdx = catalogGroups.firstIndex(where: { $0.id == groupID }) {
-                catalogGroups[freshIdx].metadata = meta
-            }
+        let manifestIDSnapshot = activeManifest?.id
+        inFlightMetadataIDs.insert(groupID)
+        defer { inFlightMetadataIDs.remove(groupID) }
+
+        if let meta = await MediaMetadataService.shared.fetchMetadata(for: group, config: mediaAPIConfig),
+           activeManifest?.id == manifestIDSnapshot,
+           let freshIdx = catalogGroups.firstIndex(where: { $0.id == groupID }) {
+            catalogGroups[freshIdx].metadata = meta
         }
     }
 
-    // MARK: - Téléchargement ciblé d'UN SEUL fichier demandé
+    /// Appelé dès qu'une carte apparaît à l'écran (scroll ou résultat de recherche) pour charger son logo/jaquette sans avoir besoin d'ouvrir la fiche.
+    func enqueueMetadataIfNeeded(for groupID: String) {
+        guard let group = catalogGroups.first(where: { $0.id == groupID }),
+              group.metadata == nil,
+              !inFlightMetadataIDs.contains(groupID) else {
+            return
+        }
+        if let existingIdx = pendingMetadataQueue.firstIndex(of: groupID) {
+            pendingMetadataQueue.remove(at: existingIdx)
+        }
+        pendingMetadataQueue.insert(groupID, at: 0)
+        ensureQueueWorkerRunning()
+    }
 
-    func downloadSingleVersion(_ entry: TorrentFileEntry, forceDebridUnlock: Bool = false) {
+    private func scheduleVisibleFilteredEnrichment() {
+        guard !catalogGroups.isEmpty else { return }
+        let candidates = filteredGroups
+            .filter { $0.metadata == nil && !inFlightMetadataIDs.contains($0.id) }
+            .prefix(60)
+            .map(\.id)
+
+        guard !candidates.isEmpty else { return }
+        for id in candidates.reversed() {
+            if let existingIdx = pendingMetadataQueue.firstIndex(of: id) {
+                pendingMetadataQueue.remove(at: existingIdx)
+            }
+            pendingMetadataQueue.insert(id, at: 0)
+        }
+        ensureQueueWorkerRunning()
+    }
+
+    // MARK: - Téléchargement ciblé (fichier seul ou dossier complet)
+
+    func downloadSingleVersion(
+        _ entry: TorrentFileEntry,
+        forceDebridUnlock: Bool = false,
+        targetSubfolder: String? = nil,
+        switchToDownloadsTab: Bool = true
+    ) {
         let taskID = UUID()
         let isHTTPDirect = (entry.directURL?.lowercased().hasPrefix("http://") ?? false)
             || (entry.directURL?.lowercased().hasPrefix("https://") ?? false)
@@ -390,14 +464,16 @@ final class TorrentViewModel: ObservableObject {
             startedAt: Date()
         )
         downloadTasks.insert(initialTask, at: 0)
-        selectedSection = .downloads
+        if switchToDownloadsTab {
+            selectedSection = .downloads
+        }
         AppHaptics.medium()
 
         let manifestSnapshot = activeManifest
         let provider = debridConfig.activeProvider
         let customBase = debridConfig.customBaseURL
         let apiKey = activeDebridAPIKey
-        let destDir = localFilesService.rootDirectory
+        let destDir = resolvedDestinationDirectory(forSubfolder: targetSubfolder)
 
         let job = Task { [weak self] in
             guard let self else { return }
@@ -581,14 +657,229 @@ final class TorrentViewModel: ObservableObject {
         downloadSingleVersion(entry, forceDebridUnlock: true)
     }
 
+    func downloadFolder(_ node: TorrentFolderNode, destinationFolderName: String? = nil) {
+        let rootName = sanitizeFolderComponent(destinationFolderName ?? node.name)
+        let collected = collectEntriesWithFolders(from: node, relativeFolder: rootName.isEmpty ? "Dossier" : rootName)
+        guard !collected.isEmpty else {
+            errorMessage = "Ce dossier ne contient aucun fichier téléchargeable."
+            return
+        }
+        let nonJunk = collected.filter { !$0.entry.isJunkOrAuxiliary }
+        let itemsToDownload = nonJunk.isEmpty ? collected : nonJunk
+
+        for (index, pair) in itemsToDownload.enumerated() {
+            downloadSingleVersion(
+                pair.entry,
+                targetSubfolder: pair.subfolder,
+                switchToDownloadsTab: index == 0
+            )
+        }
+        statusBanner = "\(itemsToDownload.count) fichier(s) du dossier « \(node.name) » mis en file d'attente"
+    }
+
     func cancelDownload(_ taskID: UUID) {
         activeDownloadJobTasks[taskID]?.cancel()
         downloadRunner.cancel(jobID: taskID)
         markTaskCancelled(taskID)
     }
 
+    func deleteDownloadTask(_ taskID: UUID, deleteLocalFile: Bool = false) {
+        if let task = downloadTasks.first(where: { $0.id == taskID }) {
+            if task.phase.isActive {
+                activeDownloadJobTasks[taskID]?.cancel()
+                downloadRunner.cancel(jobID: taskID)
+                activeDownloadJobTasks.removeValue(forKey: taskID)
+            }
+            if deleteLocalFile, let url = task.localFileURL {
+                try? FileManager.default.removeItem(at: url)
+                localFilesService.refresh()
+            }
+        }
+        downloadTasks.removeAll { $0.id == taskID }
+        AppHaptics.light()
+    }
+
     func clearFinishedDownloads() {
         downloadTasks.removeAll { !$0.phase.isActive }
+    }
+
+    // MARK: - Dossiers & Sources enregistrés (Sauvegarde / Suppression)
+
+    var savedFolderNames: [String] {
+        let names = Set(savedSources.map { cleanFolderName($0.folderName) })
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    func savedSources(inFolder folderName: String) -> [SavedTorrentSource] {
+        let target = cleanFolderName(folderName)
+        return savedSources
+            .filter { cleanFolderName($0.folderName) == target }
+            .sorted { $0.savedAt > $1.savedAt }
+    }
+
+    func saveCurrentManifest(folderName: String, customTitle: String? = nil) {
+        guard let manifest = activeManifest else { return }
+        let folder = cleanFolderName(folderName)
+        let cleanedTitle = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = (cleanedTitle?.isEmpty == false) ? cleanedTitle! : manifest.title
+        persistManifestAsSavedSource(manifest, folderName: folder, title: finalTitle)
+    }
+
+    func saveFolderSubmanifest(_ node: TorrentFolderNode, intoFolder targetFolderName: String, customTitle: String? = nil) {
+        let pairs = collectEntriesWithFolders(from: node, relativeFolder: node.name)
+        let files = pairs.map(\.entry)
+        guard !files.isEmpty else {
+            errorMessage = "Ce dossier est vide."
+            return
+        }
+        let parent = activeManifest
+        let tree = TorrentBencodeParser.buildFolderTree(from: files)
+        let folder = cleanFolderName(targetFolderName)
+        let cleanedTitle = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = (cleanedTitle?.isEmpty == false) ? cleanedTitle! : node.name
+
+        let subManifest = TorrentSourceManifest(
+            id: UUID(),
+            title: finalTitle,
+            kind: parent?.kind ?? .mediaListFile,
+            infoHash: parent?.infoHash,
+            magnetURI: parent?.magnetURI,
+            rawTorrentData: parent?.rawTorrentData,
+            trackers: parent?.trackers ?? [],
+            files: files,
+            rootFolders: tree.folders,
+            rootFiles: tree.rootFiles,
+            totalBytes: files.reduce(0) { $0 + max(0, $1.sizeBytes) },
+            debridProvider: parent?.debridProvider,
+            debridTorrentID: parent?.debridTorrentID,
+            debridStatus: parent?.debridStatus,
+            createdAt: Date(),
+            notes: "Dossier enregistré : \(node.name) (\(files.count) fichier(s))"
+        )
+        persistManifestAsSavedSource(subManifest, folderName: folder, title: finalTitle)
+    }
+
+    func openSavedSource(_ source: SavedTorrentSource) async {
+        errorMessage = nil
+        if let payloadFile = source.storedPayloadFileName {
+            let fileURL = savedSourcesDirectoryURL.appendingPathComponent(payloadFile)
+            if let data = try? Data(contentsOf: fileURL) {
+                if payloadFile.lowercased().hasSuffix(".json"),
+                   let payload = try? JSONDecoder().decode(SavedManifestPayload.self, from: data) {
+                    var rawTorrent: Data?
+                    if let rawName = payload.rawTorrentFileName {
+                        rawTorrent = try? Data(contentsOf: savedSourcesDirectoryURL.appendingPathComponent(rawName))
+                    }
+                    let tree = TorrentBencodeParser.buildFolderTree(from: payload.files)
+                    let restored = TorrentSourceManifest(
+                        id: payload.id,
+                        title: source.title,
+                        kind: payload.kind,
+                        infoHash: payload.infoHash,
+                        magnetURI: payload.magnetURI,
+                        rawTorrentData: rawTorrent,
+                        trackers: payload.trackers,
+                        files: payload.files,
+                        rootFolders: tree.folders,
+                        rootFiles: tree.rootFiles,
+                        totalBytes: payload.totalBytes,
+                        debridProvider: payload.debridProvider,
+                        debridTorrentID: payload.debridTorrentID,
+                        debridStatus: payload.debridStatus,
+                        createdAt: payload.createdAt,
+                        notes: payload.notes
+                    )
+                    applyManifest(restored)
+                    return
+                } else if payloadFile.lowercased().hasSuffix(".torrent"),
+                          let manifest = try? TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: source.title) {
+                    applyManifest(enrichManifestStatusNote(manifest))
+                    return
+                }
+            }
+        }
+
+        if let magnet = source.magnetURI, !magnet.isEmpty {
+            await loadFromUserInput(magnet)
+        } else {
+            errorMessage = "Impossible de rouvrir cette source enregistrée (données manquantes)."
+            AppHaptics.warning()
+        }
+    }
+
+    func renameSavedSource(_ id: UUID, newTitle: String, newFolder: String) {
+        guard let idx = savedSources.firstIndex(where: { $0.id == id }) else { return }
+        let cleanedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedTitle.isEmpty {
+            savedSources[idx].title = cleanedTitle
+        }
+        savedSources[idx].folderName = cleanFolderName(newFolder)
+        persistSavedSourcesIndex()
+        AppHaptics.success()
+    }
+
+    func renameSavedFolder(from oldName: String, to newName: String) {
+        let oldClean = cleanFolderName(oldName)
+        let newClean = cleanFolderName(newName)
+        guard oldClean != newClean else { return }
+        for idx in savedSources.indices where cleanFolderName(savedSources[idx].folderName) == oldClean {
+            savedSources[idx].folderName = newClean
+        }
+        persistSavedSourcesIndex()
+        AppHaptics.success()
+    }
+
+    func deleteSavedSource(_ id: UUID) {
+        if let idx = savedSources.firstIndex(where: { $0.id == id }) {
+            let source = savedSources[idx]
+            removeSavedPayloadFiles(for: source)
+            savedSources.remove(at: idx)
+            persistSavedSourcesIndex()
+            AppHaptics.light()
+        }
+    }
+
+    func deleteSavedFolder(named folderName: String) {
+        let target = cleanFolderName(folderName)
+        let toRemove = savedSources.filter { cleanFolderName($0.folderName) == target }
+        for item in toRemove {
+            removeSavedPayloadFiles(for: item)
+        }
+        savedSources.removeAll { cleanFolderName($0.folderName) == target }
+        persistSavedSourcesIndex()
+        AppHaptics.light()
+    }
+
+    func deleteRecentManifest(_ id: UUID) {
+        recentManifests.removeAll { $0.id == id }
+        AppHaptics.light()
+    }
+
+    func clearActiveManifest() {
+        queueWorkerTask?.cancel()
+        queueWorkerTask = nil
+        enrichmentTask?.cancel()
+        inFlightMetadataIDs.removeAll()
+        pendingMetadataQueue.removeAll()
+        activeManifest = nil
+        catalogGroups = []
+        statusBanner = nil
+        searchText = ""
+    }
+
+    func removeEntryFromActiveManifest(_ entryID: String) {
+        guard let manifest = activeManifest else { return }
+        let remaining = manifest.files.filter { $0.id != entryID }
+        rebuildActiveManifest(base: manifest, remainingFiles: remaining)
+    }
+
+    func removeFolderFromActiveManifest(_ folderFullPath: String) {
+        guard let manifest = activeManifest else { return }
+        let prefix = folderFullPath.hasSuffix("/") ? folderFullPath : folderFullPath + "/"
+        let remaining = manifest.files.filter { file in
+            file.folderPath != folderFullPath && !file.path.hasPrefix(prefix)
+        }
+        rebuildActiveManifest(base: manifest, remainingFiles: remaining)
     }
 
     // MARK: - Débrideur Cloud & Clés API
@@ -655,9 +946,10 @@ final class TorrentViewModel: ObservableObject {
         }
     }
 
-    func saveMediaAPIKeys(tmdb: String, rawg: String, omdb: String, customKey: String) {
+    func saveMediaAPIKeys(tmdb: String, rawg: String, steamGridDB: String, omdb: String, customKey: String) {
         TorrentKeychainStore.save(tmdb, slot: .mediaTMDB)
         TorrentKeychainStore.save(rawg, slot: .mediaRAWG)
+        TorrentKeychainStore.save(steamGridDB, slot: .mediaSteamGridDB)
         TorrentKeychainStore.save(omdb, slot: .mediaOMDb)
         TorrentKeychainStore.save(customKey, slot: .mediaCustom)
         mediaKeyVersion += 1
@@ -860,6 +1152,12 @@ final class TorrentViewModel: ObservableObject {
     }
 
     private func applyManifest(_ manifest: TorrentSourceManifest, addToRecents: Bool = true) {
+        queueWorkerTask?.cancel()
+        queueWorkerTask = nil
+        enrichmentTask?.cancel()
+        inFlightMetadataIDs.removeAll()
+        pendingMetadataQueue.removeAll()
+
         activeManifest = manifest
         if addToRecents {
             recentManifests.removeAll { $0.id == manifest.id || ($0.infoHash != nil && $0.infoHash == manifest.infoHash && $0.title == manifest.title) }
@@ -882,29 +1180,57 @@ final class TorrentViewModel: ObservableObject {
         statusBanner = "\(merged.count) titre(s) · \(mergedCount) fusion(s) multi-versions"
         AppHaptics.success()
 
-        enrichmentTask?.cancel()
         startBackgroundEnrichment(for: merged)
     }
 
     private func startBackgroundEnrichment(for groups: [CatalogMediaGroup]) {
-        let targets = Array(groups.prefix(40))
+        let targets = groups.filter { $0.metadata == nil }.prefix(80).map(\.id)
         guard !targets.isEmpty else { return }
 
-        let configSnapshot = mediaAPIConfig
+        for id in targets where !inFlightMetadataIDs.contains(id) && !pendingMetadataQueue.contains(id) {
+            pendingMetadataQueue.append(id)
+        }
+        ensureQueueWorkerRunning()
+    }
+
+    private func ensureQueueWorkerRunning() {
+        guard queueWorkerTask == nil else { return }
+        guard !pendingMetadataQueue.isEmpty else { return }
+
         isEnrichingMetadata = true
+        let manifestIDSnapshot = activeManifest?.id
 
-        enrichmentTask = Task { [weak self] in
+        queueWorkerTask = Task { [weak self] in
             guard let self else { return }
-            let chunkSize = 4
-            var offset = 0
+            defer {
+                self.isEnrichingMetadata = false
+                self.queueWorkerTask = nil
+            }
 
-            while offset < targets.count {
-                if Task.isCancelled { break }
-                let end = min(offset + chunkSize, targets.count)
-                let slice = targets[offset..<end]
+            let chunkSize = 4
+            while !self.pendingMetadataQueue.isEmpty {
+                if Task.isCancelled || self.activeManifest?.id != manifestIDSnapshot { break }
+
+                var batchIDs: [String] = []
+                while batchIDs.count < chunkSize, !self.pendingMetadataQueue.isEmpty {
+                    let nextID = self.pendingMetadataQueue.removeFirst()
+                    if self.inFlightMetadataIDs.contains(nextID) { continue }
+                    if self.catalogGroups.first(where: { $0.id == nextID })?.metadata != nil { continue }
+                    if self.catalogGroups.contains(where: { $0.id == nextID }) {
+                        self.inFlightMetadataIDs.insert(nextID)
+                        batchIDs.append(nextID)
+                    }
+                }
+
+                if batchIDs.isEmpty { continue }
+
+                let configSnapshot = self.mediaAPIConfig
+                let itemsToFetch = batchIDs.compactMap { id in
+                    self.catalogGroups.first(where: { $0.id == id })
+                }
 
                 let batchResults: [(String, MediaRichMetadata?)] = await withTaskGroup(of: (String, MediaRichMetadata?).self) { group in
-                    for item in slice {
+                    for item in itemsToFetch {
                         group.addTask {
                             let meta = await MediaMetadataService.shared.fetchMetadata(for: item, config: configSnapshot)
                             return (item.id, meta)
@@ -917,17 +1243,202 @@ final class TorrentViewModel: ObservableObject {
                     return collected
                 }
 
+                for id in batchIDs {
+                    self.inFlightMetadataIDs.remove(id)
+                }
+
+                guard self.activeManifest?.id == manifestIDSnapshot else { break }
+
                 for (groupID, meta) in batchResults {
                     if let meta = meta,
                        let idx = self.catalogGroups.firstIndex(where: { $0.id == groupID }) {
                         self.catalogGroups[idx].metadata = meta
                     }
                 }
-                offset = end
             }
-
-            self.isEnrichingMetadata = false
         }
+    }
+
+    // MARK: - Helpers dossiers sauvegardés & chemins locaux
+
+    private struct SavedManifestPayload: Codable {
+        let id: UUID
+        let title: String
+        let kind: TorrentSourceKind
+        let infoHash: String?
+        let magnetURI: String?
+        let rawTorrentFileName: String?
+        let trackers: [String]
+        let files: [TorrentFileEntry]
+        let totalBytes: Int64
+        let debridProvider: DebridProvider?
+        let debridTorrentID: String?
+        let debridStatus: String?
+        let createdAt: Date
+        let notes: String?
+    }
+
+    private var savedSourcesDirectoryURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? localFilesService.rootDirectory
+        let dir = support.appendingPathComponent("OUTTorrentSaved", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private var savedSourcesIndexURL: URL {
+        savedSourcesDirectoryURL.appendingPathComponent("index.json")
+    }
+
+    private func loadSavedSourcesFromDisk() {
+        guard let data = try? Data(contentsOf: savedSourcesIndexURL),
+              let decoded = try? JSONDecoder().decode([SavedTorrentSource].self, from: data) else {
+            return
+        }
+        savedSources = decoded
+    }
+
+    private func persistSavedSourcesIndex() {
+        if let data = try? JSONEncoder().encode(savedSources) {
+            try? data.write(to: savedSourcesIndexURL, options: .atomic)
+        }
+    }
+
+    private func persistManifestAsSavedSource(_ manifest: TorrentSourceManifest, folderName: String, title: String) {
+        let sourceID = UUID()
+        var rawTorrentFileName: String?
+        if let rawTorrent = manifest.rawTorrentData {
+            let torrentName = "\(sourceID.uuidString).torrent"
+            let torrentURL = savedSourcesDirectoryURL.appendingPathComponent(torrentName)
+            try? rawTorrent.write(to: torrentURL, options: .atomic)
+            rawTorrentFileName = torrentName
+        }
+
+        let jsonName = "\(sourceID.uuidString).json"
+        let payload = SavedManifestPayload(
+            id: sourceID,
+            title: title,
+            kind: manifest.kind,
+            infoHash: manifest.infoHash,
+            magnetURI: manifest.magnetURI,
+            rawTorrentFileName: rawTorrentFileName,
+            trackers: manifest.trackers,
+            files: manifest.files,
+            totalBytes: manifest.totalBytes,
+            debridProvider: manifest.debridProvider,
+            debridTorrentID: manifest.debridTorrentID,
+            debridStatus: manifest.debridStatus,
+            createdAt: manifest.createdAt,
+            notes: manifest.notes
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: savedSourcesDirectoryURL.appendingPathComponent(jsonName), options: .atomic)
+        }
+
+        let item = SavedTorrentSource(
+            id: sourceID,
+            title: title,
+            folderName: folderName,
+            kind: manifest.kind,
+            infoHash: manifest.infoHash,
+            magnetURI: manifest.magnetURI,
+            storedPayloadFileName: jsonName,
+            fileCount: manifest.files.count,
+            totalBytes: manifest.totalBytes,
+            savedAt: Date()
+        )
+        savedSources.insert(item, at: 0)
+        persistSavedSourcesIndex()
+        statusBanner = "Enregistré dans le dossier « \(folderName) »"
+        AppHaptics.success()
+    }
+
+    private func removeSavedPayloadFiles(for source: SavedTorrentSource) {
+        if let fileName = source.storedPayloadFileName {
+            try? FileManager.default.removeItem(at: savedSourcesDirectoryURL.appendingPathComponent(fileName))
+        }
+        try? FileManager.default.removeItem(at: savedSourcesDirectoryURL.appendingPathComponent("\(source.id.uuidString).torrent"))
+    }
+
+    private func rebuildActiveManifest(base: TorrentSourceManifest, remainingFiles: [TorrentFileEntry]) {
+        if remainingFiles.isEmpty {
+            clearActiveManifest()
+            return
+        }
+        let tree = TorrentBencodeParser.buildFolderTree(from: remainingFiles)
+        let updated = TorrentSourceManifest(
+            id: base.id,
+            title: base.title,
+            kind: base.kind,
+            infoHash: base.infoHash,
+            magnetURI: base.magnetURI,
+            rawTorrentData: base.rawTorrentData,
+            trackers: base.trackers,
+            files: remainingFiles,
+            rootFolders: tree.folders,
+            rootFiles: tree.rootFiles,
+            totalBytes: remainingFiles.reduce(0) { $0 + max(0, $1.sizeBytes) },
+            debridProvider: base.debridProvider,
+            debridTorrentID: base.debridTorrentID,
+            debridStatus: base.debridStatus,
+            createdAt: base.createdAt,
+            notes: "\(remainingFiles.count) fichier(s) · \(tree.folders.count) dossier(s)"
+        )
+        let oldMetaByID: [String: MediaRichMetadata] = Dictionary(
+            uniqueKeysWithValues: catalogGroups.compactMap { g in
+                guard let m = g.metadata else { return nil }
+                return (g.id, m)
+            }
+        )
+        activeManifest = updated
+        var rebuiltGroups = MediaCatalogGrouper.groupAndMerge(entries: remainingFiles)
+        for idx in rebuiltGroups.indices {
+            rebuiltGroups[idx].metadata = oldMetaByID[rebuiltGroups[idx].id]
+        }
+        catalogGroups = rebuiltGroups
+        AppHaptics.light()
+    }
+
+    private func collectEntriesWithFolders(
+        from node: TorrentFolderNode,
+        relativeFolder: String
+    ) -> [(entry: TorrentFileEntry, subfolder: String)] {
+        var collected: [(TorrentFileEntry, String)] = node.files.map { ($0, relativeFolder) }
+        for sub in node.subfolders {
+            let subName = sanitizeFolderComponent(sub.name)
+            let nextFolder = subName.isEmpty ? relativeFolder : "\(relativeFolder)/\(subName)"
+            collected.append(contentsOf: collectEntriesWithFolders(from: sub, relativeFolder: nextFolder))
+        }
+        return collected
+    }
+
+    private func resolvedDestinationDirectory(forSubfolder subfolder: String?) -> URL {
+        let base = localFilesService.rootDirectory
+        guard let subfolder = subfolder?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !subfolder.isEmpty else {
+            return base
+        }
+        let components = subfolder
+            .split(separator: "/")
+            .map { sanitizeFolderComponent(String($0)) }
+            .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        var dir = base
+        for part in components {
+            dir.appendPathComponent(part, isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func cleanFolderName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Général" : trimmed
+    }
+
+    private func sanitizeFolderComponent(_ name: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let parts = name.components(separatedBy: forbidden).filter { !$0.isEmpty }
+        return parts.joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func setTaskPhase(_ id: UUID, phase: TorrentDownloadPhase, detail: String? = nil) {

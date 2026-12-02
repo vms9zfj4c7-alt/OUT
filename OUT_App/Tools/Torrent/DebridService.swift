@@ -14,6 +14,7 @@ enum TorrentKeychainStore {
         case debridCustom = "debrid_custom"
         case mediaTMDB = "media_tmdb"
         case mediaRAWG = "media_rawg"
+        case mediaSteamGridDB = "media_steamgriddb"
         case mediaOMDb = "media_omdb"
         case mediaCustom = "media_custom"
 

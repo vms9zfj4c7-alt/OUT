@@ -55,7 +55,8 @@ struct MediaVersionPickerView: View {
             MediaPosterThumbnailView(
                 urlString: group.preferredArtworkURL,
                 category: group.category,
-                cornerRadius: 14
+                cornerRadius: 14,
+                isLogoStyle: group.metadata?.isLogoArtwork ?? false
             )
             .frame(width: 106, height: 142)
 
@@ -294,32 +295,55 @@ struct MediaPosterThumbnailView: View {
     let urlString: String?
     let category: MediaCategory
     var cornerRadius: CGFloat = 14
+    var isLogoStyle: Bool = false
 
     var body: some View {
         Color.clear
             .overlay {
                 ZStack {
-                    LinearGradient(
-                        colors: [
-                            category.accentColor.opacity(0.75),
-                            category.accentColor.opacity(0.35),
-                            Color(.tertiarySystemGroupedBackground)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                    if isLogoStyle {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.11, green: 0.12, blue: 0.17),
+                                category.accentColor.opacity(0.45),
+                                Color(red: 0.08, green: 0.09, blue: 0.13)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    } else {
+                        LinearGradient(
+                            colors: [
+                                category.accentColor.opacity(0.75),
+                                category.accentColor.opacity(0.35),
+                                Color(.tertiarySystemGroupedBackground)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
 
                     Image(systemName: category.symbolName)
                         .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.72))
+                        .foregroundStyle(Color.white.opacity(0.55))
 
                     if let urlString = urlString, let url = URL(string: urlString) {
                         AsyncImage(url: url) { phase in
                             switch phase {
                             case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
+                                if isLogoStyle {
+                                    ZStack {
+                                        Color(red: 0.10, green: 0.11, blue: 0.16)
+                                        image
+                                            .resizable()
+                                            .scaledToFit()
+                                            .padding(12)
+                                    }
+                                } else {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                }
                             default:
                                 EmptyView()
                             }

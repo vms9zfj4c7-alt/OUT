@@ -227,7 +227,65 @@ struct MediaRichMetadata: Codable, Hashable {
     let genres: [String]
     let creatorOrStudio: String?
     let sourceLabel: String
+    let isLogoArtwork: Bool
     let fetchedAt: Date
+
+    init(
+        title: String,
+        originalTitle: String?,
+        overview: String?,
+        posterURL: String?,
+        backdropURL: String?,
+        releaseYear: String?,
+        rating: Double?,
+        genres: [String],
+        creatorOrStudio: String?,
+        sourceLabel: String,
+        isLogoArtwork: Bool = false,
+        fetchedAt: Date
+    ) {
+        self.title = title
+        self.originalTitle = originalTitle
+        self.overview = overview
+        self.posterURL = posterURL
+        self.backdropURL = backdropURL
+        self.releaseYear = releaseYear
+        self.rating = rating
+        self.genres = genres
+        self.creatorOrStudio = creatorOrStudio
+        self.sourceLabel = sourceLabel
+        self.isLogoArtwork = isLogoArtwork
+        self.fetchedAt = fetchedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
+        self.overview = try c.decodeIfPresent(String.self, forKey: .overview)
+        self.posterURL = try c.decodeIfPresent(String.self, forKey: .posterURL)
+        self.backdropURL = try c.decodeIfPresent(String.self, forKey: .backdropURL)
+        self.releaseYear = try c.decodeIfPresent(String.self, forKey: .releaseYear)
+        self.rating = try c.decodeIfPresent(Double.self, forKey: .rating)
+        self.genres = try c.decodeIfPresent([String].self, forKey: .genres) ?? []
+        self.creatorOrStudio = try c.decodeIfPresent(String.self, forKey: .creatorOrStudio)
+        self.sourceLabel = try c.decode(String.self, forKey: .sourceLabel)
+        self.isLogoArtwork = try c.decodeIfPresent(Bool.self, forKey: .isLogoArtwork) ?? false
+        self.fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+    }
+}
+
+struct SavedTorrentSource: Identifiable, Codable, Hashable {
+    let id: UUID
+    var title: String
+    var folderName: String
+    let kind: TorrentSourceKind
+    let infoHash: String?
+    let magnetURI: String?
+    let storedPayloadFileName: String?
+    let fileCount: Int
+    let totalBytes: Int64
+    let savedAt: Date
 }
 
 struct CatalogMediaGroup: Identifiable, Hashable {
@@ -395,12 +453,34 @@ struct MediaMetadataAPIConfig: Codable, Hashable {
     var tmdbLanguage: String
     var customCatalogURL: String
     var useFreePublicFallback: Bool
+    var onlyOfficialGameLogosAndCovers: Bool
 
     static let `default` = MediaMetadataAPIConfig(
         tmdbLanguage: "fr-FR",
         customCatalogURL: "",
-        useFreePublicFallback: true
+        useFreePublicFallback: true,
+        onlyOfficialGameLogosAndCovers: true
     )
+
+    init(
+        tmdbLanguage: String,
+        customCatalogURL: String,
+        useFreePublicFallback: Bool,
+        onlyOfficialGameLogosAndCovers: Bool = true
+    ) {
+        self.tmdbLanguage = tmdbLanguage
+        self.customCatalogURL = customCatalogURL
+        self.useFreePublicFallback = useFreePublicFallback
+        self.onlyOfficialGameLogosAndCovers = onlyOfficialGameLogosAndCovers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tmdbLanguage = try c.decodeIfPresent(String.self, forKey: .tmdbLanguage) ?? "fr-FR"
+        self.customCatalogURL = try c.decodeIfPresent(String.self, forKey: .customCatalogURL) ?? ""
+        self.useFreePublicFallback = try c.decodeIfPresent(Bool.self, forKey: .useFreePublicFallback) ?? true
+        self.onlyOfficialGameLogosAndCovers = try c.decodeIfPresent(Bool.self, forKey: .onlyOfficialGameLogosAndCovers) ?? true
+    }
 }
 
 // MARK: - Téléchargements ciblés (fichier unique)

@@ -141,6 +141,60 @@ struct TorrentSourceInputSheet: View {
                          : "Configurez un débrideur pour débloquer les hébergeurs.")
                 }
 
+                if !viewModel.savedSources.isEmpty {
+                    ForEach(viewModel.savedFolderNames, id: \.self) { folderName in
+                        let items = viewModel.savedSources(inFolder: folderName)
+                        Section {
+                            ForEach(items) { saved in
+                                Button {
+                                    Task {
+                                        await viewModel.openSavedSource(saved)
+                                        if viewModel.errorMessage == nil {
+                                            dismiss()
+                                        }
+                                    }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: saved.kind.symbolName)
+                                            .foregroundStyle(.purple)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(saved.title)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text("\(saved.fileCount) fichier(s)\(saved.totalBytes > 0 ? " · \(OUTFormatters.formatSize(saved.totalBytes))" : "")")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "arrow.up.forward.app")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        viewModel.deleteSavedSource(saved.id)
+                                    } label: {
+                                        Label("Supprimer", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        } header: {
+                            HStack {
+                                Label(folderName, systemImage: "folder.fill")
+                                Spacer()
+                                Button(role: .destructive) {
+                                    viewModel.deleteSavedFolder(named: folderName)
+                                } label: {
+                                    Text("Supprimer dossier")
+                                        .font(.caption2)
+                                        .textCase(.none)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !viewModel.recentManifests.isEmpty {
                     Section("Sources récentes") {
                         ForEach(viewModel.recentManifests) { recent in
@@ -160,6 +214,13 @@ struct TorrentSourceInputSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                }
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    viewModel.deleteRecentManifest(recent.id)
+                                } label: {
+                                    Label("Supprimer", systemImage: "trash")
                                 }
                             }
                         }
@@ -201,12 +262,14 @@ struct MediaCatalogAPISettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var tmdbKey: String = ""
+    @State private var steamGridDBKey: String = ""
     @State private var rawgKey: String = ""
     @State private var omdbKey: String = ""
     @State private var customURL: String = ""
     @State private var customKey: String = ""
     @State private var tmdbLanguage: String = "fr-FR"
     @State private var usePublicFallback: Bool = true
+    @State private var onlyOfficialLogos: Bool = true
 
     @State private var isTesting = false
     @State private var testFeedback: String?
@@ -216,9 +279,10 @@ struct MediaCatalogAPISettingsSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Enrichissement auto gratuit (Apple TV / Wikipédia FR)", isOn: $usePublicFallback)
+                    Toggle("Enrichissement auto gratuit (Apple TV / Logos officiels)", isOn: $usePublicFallback)
+                    Toggle("Uniquement vrais logos & jaquettes (sans gameplay)", isOn: $onlyOfficialLogos)
                 } footer: {
-                    Text("Affiche déjà les affiches et résumés gratuitement sans clé. Ajoutez TMDB ou RAWG ci-dessous pour une qualité Apple TV / Apple Arcade complète.")
+                    Text("Filtre automatiquement les captures d'écran et images in-game pour n'afficher que les vrais logos de jeux (SteamGridDB, Wikidata, Steam, Nintendo) et affiches officielles.")
                 }
 
                 Section {
@@ -244,6 +308,23 @@ struct MediaCatalogAPISettingsSheet: View {
                 }
 
                 Section {
+                    SecureField("Clé API SteamGridDB", text: $steamGridDBKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    Button {
+                        Task { await runTestSteamGridDB() }
+                    } label: {
+                        Label("Tester SteamGridDB", systemImage: "sparkles.rectangle.stack.fill")
+                    }
+                    .disabled(steamGridDBKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+                } header: {
+                    Text("Logos & Jaquettes Jeux · SteamGridDB")
+                } footer: {
+                    Text("Source n°1 recommandée pour les vrais logos PNG et jaquettes officielles sans captures d'écran (steamgriddb.com).")
+                }
+
+                Section {
                     SecureField("Clé API RAWG (rawg.io)", text: $rawgKey)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -255,9 +336,9 @@ struct MediaCatalogAPISettingsSheet: View {
                     }
                     .disabled(rawgKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
                 } header: {
-                    Text("Jeux vidéo · RAWG")
+                    Text("Métadonnées Jeux · RAWG")
                 } footer: {
-                    Text("Fournit les jaquettes HD, notes Metacritic, genres et plateformes des jeux vidéo.")
+                    Text("Complète le synopsis, les notes et genres des jeux vidéo (les captures gameplay RAWG restent masquées si l'option Logos officiels est active).")
                 }
 
                 Section {
@@ -306,22 +387,31 @@ struct MediaCatalogAPISettingsSheet: View {
             }
             .onAppear {
                 tmdbKey = viewModel.tmdbAPIKey
+                steamGridDBKey = viewModel.steamGridDBAPIKey
                 rawgKey = viewModel.rawgAPIKey
                 omdbKey = viewModel.omdbAPIKey
                 customKey = viewModel.customMediaAPIKey
                 customURL = viewModel.mediaAPIConfig.customCatalogURL
                 tmdbLanguage = viewModel.mediaAPIConfig.tmdbLanguage
                 usePublicFallback = viewModel.mediaAPIConfig.useFreePublicFallback
+                onlyOfficialLogos = viewModel.mediaAPIConfig.onlyOfficialGameLogosAndCovers
             }
         }
     }
 
     private func saveAndApply() {
-        viewModel.saveMediaAPIKeys(tmdb: tmdbKey, rawg: rawgKey, omdb: omdbKey, customKey: customKey)
+        viewModel.saveMediaAPIKeys(
+            tmdb: tmdbKey,
+            rawg: rawgKey,
+            steamGridDB: steamGridDBKey,
+            omdb: omdbKey,
+            customKey: customKey
+        )
         viewModel.mediaAPIConfig = MediaMetadataAPIConfig(
             tmdbLanguage: tmdbLanguage,
             customCatalogURL: customURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            useFreePublicFallback: usePublicFallback
+            useFreePublicFallback: usePublicFallback,
+            onlyOfficialGameLogosAndCovers: onlyOfficialLogos
         )
         Task {
             await viewModel.refreshAllCatalogMetadata(clearExistingCache: true)
@@ -333,6 +423,20 @@ struct MediaCatalogAPISettingsSheet: View {
         defer { isTesting = false }
         do {
             testFeedback = try await MediaMetadataService.shared.testTMDB(apiKey: tmdbKey)
+            testIsSuccess = true
+            AppHaptics.success()
+        } catch {
+            testFeedback = error.localizedDescription
+            testIsSuccess = false
+            AppHaptics.warning()
+        }
+    }
+
+    private func runTestSteamGridDB() async {
+        isTesting = true
+        defer { isTesting = false }
+        do {
+            testFeedback = try await MediaMetadataService.shared.testSteamGridDB(apiKey: steamGridDBKey)
             testIsSuccess = true
             AppHaptics.success()
         } catch {
@@ -530,5 +634,138 @@ struct DebridSettingsSheet: View {
         defer { isTesting = false }
         persistSelection()
         _ = await viewModel.testActiveDebridAccount()
+    }
+}
+
+// MARK: - Enregistrer un catalogue ou un dossier dans la bibliothèque OUT
+
+struct SaveToFolderSheet: View {
+    let defaultTitle: String
+    let defaultFolder: String
+    let existingFolders: [String]
+    let onSave: (String, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var folderName: String = ""
+    @State private var itemTitle: String = ""
+
+    private let suggestedFolders = ["Jeux 3DS", "Jeux Switch", "Films", "Séries", "Général"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Dossier de destination") {
+                    TextField("Nom du dossier (ex: Jeux 3DS)", text: $folderName)
+                        .autocorrectionDisabled()
+
+                    let mergedFolders = Array(Set(existingFolders + suggestedFolders)).sorted {
+                        $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(mergedFolders, id: \.self) { folder in
+                                let isSelected = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .caseInsensitiveCompare(folder) == .orderedSame
+                                Button {
+                                    folderName = folder
+                                    AppHaptics.selection()
+                                } label: {
+                                    Label(folder, systemImage: "folder.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            isSelected ? Color.accentColor : Color(.tertiarySystemGroupedBackground),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Nom de l'élément enregistré") {
+                    TextField("Titre", text: $itemTitle)
+                }
+            }
+            .navigationTitle("Enregistrer dans un dossier")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Enregistrer") {
+                        onSave(folderName, itemTitle)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                folderName = defaultFolder
+                itemTitle = defaultTitle
+            }
+        }
+    }
+}
+
+struct RenameSavedSourceSheet: View {
+    let source: SavedTorrentSource
+    let existingFolders: [String]
+    let onSave: (String, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String = ""
+    @State private var folder: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Titre") {
+                    TextField("Nom", text: $title)
+                }
+                Section("Dossier") {
+                    TextField("Nom du dossier", text: $folder)
+                    if !existingFolders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(existingFolders, id: \.self) { existing in
+                                    Button(existing) {
+                                        folder = existing
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Modifier")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Valider") {
+                        onSave(title, folder)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                title = source.title
+                folder = source.folderName
+            }
+        }
     }
 }

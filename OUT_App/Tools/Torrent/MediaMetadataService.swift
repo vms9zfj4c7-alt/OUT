@@ -1,6 +1,6 @@
 import Foundation
 
-/// Enrichissement visuel style Apple TV / Apple Arcade via TMDB, RAWG, OMDb, API personnalisée et fallback public gratuit.
+/// Enrichissement visuel style Apple TV / Arcade avec filtrage strict des logos et jaquettes officielles (sans captures gameplay).
 actor MediaMetadataService {
     static let shared = MediaMetadataService()
 
@@ -10,7 +10,7 @@ actor MediaMetadataService {
     private var cacheFileURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
             .first?
-            .appendingPathComponent("OUTTorrentMetadataCache.json")
+            .appendingPathComponent("OUTTorrentMetadataCacheV2.json")
     }
 
     // MARK: - Enrichissement d'un média
@@ -21,13 +21,14 @@ actor MediaMetadataService {
     ) async -> MediaRichMetadata? {
         await loadDiskCacheIfNeeded()
 
-        let cacheKey = "\(group.category.rawValue)|\(group.displayTitle.lowercased())|\(group.year ?? "")"
+        let cacheKey = "\(group.category.rawValue)|\(group.displayTitle.lowercased())|\(group.year ?? "")|\(config.onlyOfficialGameLogosAndCovers)"
         if let cached = memoryCache[cacheKey] {
             return cached
         }
 
         let tmdbKey = TorrentKeychainStore.load(slot: .mediaTMDB).trimmingCharacters(in: .whitespacesAndNewlines)
         let rawgKey = TorrentKeychainStore.load(slot: .mediaRAWG).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sgdbKey = TorrentKeychainStore.load(slot: .mediaSteamGridDB).trimmingCharacters(in: .whitespacesAndNewlines)
         let omdbKey = TorrentKeychainStore.load(slot: .mediaOMDb).trimmingCharacters(in: .whitespacesAndNewlines)
         let customKey = TorrentKeychainStore.load(slot: .mediaCustom).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -45,25 +46,66 @@ actor MediaMetadataService {
             )
         }
 
-        // 2. Jeux vidéo -> RAWG puis Wikipédia FR/EN
+        // 2. Jeux vidéo : uniquement vrais logos et jaquettes officielles (SteamGridDB -> Wikidata P154 -> Steam Logo/Box -> Nintendo -> Wikipedia filtrée)
         if resolved == nil && group.category == .game {
-            if !rawgKey.isEmpty {
-                resolved = try? await searchRAWG(query: group.displayTitle, apiKey: rawgKey)
+            if !sgdbKey.isEmpty {
+                resolved = try? await searchSteamGridDB(query: group.displayTitle, apiKey: sgdbKey)
             }
+
             if resolved == nil && config.useFreePublicFallback {
-                resolved = try? await searchWikipedia(
-                    query: "\(group.displayTitle) jeu vidéo",
-                    fallbackQuery: group.displayTitle,
-                    lang: "fr",
-                    sourceLabel: "Wikipédia FR"
-                )
+                // a) Logo officiel PNG sur Wikidata (P154) si disponible
+                resolved = try? await searchWikidataOfficialLogo(query: group.displayTitle)
+
+                // b) Logo PNG officiel Steam ou jaquette 600x900 (jamais de screenshot gameplay)
                 if resolved == nil {
-                    resolved = try? await searchWikipedia(
-                        query: "\(group.displayTitle) video game",
+                    resolved = try? await searchSteamOfficialArtwork(query: group.displayTitle, preferLogo: true)
+                }
+
+                // c) Catalogue officiel Nintendo Europe (packshots / logos sans gameplay)
+                if resolved == nil {
+                    resolved = try? await searchNintendoEuropeCatalog(query: group.displayTitle)
+                }
+
+                // d) Wikipédia FR/EN uniquement si l'image est un logo ou une jaquette (rejette gameplay/cosplay)
+                if resolved == nil {
+                    resolved = try? await searchWikipediaFiltered(
+                        query: "\(group.displayTitle) jeu vidéo",
                         fallbackQuery: group.displayTitle,
-                        lang: "en",
-                        sourceLabel: "Wikipédia EN"
+                        lang: "fr",
+                        sourceLabel: "Wikipédia FR",
+                        strictLogoOrCoverOnly: config.onlyOfficialGameLogosAndCovers
                     )
+                }
+            }
+
+            // RAWG : récupère les infos/notes, mais n'utilise l'image que si l'utilisateur autorise les fonds/gameplay
+            if !rawgKey.isEmpty {
+                if let rawgMeta = try? await searchRAWG(
+                    query: group.displayTitle,
+                    apiKey: rawgKey,
+                    allowBackgroundScreenshot: !config.onlyOfficialGameLogosAndCovers && resolved?.posterURL == nil
+                ) {
+                    if let existing = resolved {
+                        resolved = MediaRichMetadata(
+                            title: existing.title,
+                            originalTitle: existing.originalTitle,
+                            overview: existing.overview ?? rawgMeta.overview,
+                            posterURL: existing.posterURL,
+                            backdropURL: existing.backdropURL,
+                            releaseYear: existing.releaseYear ?? rawgMeta.releaseYear,
+                            rating: existing.rating ?? rawgMeta.rating,
+                            genres: existing.genres.isEmpty ? rawgMeta.genres : existing.genres,
+                            creatorOrStudio: existing.creatorOrStudio,
+                            sourceLabel: existing.sourceLabel,
+                            isLogoArtwork: existing.isLogoArtwork,
+                            fetchedAt: Date()
+                        )
+                    } else if rawgMeta.posterURL != nil || !config.onlyOfficialGameLogosAndCovers {
+                        resolved = rawgMeta
+                    } else {
+                        // Garde les infos texte/note RAWG sans aucune image gameplay
+                        resolved = rawgMeta
+                    }
                 }
             }
         }
@@ -87,11 +129,12 @@ actor MediaMetadataService {
                     resolved = try? await searchAppleITunes(query: group.displayTitle, category: group.category)
                 }
                 if resolved == nil {
-                    resolved = try? await searchWikipedia(
+                    resolved = try? await searchWikipediaFiltered(
                         query: group.displayTitle,
                         fallbackQuery: group.displayTitle,
                         lang: "fr",
-                        sourceLabel: "Wikipédia FR"
+                        sourceLabel: "Wikipédia FR",
+                        strictLogoOrCoverOnly: false
                     )
                 }
             }
@@ -109,6 +152,9 @@ actor MediaMetadataService {
         if let url = cacheFileURL {
             try? FileManager.default.removeItem(at: url)
         }
+        if let legacy = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("OUTTorrentMetadataCache.json") {
+            try? FileManager.default.removeItem(at: legacy)
+        }
     }
 
     // MARK: - Tests de connexion des clés API
@@ -123,22 +169,326 @@ actor MediaMetadataService {
         throw TorrentToolError.networkFailure("Clé TMDB refusée ou aucun résultat.")
     }
 
+    func testSteamGridDB(apiKey: String) async throws -> String {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw TorrentToolError.networkFailure("Clé SteamGridDB vide.") }
+        if let res = try await searchSteamGridDB(query: "Mario Kart 8", apiKey: key) {
+            return "SteamGridDB connecté (\(res.title))"
+        }
+        throw TorrentToolError.networkFailure("Clé SteamGridDB refusée ou aucun résultat.")
+    }
+
     func testRAWG(apiKey: String) async throws -> String {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw TorrentToolError.networkFailure("Clé RAWG vide.") }
-        if let res = try await searchRAWG(query: "Mario Kart", apiKey: key) {
+        if let res = try await searchRAWG(query: "Mario Kart", apiKey: key, allowBackgroundScreenshot: false) {
             return "RAWG connecté (\(res.title))"
         }
         throw TorrentToolError.networkFailure("Clé RAWG refusée ou aucun résultat.")
     }
 
-    func testOMDb(apiKey: String) async throws -> String {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw TorrentToolError.networkFailure("Clé OMDb vide.") }
-        if let res = try await searchOMDb(query: "Inception", year: "2010", apiKey: key) {
-            return "OMDb connecté (\(res.title))"
+    // MARK: - SteamGridDB (Logos officiels & Grids verticaux sans gameplay)
+
+    private func searchSteamGridDB(query: String, apiKey: String) async throws -> MediaRichMetadata? {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let searchURL = URL(string: "https://www.steamgriddb.com/api/v2/search/autocomplete/\(encoded)") else {
+            return nil
         }
-        throw TorrentToolError.networkFailure("Clé OMDb refusée.")
+
+        var req = URLRequest(url: searchURL)
+        req.timeoutInterval = 10
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let matches = json["data"] as? [[String: Any]],
+              let best = matches.first(where: {
+                  titlesMatchStrongly(query: query, candidate: ($0["name"] as? String) ?? "")
+              }) ?? matches.first,
+              let gameID = (best["id"] as? NSNumber)?.intValue else {
+            return nil
+        }
+
+        let title = (best["name"] as? String) ?? query
+
+        // Cherche d'abord un vrai Logo officiel (PNG)
+        if let logoURL = await fetchSteamGridDBAssetURL(
+            endpoint: "https://www.steamgriddb.com/api/v2/logos/game/\(gameID)?types=static",
+            apiKey: apiKey
+        ) {
+            return MediaRichMetadata(
+                title: title,
+                originalTitle: nil,
+                overview: nil,
+                posterURL: logoURL,
+                backdropURL: logoURL,
+                releaseYear: nil,
+                rating: nil,
+                genres: [],
+                creatorOrStudio: nil,
+                sourceLabel: "SteamGridDB Logo",
+                isLogoArtwork: true,
+                fetchedAt: Date()
+            )
+        }
+
+        // Sinon jaquette verticale officielle 600x900
+        if let gridURL = await fetchSteamGridDBAssetURL(
+            endpoint: "https://www.steamgriddb.com/api/v2/grids/game/\(gameID)?dimensions=600x900,660x930&types=static",
+            apiKey: apiKey
+        ) {
+            return MediaRichMetadata(
+                title: title,
+                originalTitle: nil,
+                overview: nil,
+                posterURL: gridURL,
+                backdropURL: gridURL,
+                releaseYear: nil,
+                rating: nil,
+                genres: [],
+                creatorOrStudio: nil,
+                sourceLabel: "SteamGridDB Jaquette",
+                isLogoArtwork: false,
+                fetchedAt: Date()
+            )
+        }
+
+        return nil
+    }
+
+    private func fetchSteamGridDBAssetURL(endpoint: String, apiKey: String) async -> String? {
+        guard let url = URL(string: endpoint) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let assets = json["data"] as? [[String: Any]] else {
+            return nil
+        }
+
+        for item in assets {
+            if let mime = (item["mime"] as? String)?.lowercased(),
+               mime.contains("png") || mime.contains("jpeg") || mime.contains("webp"),
+               let assetURL = item["url"] as? String {
+                return assetURL
+            }
+            if let assetURL = item["url"] as? String, !assetURL.lowercased().hasSuffix(".webp.animated") {
+                return assetURL
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Wikidata P154 (Logo officiel PNG/JPG uniquement)
+
+    private func searchWikidataOfficialLogo(query: String) async throws -> MediaRichMetadata? {
+        guard var comp = URLComponents(string: "https://www.wikidata.org/w/api.php") else { return nil }
+        comp.queryItems = [
+            URLQueryItem(name: "action", value: "wbsearchentities"),
+            URLQueryItem(name: "search", value: query),
+            URLQueryItem(name: "language", value: "fr"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "limit", value: "4")
+        ]
+        guard let url = comp.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("OUT-iOS/1.0 (https://github.com/vms9zfj4c7-alt/OUT)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = json["search"] as? [[String: Any]] else {
+            return nil
+        }
+
+        // Privilégie les entités de jeux vidéo correspondant au titre exact
+        let best = results.first { item in
+            let label = (item["label"] as? String) ?? ""
+            let desc = ((item["description"] as? String) ?? "").lowercased()
+            let isGameDesc = desc.contains("jeu") || desc.contains("game") || desc.contains("nintendo") || desc.contains("série") || desc.contains("series")
+            return isGameDesc && titlesMatchStrongly(query: query, candidate: label)
+        } ?? results.first { item in
+            titlesMatchStrongly(query: query, candidate: (item["label"] as? String) ?? "")
+        }
+
+        guard let chosen = best, let qid = chosen["id"] as? String else { return nil }
+
+        guard var claimsComp = URLComponents(string: "https://www.wikidata.org/w/api.php") else { return nil }
+        claimsComp.queryItems = [
+            URLQueryItem(name: "action", value: "wbgetclaims"),
+            URLQueryItem(name: "entity", value: qid),
+            URLQueryItem(name: "property", value: "P154"),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let claimsURL = claimsComp.url else { return nil }
+        var cReq = URLRequest(url: claimsURL)
+        cReq.timeoutInterval = 8
+        cReq.setValue("OUT-iOS/1.0 (https://github.com/vms9zfj4c7-alt/OUT)", forHTTPHeaderField: "User-Agent")
+
+        let (cData, cResp) = try await URLSession.shared.data(for: cReq)
+        guard let cHttp = cResp as? HTTPURLResponse, (200...299).contains(cHttp.statusCode),
+              let cJSON = try JSONSerialization.jsonObject(with: cData) as? [String: Any],
+              let claims = cJSON["claims"] as? [String: Any],
+              let p154 = claims["P154"] as? [[String: Any]] else {
+            return nil
+        }
+
+        for entry in p154 {
+            if let fileName = (((entry["mainsnak"] as? [String: Any])?["datavalue"] as? [String: Any])?["value"] as? String) {
+                let lower = fileName.lowercased()
+                // AsyncImage ne rend pas directement les .svg : on accepte uniquement PNG/JPG/WebP
+                guard lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") else {
+                    continue
+                }
+                let encodedFile = fileName
+                    .replacingOccurrences(of: " ", with: "_")
+                    .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+                let imageURL = "https://commons.wikimedia.org/wiki/Special:FilePath/\(encodedFile)?width=500"
+                return MediaRichMetadata(
+                    title: (chosen["label"] as? String) ?? query,
+                    originalTitle: nil,
+                    overview: chosen["description"] as? String,
+                    posterURL: imageURL,
+                    backdropURL: imageURL,
+                    releaseYear: nil,
+                    rating: nil,
+                    genres: [],
+                    creatorOrStudio: nil,
+                    sourceLabel: "Logo Officiel",
+                    isLogoArtwork: true,
+                    fetchedAt: Date()
+                )
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Steam Store Officiel (Logo PNG ou Jaquette 600x900, sans gameplay)
+
+    private func searchSteamOfficialArtwork(query: String, preferLogo: Bool) async throws -> MediaRichMetadata? {
+        guard var comp = URLComponents(string: "https://store.steampowered.com/api/storesearch/") else { return nil }
+        comp.queryItems = [
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "l", value: "french"),
+            URLQueryItem(name: "cc", value: "FR")
+        ]
+        guard let url = comp.url else { return nil }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = json["items"] as? [[String: Any]],
+              let match = items.first(where: { titlesMatchStrongly(query: query, candidate: ($0["name"] as? String) ?? "") }),
+              let appID = (match["id"] as? NSNumber)?.intValue else {
+            return nil
+        }
+
+        let name = (match["name"] as? String) ?? query
+        let logoURL = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/\(appID)/logo.png"
+        let boxURL = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/\(appID)/library_600x900_2x.jpg"
+
+        if preferLogo, await remoteImageExists(urlString: logoURL) {
+            return MediaRichMetadata(
+                title: name,
+                originalTitle: nil,
+                overview: nil,
+                posterURL: logoURL,
+                backdropURL: boxURL,
+                releaseYear: nil,
+                rating: nil,
+                genres: [],
+                creatorOrStudio: nil,
+                sourceLabel: "Steam Logo",
+                isLogoArtwork: true,
+                fetchedAt: Date()
+            )
+        }
+
+        if await remoteImageExists(urlString: boxURL) {
+            return MediaRichMetadata(
+                title: name,
+                originalTitle: nil,
+                overview: nil,
+                posterURL: boxURL,
+                backdropURL: boxURL,
+                releaseYear: nil,
+                rating: nil,
+                genres: [],
+                creatorOrStudio: nil,
+                sourceLabel: "Steam Jaquette",
+                isLogoArtwork: false,
+                fetchedAt: Date()
+            )
+        }
+
+        return nil
+    }
+
+    // MARK: - Nintendo Europe Officiel (Jaquettes / Logos 3DS, Switch, DS, Wii, GBA sans gameplay)
+
+    private func searchNintendoEuropeCatalog(query: String) async throws -> MediaRichMetadata? {
+        guard var comp = URLComponents(string: "https://searching.nintendo-europe.com/fr/select") else { return nil }
+        comp.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "fq", value: "type:GAME"),
+            URLQueryItem(name: "rows", value: "4"),
+            URLQueryItem(name: "wt", value: "json")
+        ]
+        guard let url = comp.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let respObj = json["response"] as? [String: Any],
+              let docs = respObj["docs"] as? [[String: Any]],
+              let best = docs.first(where: { titlesMatchStrongly(query: query, candidate: ($0["title"] as? String) ?? "") }) else {
+            return nil
+        }
+
+        let title = (best["title"] as? String) ?? query
+        func normalizeNintendoURL(_ raw: String?) -> String? {
+            guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+            if s.hasPrefix("//") {
+                s = "https:" + s
+            } else if s.hasPrefix("http://") {
+                s = "https://" + s.dropFirst("http://".count)
+            }
+            return s
+        }
+        let squareCover = normalizeNintendoURL(best["image_url_sq_s"] as? String)
+        let packshot = normalizeNintendoURL(best["image_url"] as? String)
+        let artwork = squareCover ?? packshot
+        guard let validArtwork = artwork, !validArtwork.isEmpty else { return nil }
+
+        let excerpt = best["excerpt"] as? String
+        let dateStr = best["pretty_date_s"] as? String
+        let year = dateStr.flatMap { str in
+            str.split(separator: "/").last.map { String($0.prefix(4)) }
+        }
+        let genres = (best["game_categories_txt"] as? [String]) ?? []
+
+        return MediaRichMetadata(
+            title: title,
+            originalTitle: nil,
+            overview: excerpt,
+            posterURL: validArtwork,
+            backdropURL: packshot ?? validArtwork,
+            releaseYear: year,
+            rating: nil,
+            genres: Array(genres.prefix(3)),
+            creatorOrStudio: nil,
+            sourceLabel: "Nintendo Officiel",
+            isLogoArtwork: false,
+            fetchedAt: Date()
+        )
     }
 
     // MARK: - TMDB (Films & Séries)
@@ -208,13 +558,18 @@ actor MediaMetadataService {
             genres: [],
             creatorOrStudio: nil,
             sourceLabel: "TMDB",
+            isLogoArtwork: false,
             fetchedAt: Date()
         )
     }
 
-    // MARK: - RAWG (Jeux vidéo)
+    // MARK: - RAWG (Métadonnées jeux vidéo — image gameplay désactivée par défaut)
 
-    private func searchRAWG(query: String, apiKey: String) async throws -> MediaRichMetadata? {
+    private func searchRAWG(
+        query: String,
+        apiKey: String,
+        allowBackgroundScreenshot: Bool
+    ) async throws -> MediaRichMetadata? {
         guard var comp = URLComponents(string: "https://api.rawg.io/api/games") else { return nil }
         comp.queryItems = [
             URLQueryItem(name: "key", value: apiKey),
@@ -236,7 +591,7 @@ actor MediaMetadataService {
         }
 
         let name = (first["name"] as? String) ?? query
-        let bg = first["background_image"] as? String
+        let bg = allowBackgroundScreenshot ? (first["background_image"] as? String) : nil
         let released = first["released"] as? String
         let year = released.map { String($0.prefix(4)) }
         let rawRating5 = (first["rating"] as? NSNumber)?.doubleValue
@@ -268,11 +623,12 @@ actor MediaMetadataService {
             genres: Array(genres),
             creatorOrStudio: nil,
             sourceLabel: "RAWG",
+            isLogoArtwork: false,
             fetchedAt: Date()
         )
     }
 
-    // MARK: - OMDb
+    // MARK: - OMDb & API Perso
 
     private func searchOMDb(query: String, year: String?, apiKey: String) async throws -> MediaRichMetadata? {
         guard var comp = URLComponents(string: "https://www.omdbapi.com/") else { return nil }
@@ -310,11 +666,10 @@ actor MediaMetadataService {
             genres: Array(genres.prefix(3)),
             creatorOrStudio: (obj["Director"] as? String) == "N/A" ? nil : obj["Director"] as? String,
             sourceLabel: "OMDb",
+            isLogoArtwork: false,
             fetchedAt: Date()
         )
     }
-
-    // MARK: - API Personnalisée utilisateur
 
     private func searchCustomAPI(
         query: String,
@@ -363,11 +718,12 @@ actor MediaMetadataService {
 
         guard let obj = item else { return nil }
         let title = (obj["title"] as? String) ?? (obj["name"] as? String) ?? query
-        let poster = (obj["poster"] as? String)
+        let logo = (obj["logo"] as? String) ?? (obj["logo_url"] as? String)
+        let poster = logo
+            ?? (obj["poster"] as? String)
             ?? (obj["poster_url"] as? String)
             ?? (obj["cover"] as? String)
             ?? (obj["image"] as? String)
-            ?? (obj["background_image"] as? String)
         let backdrop = (obj["backdrop"] as? String) ?? (obj["backdrop_url"] as? String) ?? poster
         let overview = (obj["overview"] as? String) ?? (obj["description"] as? String) ?? (obj["summary"] as? String)
         let yearOut = (obj["year"] as? String) ?? (obj["release_year"] as? String)
@@ -384,11 +740,12 @@ actor MediaMetadataService {
             genres: [],
             creatorOrStudio: nil,
             sourceLabel: "API perso",
+            isLogoArtwork: logo != nil,
             fetchedAt: Date()
         )
     }
 
-    // MARK: - Fallbacks publics gratuits sans clé (Apple iTunes & Wikipédia)
+    // MARK: - Apple iTunes & Wikipédia filtrée (rejet automatique du gameplay/cosplay)
 
     private func searchAppleITunes(query: String, category: MediaCategory) async throws -> MediaRichMetadata? {
         guard var comp = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
@@ -427,15 +784,17 @@ actor MediaMetadataService {
             genres: genre.map { [$0] } ?? [],
             creatorOrStudio: artist,
             sourceLabel: "Apple TV / iTunes",
+            isLogoArtwork: false,
             fetchedAt: Date()
         )
     }
 
-    private func searchWikipedia(
+    private func searchWikipediaFiltered(
         query: String,
         fallbackQuery: String,
         lang: String,
-        sourceLabel: String
+        sourceLabel: String,
+        strictLogoOrCoverOnly: Bool
     ) async throws -> MediaRichMetadata? {
         guard var searchComp = URLComponents(string: "https://\(lang).wikipedia.org/w/api.php") else { return nil }
         searchComp.queryItems = [
@@ -449,7 +808,7 @@ actor MediaMetadataService {
 
         var req = URLRequest(url: searchURL)
         req.timeoutInterval = 10
-        req.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("OUT-iOS/1.0 (https://github.com/vms9zfj4c7-alt/OUT)", forHTTPHeaderField: "User-Agent")
 
         let (searchData, searchResp) = try await URLSession.shared.data(for: req)
         guard let http = searchResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
@@ -460,11 +819,7 @@ actor MediaMetadataService {
             return nil
         }
 
-        // Vérifie un minimum de pertinence entre le titre recherché et l'article
-        let normTarget = fallbackQuery.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        let normFound = pageTitle.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        let mainWord = normTarget.split(separator: " ").first.map(String.init) ?? ""
-        if !mainWord.isEmpty && mainWord.count >= 4 && !normFound.contains(mainWord) {
+        guard titlesMatchStrongly(query: fallbackQuery, candidate: pageTitle) else {
             return nil
         }
 
@@ -477,7 +832,7 @@ actor MediaMetadataService {
 
         var sumReq = URLRequest(url: summaryURL)
         sumReq.timeoutInterval = 10
-        sumReq.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        sumReq.setValue("OUT-iOS/1.0 (https://github.com/vms9zfj4c7-alt/OUT)", forHTTPHeaderField: "User-Agent")
         let (sumData, sumResp) = try await URLSession.shared.data(for: sumReq)
         guard let sumHttp = sumResp as? HTTPURLResponse, (200...299).contains(sumHttp.statusCode),
               let sumObj = try JSONSerialization.jsonObject(with: sumData) as? [String: Any] else {
@@ -487,20 +842,91 @@ actor MediaMetadataService {
         let thumb = (sumObj["thumbnail"] as? [String: Any])?["source"] as? String
         let orig = (sumObj["originalimage"] as? [String: Any])?["source"] as? String
         let extract = sumObj["extract"] as? String
+        let candidateURL = thumb ?? orig
+
+        let acceptedURL: String?
+        let isLogo: Bool
+        if let img = candidateURL {
+            if isAcceptableOfficialArtworkURL(img, strictLogoOrCover: strictLogoOrCoverOnly) {
+                acceptedURL = img
+                isLogo = img.lowercased().contains("logo")
+            } else {
+                acceptedURL = nil
+                isLogo = false
+            }
+        } else {
+            acceptedURL = nil
+            isLogo = false
+        }
+
+        // Ne garde pas un résultat sans image ni résumé utile
+        guard acceptedURL != nil || (extract != nil && !(extract?.isEmpty ?? true)) else {
+            return nil
+        }
 
         return MediaRichMetadata(
             title: (sumObj["title"] as? String) ?? fallbackQuery,
             originalTitle: nil,
             overview: extract,
-            posterURL: thumb ?? orig,
-            backdropURL: orig ?? thumb,
+            posterURL: acceptedURL,
+            backdropURL: acceptedURL,
             releaseYear: nil,
             rating: nil,
             genres: [],
             creatorOrStudio: nil,
             sourceLabel: sourceLabel,
+            isLogoArtwork: isLogo,
             fetchedAt: Date()
         )
+    }
+
+    // MARK: - Helpers filtrage strict Logos / Correspondance de titres
+
+    private func isAcceptableOfficialArtworkURL(_ urlString: String, strictLogoOrCover: Bool) -> Bool {
+        let lower = urlString.lowercased()
+        if lower.hasSuffix(".svg") { return false }
+
+        let bannedTokens = [
+            "screenshot", "gameplay", "screen_", "_screen", "ingame", "in-game",
+            "cosplay", "dragon_con", "comic_con", "salon", "booth", "expo",
+            "conference", "e3_", "gamescom", "nintendo_direct", "photo", "portrait"
+        ]
+        if bannedTokens.contains(where: { lower.contains($0) }) {
+            return false
+        }
+
+        if strictLogoOrCover {
+            let positiveTokens = ["logo", "box", "cover", "packshot", "jaquette", "title", "art"]
+            return positiveTokens.contains(where: { lower.contains($0) })
+        }
+        return true
+    }
+
+    private func titlesMatchStrongly(query: String, candidate: String) -> Bool {
+        let stopWords: Set<String> = ["the", "a", "an", "of", "and", "le", "la", "les", "de", "du", "des", "et", "edition", "game"]
+        func tokens(_ s: String) -> [String] {
+            s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 2 && !stopWords.contains($0) }
+        }
+        let qTokens = tokens(query)
+        let cTokens = Set(tokens(candidate))
+        guard !qTokens.isEmpty, !cTokens.isEmpty else { return false }
+        let hits = qTokens.filter { cTokens.contains($0) }.count
+        return hits == qTokens.count || (Double(hits) / Double(qTokens.count)) >= 0.7
+    }
+
+    private func remoteImageExists(urlString: String) async -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 5
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return false
+        }
+        return (200...299).contains(http.statusCode)
     }
 
     // MARK: - Cache disque léger

@@ -10,6 +10,9 @@ struct TorrentToolView: View {
     @State private var showingMediaAPISheet = false
     @State private var showingDebridSheet = false
     @State private var showingQuickFileImporter = false
+    @State private var showingSaveToFolderSheet = false
+    @State private var saveTargetNode: TorrentFolderNode?
+    @State private var editingSavedSource: SavedTorrentSource?
     @State private var quickInputText = ""
 
     var body: some View {
@@ -73,6 +76,35 @@ struct TorrentToolView: View {
         }
         .sheet(isPresented: $showingDebridSheet) {
             DebridSettingsSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showingSaveToFolderSheet, onDismiss: {
+            saveTargetNode = nil
+        }) {
+            if let folderNode = saveTargetNode {
+                SaveToFolderSheet(
+                    defaultTitle: folderNode.name,
+                    defaultFolder: folderNode.name,
+                    existingFolders: viewModel.savedFolderNames
+                ) { chosenFolder, chosenTitle in
+                    viewModel.saveFolderSubmanifest(folderNode, intoFolder: chosenFolder, customTitle: chosenTitle)
+                }
+            } else {
+                SaveToFolderSheet(
+                    defaultTitle: viewModel.activeManifest?.title ?? "Mon catalogue",
+                    defaultFolder: viewModel.savedFolderNames.first ?? "Général",
+                    existingFolders: viewModel.savedFolderNames
+                ) { chosenFolder, chosenTitle in
+                    viewModel.saveCurrentManifest(folderName: chosenFolder, customTitle: chosenTitle)
+                }
+            }
+        }
+        .sheet(item: $editingSavedSource) { source in
+            RenameSavedSourceSheet(
+                source: source,
+                existingFolders: viewModel.savedFolderNames
+            ) { newTitle, newFolder in
+                viewModel.renameSavedSource(source.id, newTitle: newTitle, newFolder: newFolder)
+            }
         }
         .fileImporter(
             isPresented: $showingQuickFileImporter,
@@ -317,11 +349,103 @@ struct TorrentToolView: View {
                         .padding(.vertical, 6)
                 }
             }
+
+            if !viewModel.savedSources.isEmpty {
+                savedFoldersWelcomeSection
+            }
         }
     }
 
+    private var savedFoldersWelcomeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Dossiers enregistrés", systemImage: "folder.fill")
+                    .font(.headline)
+                Spacer()
+                Text("\(viewModel.savedSources.count)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(viewModel.savedFolderNames, id: \.self) { folderName in
+                let items = viewModel.savedSources(inFolder: folderName)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label(folderName, systemImage: "folder.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.purple)
+                        Spacer()
+                        Button(role: .destructive) {
+                            viewModel.deleteSavedFolder(named: folderName)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Supprimer le dossier \(folderName)")
+                    }
+
+                    ForEach(items) { saved in
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await viewModel.openSavedSource(saved) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: saved.kind.symbolName)
+                                        .font(.title3)
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 26)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(saved.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("\(saved.fileCount) fichier(s)\(saved.totalBytes > 0 ? " · \(OUTFormatters.formatSize(saved.totalBytes))" : "")")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Menu {
+                                Button {
+                                    Task { await viewModel.openSavedSource(saved) }
+                                } label: {
+                                    Label("Ouvrir", systemImage: "arrow.up.forward.app")
+                                }
+                                Button {
+                                    editingSavedSource = saved
+                                } label: {
+                                    Label("Renommer / Déplacer", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    viewModel.deleteSavedSource(saved.id)
+                                } label: {
+                                    Label("Supprimer", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(11)
+                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+                .padding(13)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+        .padding(.top, 6)
+    }
+
     private var sourceHeaderStrip: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(viewModel.activeManifest?.title ?? "Catalogue")
                     .font(.subheadline.weight(.semibold))
@@ -343,16 +467,53 @@ struct TorrentToolView: View {
             Spacer()
 
             Button {
-                showingSourceSheet = true
+                saveTargetNode = nil
+                showingSaveToFolderSheet = true
             } label: {
-                Label("Changer", systemImage: "plus")
+                Image(systemName: "bookmark.fill")
+                    .font(.caption.weight(.semibold))
+                    .padding(8)
+                    .background(Color.purple.opacity(0.14), in: Circle())
+                    .foregroundStyle(Color.purple)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Enregistrer dans un dossier")
+
+            Menu {
+                Button {
+                    showingSourceSheet = true
+                } label: {
+                    Label("Changer ou ouvrir un dossier", systemImage: "folder.badge.plus")
+                }
+
+                Button {
+                    saveTargetNode = nil
+                    showingSaveToFolderSheet = true
+                } label: {
+                    Label("Enregistrer dans un dossier", systemImage: "bookmark.fill")
+                }
+
+                Button {
+                    Task { await viewModel.refreshAllCatalogMetadata(clearExistingCache: true) }
+                } label: {
+                    Label("Recharger les logos officiels", systemImage: "arrow.clockwise")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    viewModel.clearActiveManifest()
+                } label: {
+                    Label("Fermer ce catalogue", systemImage: "xmark.circle")
+                }
+            } label: {
+                Label("Sources", systemImage: "chevron.down")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                     .foregroundStyle(Color.accentColor)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -444,6 +605,18 @@ struct TorrentToolView: View {
                     catalogGridCard(group)
                 }
                 .buttonStyle(TactileScaleButtonStyle())
+                .onAppear {
+                    viewModel.enqueueMetadataIfNeeded(for: group.id)
+                }
+                .contextMenu {
+                    Button(role: .destructive) {
+                        for version in group.versions {
+                            viewModel.removeEntryFromActiveManifest(version.entry.id)
+                        }
+                    } label: {
+                        Label("Supprimer du catalogue", systemImage: "trash")
+                    }
+                }
             }
         }
     }
@@ -454,7 +627,8 @@ struct TorrentToolView: View {
                 MediaPosterThumbnailView(
                     urlString: group.preferredArtworkURL,
                     category: group.category,
-                    cornerRadius: 14
+                    cornerRadius: 14,
+                    isLogoStyle: group.metadata?.isLogoArtwork ?? false
                 )
                 .frame(height: 170)
 
@@ -523,14 +697,36 @@ struct TorrentToolView: View {
                     if !manifest.rootFolders.isEmpty || !manifest.rootFiles.isEmpty {
                         VStack(spacing: 10) {
                             ForEach(manifest.rootFolders) { folder in
-                                TorrentFolderTreeRow(node: folder) { chosenFile in
-                                    viewModel.downloadSingleVersion(chosenFile)
-                                }
+                                TorrentFolderTreeRow(
+                                    node: folder,
+                                    onDownloadFile: { chosenFile in
+                                        viewModel.downloadSingleVersion(chosenFile)
+                                    },
+                                    onDownloadFolder: { chosenFolder in
+                                        viewModel.downloadFolder(chosenFolder)
+                                    },
+                                    onSaveFolder: { chosenFolder in
+                                        saveTargetNode = chosenFolder
+                                        showingSaveToFolderSheet = true
+                                    },
+                                    onDeleteFolder: { chosenFolder in
+                                        viewModel.removeFolderFromActiveManifest(chosenFolder.fullPath)
+                                    },
+                                    onDeleteFile: { chosenFile in
+                                        viewModel.removeEntryFromActiveManifest(chosenFile.id)
+                                    }
+                                )
                             }
                             ForEach(manifest.rootFiles) { file in
-                                TorrentTreeFileRow(entry: file) {
-                                    viewModel.downloadSingleVersion(file)
-                                }
+                                TorrentTreeFileRow(
+                                    entry: file,
+                                    onDownload: {
+                                        viewModel.downloadSingleVersion(file)
+                                    },
+                                    onDelete: {
+                                        viewModel.removeEntryFromActiveManifest(file.id)
+                                    }
+                                )
                             }
                         }
                     } else {
@@ -692,10 +888,33 @@ struct TorrentToolView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                } else if task.phase == .completed {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.green)
+                } else {
+                    HStack(spacing: 8) {
+                        if task.phase == .completed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.green)
+                        }
+                        Menu {
+                            if task.phase == .completed, task.localFileURL != nil {
+                                Button(role: .destructive) {
+                                    viewModel.deleteDownloadTask(task.id, deleteLocalFile: true)
+                                } label: {
+                                    Label("Supprimer le fichier de l'iPhone", systemImage: "trash.fill")
+                                }
+                            }
+                            Button(role: .destructive) {
+                                viewModel.deleteDownloadTask(task.id, deleteLocalFile: false)
+                            } label: {
+                                Label("Retirer de la liste", systemImage: "minus.circle")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
@@ -852,49 +1071,102 @@ struct TorrentToolView: View {
 private struct TorrentFolderTreeRow: View {
     let node: TorrentFolderNode
     let onDownloadFile: (TorrentFileEntry) -> Void
+    let onDownloadFolder: (TorrentFolderNode) -> Void
+    let onSaveFolder: (TorrentFolderNode) -> Void
+    let onDeleteFolder: (TorrentFolderNode) -> Void
+    let onDeleteFile: (TorrentFileEntry) -> Void
 
     @State private var isExpanded: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button {
-                AppHaptics.selection()
-                withAnimation(AppleMotion.fluidSpring) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: isExpanded ? "folder.fill.badge.minus" : "folder.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(node.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text("\(node.totalFileCount) fichier(s) · \(OUTFormatters.formatSize(node.totalBytes))")
-                            .font(.caption2)
+            HStack(spacing: 10) {
+                Button {
+                    AppHaptics.selection()
+                    withAnimation(AppleMotion.fluidSpring) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isExpanded ? "folder.fill.badge.minus" : "folder.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(node.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(node.totalFileCount) fichier(s) · \(OUTFormatters.formatSize(node.totalBytes))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onDownloadFolder(node)
+                } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+                .accessibilityLabel("Télécharger tout le dossier \(node.name)")
+
+                Menu {
+                    Button {
+                        onDownloadFolder(node)
+                    } label: {
+                        Label("Télécharger tout le dossier", systemImage: "arrow.down.circle")
+                    }
+                    Button {
+                        onSaveFolder(node)
+                    } label: {
+                        Label("Enregistrer dans mes dossiers", systemImage: "bookmark.fill")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        onDeleteFolder(node)
+                    } label: {
+                        Label("Supprimer de la vue", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
                         .foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .padding(12)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             if isExpanded {
                 VStack(spacing: 6) {
                     ForEach(node.subfolders) { sub in
-                        TorrentFolderTreeRow(node: sub, onDownloadFile: onDownloadFile)
+                        TorrentFolderTreeRow(
+                            node: sub,
+                            onDownloadFile: onDownloadFile,
+                            onDownloadFolder: onDownloadFolder,
+                            onSaveFolder: onSaveFolder,
+                            onDeleteFolder: onDeleteFolder,
+                            onDeleteFile: onDeleteFile
+                        )
                     }
                     ForEach(node.files) { file in
-                        TorrentTreeFileRow(entry: file) {
-                            onDownloadFile(file)
-                        }
+                        TorrentTreeFileRow(
+                            entry: file,
+                            onDownload: {
+                                onDownloadFile(file)
+                            },
+                            onDelete: {
+                                onDeleteFile(file)
+                            }
+                        )
                     }
                 }
                 .padding(.leading, 14)
@@ -906,6 +1178,7 @@ private struct TorrentFolderTreeRow: View {
 private struct TorrentTreeFileRow: View {
     let entry: TorrentFileEntry
     let onDownload: () -> Void
+    let onDelete: () -> Void
 
     var body: some View {
         let visual = OUTFileTypeClassifier.visual(fileExtension: entry.fileExtension, isDirectory: false)
@@ -944,6 +1217,25 @@ private struct TorrentTreeFileRow: View {
             }
             .buttonStyle(TactileScaleButtonStyle())
             .accessibilityLabel("Télécharger uniquement \(entry.name)")
+
+            Menu {
+                Button {
+                    onDownload()
+                } label: {
+                    Label("Télécharger", systemImage: "arrow.down.circle")
+                }
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("Retirer de la liste", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
