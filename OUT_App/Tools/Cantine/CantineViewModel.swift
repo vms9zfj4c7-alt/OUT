@@ -101,10 +101,38 @@ final class CantineViewModel: ObservableObject {
         }
 
         bindSchoolAutocomplete()
+        syncMenuToWidgetStore()
     }
 
     private func rebuildMenuTableLayout() {
         menuTableLayout = menuResult.flatMap { CantineMenuTableLayout.build(from: $0) }
+        syncMenuToWidgetStore()
+    }
+
+    private func syncMenuToWidgetStore() {
+        guard let result = menuResult else {
+            widgetCenterStore?.syncCantineMenu(nil)
+            return
+        }
+        let chosen = result.days.first(where: { $0.isToday })
+            ?? result.days.first(where: { $0.isTomorrow })
+            ?? result.days.first
+        guard let day = chosen else {
+            widgetCenterStore?.syncCantineMenu(nil)
+            return
+        }
+        let summary = OUTWidgetSnapshot.CantineTodaySummary(
+            schoolName: result.schoolName,
+            dayLabel: day.dayLabel,
+            mealPeriod: day.mealPeriod,
+            starter: day.starter,
+            mainCourse: day.mainCourse,
+            sideDish: day.sideDish,
+            dairyOrCheese: day.dairyOrCheese,
+            dessert: day.dessert,
+            updatedAt: Date()
+        )
+        widgetCenterStore?.syncCantineMenu(summary)
     }
 
     var hasConfiguredAPIKey: Bool {

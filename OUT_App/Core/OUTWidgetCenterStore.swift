@@ -149,7 +149,10 @@ final class OUTWidgetCenterStore: ObservableObject {
             latestLocalFilename: sortedRecentLocal.first?.name,
             activeTransfer: activeSummary,
             recentEvents: Array(recentActivities.prefix(6)),
-            nextCalendarEvents: liveSnapshot.nextCalendarEvents
+            nextCalendarEvents: liveSnapshot.nextCalendarEvents,
+            todayMenu: liveSnapshot.todayMenu,
+            torrentActiveDownloadsCount: liveSnapshot.torrentActiveDownloadsCount,
+            latestTorrentDownloadName: liveSnapshot.latestTorrentDownloadName
         )
 
         guard next != liveSnapshot else { return }
@@ -164,6 +167,24 @@ final class OUTWidgetCenterStore: ObservableObject {
         let trimmed = Array(summaries.prefix(4))
         guard liveSnapshot.nextCalendarEvents != trimmed else { return }
         liveSnapshot.nextCalendarEvents = trimmed
+        liveSnapshot.updatedAt = Date()
+        persistSnapshot(forceReload: true)
+    }
+
+    func syncCantineMenu(_ menu: OUTWidgetSnapshot.CantineTodaySummary?) {
+        guard liveSnapshot.todayMenu != menu else { return }
+        liveSnapshot.todayMenu = menu
+        liveSnapshot.updatedAt = Date()
+        persistSnapshot(forceReload: true)
+    }
+
+    func syncTorrentDownloads(activeCount: Int, latestName: String?) {
+        guard liveSnapshot.torrentActiveDownloadsCount != activeCount
+                || liveSnapshot.latestTorrentDownloadName != latestName else {
+            return
+        }
+        liveSnapshot.torrentActiveDownloadsCount = activeCount
+        liveSnapshot.latestTorrentDownloadName = latestName
         liveSnapshot.updatedAt = Date()
         persistSnapshot(forceReload: true)
     }

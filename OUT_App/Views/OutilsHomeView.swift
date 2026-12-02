@@ -15,6 +15,7 @@ struct OutilsHomeView: View {
 
     @State private var isShowingWidgetCustomizer = false
     @State private var isShowingCalendarTool = false
+    @State private var isShowingCantineTool = false
     @State private var isShowingTorrentTool = false
     @State private var showFeatureNotes: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -112,9 +113,13 @@ struct OutilsHomeView: View {
                         localFilesService: localFilesViewModel.service,
                         localNetworkManager: localNetworkManager,
                         calendarViewModel: calendarViewModel,
+                        cantineViewModel: cantineViewModel,
+                        torrentViewModel: torrentViewModel,
                         onOpenFTP: { onOpenTab(.ftp) },
                         onOpenLocalFiles: { onOpenTab(.files) },
                         onOpenCalendar: { isShowingCalendarTool = true },
+                        onOpenCantine: { isShowingCantineTool = true },
+                        onOpenTorrent: { isShowingTorrentTool = true },
                         onOpenCustomizer: { isShowingWidgetCustomizer = true }
                     )
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
@@ -127,14 +132,14 @@ struct OutilsHomeView: View {
                     HStack {
                         Text("Aperçu en direct")
                         Spacer()
-                        Button("Personnaliser") {
+                        Button("Éditeur") {
                             AppHaptics.selection()
                             isShowingWidgetCustomizer = true
                         }
                         .font(.caption.weight(.medium))
                         .textCase(nil)
                         .buttonStyle(.borderless)
-                        .tint(widgetCenterStore.customization.accentTheme.primaryColor)
+                        .tint(widgetCenterStore.customization.effectivePrimaryColor)
                     }
                 }
             }
@@ -198,6 +203,9 @@ struct OutilsHomeView: View {
             }
             .navigationDestination(isPresented: $isShowingCalendarTool) {
                 CalendarToolView(viewModel: calendarViewModel)
+            }
+            .navigationDestination(isPresented: $isShowingCantineTool) {
+                CantineToolView(viewModel: cantineViewModel)
             }
             .navigationDestination(isPresented: $isShowingTorrentTool) {
                 TorrentToolView(viewModel: torrentViewModel)

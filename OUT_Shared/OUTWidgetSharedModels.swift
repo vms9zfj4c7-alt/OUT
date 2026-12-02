@@ -1,14 +1,32 @@
 import Foundation
 import SwiftUI
 
+/// Couleur RVB sérialisable partagée entre l'application et l'extension WidgetKit.
+struct OUTWidgetRGBColor: Codable, Equatable, Hashable {
+    var red: Double
+    var green: Double
+    var blue: Double
+
+    var swiftUIColor: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+
+    static let defaultPrimary = OUTWidgetRGBColor(red: 0.08, green: 0.50, blue: 0.96)
+    static let defaultSecondary = OUTWidgetRGBColor(red: 0.44, green: 0.34, blue: 0.94)
+}
+
 /// Palette de couleurs d'accentuation disponible pour les widgets et l'Activité en direct OUT.
 enum OUTWidgetAccentTheme: String, CaseIterable, Codable, Hashable, Identifiable {
     case ocean
     case emerald
     case indigo
+    case violet
+    case rose
     case amber
     case coral
+    case mint
     case graphite
+    case custom
 
     var id: String { rawValue }
 
@@ -17,9 +35,13 @@ enum OUTWidgetAccentTheme: String, CaseIterable, Codable, Hashable, Identifiable
         case .ocean: return "Océan"
         case .emerald: return "Émeraude"
         case .indigo: return "Indigo"
+        case .violet: return "Violet"
+        case .rose: return "Rose"
         case .amber: return "Ambre"
         case .coral: return "Corail"
+        case .mint: return "Menthe"
         case .graphite: return "Ardoise"
+        case .custom: return "Perso"
         }
     }
 
@@ -28,9 +50,13 @@ enum OUTWidgetAccentTheme: String, CaseIterable, Codable, Hashable, Identifiable
         case .ocean: return Color(red: 0.08, green: 0.50, blue: 0.96)
         case .emerald: return Color(red: 0.10, green: 0.68, blue: 0.45)
         case .indigo: return Color(red: 0.36, green: 0.34, blue: 0.90)
+        case .violet: return Color(red: 0.60, green: 0.28, blue: 0.92)
+        case .rose: return Color(red: 0.92, green: 0.26, blue: 0.56)
         case .amber: return Color(red: 0.92, green: 0.52, blue: 0.12)
         case .coral: return Color(red: 0.88, green: 0.28, blue: 0.36)
+        case .mint: return Color(red: 0.12, green: 0.72, blue: 0.68)
         case .graphite: return Color(red: 0.38, green: 0.44, blue: 0.52)
+        case .custom: return Color(red: 0.24, green: 0.46, blue: 0.96)
         }
     }
 
@@ -39,9 +65,13 @@ enum OUTWidgetAccentTheme: String, CaseIterable, Codable, Hashable, Identifiable
         case .ocean: return Color(red: 0.16, green: 0.72, blue: 0.86)
         case .emerald: return Color(red: 0.22, green: 0.82, blue: 0.62)
         case .indigo: return Color(red: 0.56, green: 0.44, blue: 0.96)
+        case .violet: return Color(red: 0.80, green: 0.40, blue: 0.98)
+        case .rose: return Color(red: 0.98, green: 0.46, blue: 0.70)
         case .amber: return Color(red: 0.96, green: 0.70, blue: 0.22)
         case .coral: return Color(red: 0.96, green: 0.46, blue: 0.42)
+        case .mint: return Color(red: 0.32, green: 0.86, blue: 0.78)
         case .graphite: return Color(red: 0.56, green: 0.62, blue: 0.70)
+        case .custom: return Color(red: 0.54, green: 0.34, blue: 0.96)
         }
     }
 
@@ -57,7 +87,9 @@ enum OUTWidgetAccentTheme: String, CaseIterable, Codable, Hashable, Identifiable
 enum OUTWidgetSurfaceStyle: String, CaseIterable, Codable, Hashable, Identifiable {
     case frosted
     case tinted
+    case gradient
     case solid
+    case oledBlack
 
     var id: String { rawValue }
 
@@ -65,15 +97,28 @@ enum OUTWidgetSurfaceStyle: String, CaseIterable, Codable, Hashable, Identifiabl
         switch self {
         case .frosted: return "Verre"
         case .tinted: return "Teinté"
-        case .solid: return "Contrasté"
+        case .gradient: return "Dégradé"
+        case .solid: return "Sombre"
+        case .oledBlack: return "Noir pur"
         }
     }
 
     var descriptionText: String {
         switch self {
-        case .frosted: return "Surface claire adaptée au thème système"
-        case .tinted: return "Fond légèrement teinté selon la couleur choisie"
+        case .frosted: return "Surface claire adaptée au thème iPhone"
+        case .tinted: return "Fond légèrement teinté selon votre couleur"
+        case .gradient: return "Fond dégradé vif reprenant les 2 couleurs choisies"
         case .solid: return "Fond sombre à contraste élevé"
+        case .oledBlack: return "Fond noir OLED épuré"
+        }
+    }
+
+    var isDarkAppearance: Bool {
+        switch self {
+        case .gradient, .solid, .oledBlack:
+            return true
+        case .frosted, .tinted:
+            return false
         }
     }
 
@@ -82,6 +127,51 @@ enum OUTWidgetSurfaceStyle: String, CaseIterable, Codable, Hashable, Identifiabl
             return .frosted
         }
         return resolved
+    }
+}
+
+/// Choix direct du contenu principal affiché dans le widget iPhone (écran d'accueil / verrouillé).
+enum OUTWidgetHomeDisplayMode: String, CaseIterable, Codable, Hashable, Identifiable {
+    case coursesAndCantine = "courses_and_cantine"
+    case cantineToday = "cantine_today"
+    case coursesOnly = "courses_only"
+    case auto = "auto"
+    case transfersAndVault = "transfers_vault"
+    case customModules = "custom_modules"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .coursesAndCantine: return "Menu + Cours"
+        case .cantineToday: return "Menu du jour"
+        case .coursesOnly: return "Cours"
+        case .auto: return "Automatique"
+        case .transfersAndVault: return "Transferts"
+        case .customModules: return "Au choix"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .coursesAndCantine: return "Menu du jour + Cours ensemble"
+        case .cantineToday: return "Menu de cantine du jour uniquement"
+        case .coursesOnly: return "Prochains cours & Agenda"
+        case .auto: return "Automatique (Transferts, Cours & Menu)"
+        case .transfersAndVault: return "Transferts, Torrents & Coffre local"
+        case .customModules: return "Blocs activés dans l'éditeur"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .coursesAndCantine: return "rectangle.split.2x1.fill"
+        case .cantineToday: return "fork.knife"
+        case .coursesOnly: return "calendar.badge.clock"
+        case .auto: return "sparkles"
+        case .transfersAndVault: return "arrow.up.arrow.down.circle.fill"
+        case .customModules: return "checklist"
+        }
     }
 }
 
@@ -104,9 +194,12 @@ enum OUTWidgetDensity: String, CaseIterable, Codable, Hashable, Identifiable {
 
 /// Identifiants des widgets d'activité disponibles dans l'app OUT.
 enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiable {
-    case liveTransfer
-    case activityFeed
+    case coursesAndMenu
+    case cantineMenu
     case calendarUpcoming
+    case liveTransfer
+    case torrentDownloads
+    case activityFeed
     case networkServer
     case localVault
 
@@ -114,9 +207,12 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
 
     var displayName: String {
         switch self {
-        case .liveTransfer: return "Transfert en direct"
-        case .activityFeed: return "Activités récentes"
+        case .coursesAndMenu: return "Cours + Menu du jour"
+        case .cantineMenu: return "Menu du jour (Cantine)"
         case .calendarUpcoming: return "Agenda et cours"
+        case .liveTransfer: return "Transfert FTP en direct"
+        case .torrentDownloads: return "Téléchargements & Vidéos"
+        case .activityFeed: return "Activités récentes"
         case .networkServer: return "Réseau et serveur FTP"
         case .localVault: return "Coffre local OUT"
         }
@@ -124,9 +220,12 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
 
     var subtitle: String {
         switch self {
+        case .coursesAndMenu: return "Affiche ensemble vos prochains cours et le menu du jour"
+        case .cantineMenu: return "Entrée, plat, accompagnement et dessert calibrés par l'IA"
+        case .calendarUpcoming: return "Prochains cours Pronote, MBN et Calendrier iPhone"
         case .liveTransfer: return "Progression, débit, ETA et test écran verrouillé"
+        case .torrentDownloads: return "Suivi des téléchargements P2P / Débrideur en cours"
         case .activityFeed: return "Historique des transferts, connexions et erreurs"
-        case .calendarUpcoming: return "Prochains événements Pronote, MBN et Calendrier iPhone"
         case .networkServer: return "Wi-Fi local, VPN et état de session FTP"
         case .localVault: return "Nombre de fichiers, volume et dernier ajout"
         }
@@ -134,9 +233,12 @@ enum OUTActivityWidgetKind: String, CaseIterable, Codable, Hashable, Identifiabl
 
     var symbolName: String {
         switch self {
-        case .liveTransfer: return "arrow.up.arrow.down.circle.fill"
-        case .activityFeed: return "clock.arrow.circlepath"
+        case .coursesAndMenu: return "rectangle.split.2x1.fill"
+        case .cantineMenu: return "fork.knife"
         case .calendarUpcoming: return "calendar"
+        case .liveTransfer: return "arrow.up.arrow.down.circle.fill"
+        case .torrentDownloads: return "arrow.down.circle.fill"
+        case .activityFeed: return "clock.arrow.circlepath"
         case .networkServer: return "wifi"
         case .localVault: return "internaldrive.fill"
         }
@@ -229,16 +331,30 @@ struct OUTActivityEventItem: Identifiable, Codable, Equatable, Hashable {
 /// Préférences complètes de personnalisation des widgets et Activités en direct.
 struct OUTWidgetCustomization: Codable, Equatable {
     var orderedKinds: [OUTActivityWidgetKind] = OUTActivityWidgetKind.allCases
-    var enabledKinds: [OUTActivityWidgetKind] = OUTActivityWidgetKind.allCases
+    var enabledKinds: [OUTActivityWidgetKind] = [
+        .coursesAndMenu,
+        .liveTransfer,
+        .activityFeed,
+        .networkServer,
+        .localVault
+    ]
+    var homeDisplayMode: OUTWidgetHomeDisplayMode = .coursesAndCantine
     var accentTheme: OUTWidgetAccentTheme = .ocean
+    var customPrimaryRGB: OUTWidgetRGBColor = .defaultPrimary
+    var customSecondaryRGB: OUTWidgetRGBColor = .defaultSecondary
     var surfaceStyle: OUTWidgetSurfaceStyle = .frosted
     var density: OUTWidgetDensity = .standard
+    var customTitle: String = ""
     var showSpeed: Bool = true
     var showETA: Bool = true
     var showServer: Bool = true
     var showQueue: Bool = true
+    var showCantineStarterAndDessert: Bool = true
+    var showCantineSchoolName: Bool = true
+    var showCourseRoomAndSource: Bool = true
+    var maxCoursesInWidget: Int = 3
     var maxHistoryCount: Int = 4
-    var schemaVersion: Int = 2
+    var schemaVersion: Int = 3
 
     static let `default` = OUTWidgetCustomization()
 
@@ -248,15 +364,35 @@ struct OUTWidgetCustomization: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         orderedKinds = try c.decodeIfPresent([OUTActivityWidgetKind].self, forKey: .orderedKinds) ?? OUTActivityWidgetKind.allCases
         enabledKinds = try c.decodeIfPresent([OUTActivityWidgetKind].self, forKey: .enabledKinds) ?? OUTActivityWidgetKind.allCases
+        homeDisplayMode = try c.decodeIfPresent(OUTWidgetHomeDisplayMode.self, forKey: .homeDisplayMode) ?? .coursesAndCantine
         accentTheme = try c.decodeIfPresent(OUTWidgetAccentTheme.self, forKey: .accentTheme) ?? .ocean
+        customPrimaryRGB = try c.decodeIfPresent(OUTWidgetRGBColor.self, forKey: .customPrimaryRGB) ?? .defaultPrimary
+        customSecondaryRGB = try c.decodeIfPresent(OUTWidgetRGBColor.self, forKey: .customSecondaryRGB) ?? .defaultSecondary
         surfaceStyle = try c.decodeIfPresent(OUTWidgetSurfaceStyle.self, forKey: .surfaceStyle) ?? .frosted
         density = try c.decodeIfPresent(OUTWidgetDensity.self, forKey: .density) ?? .standard
+        customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle) ?? ""
         showSpeed = try c.decodeIfPresent(Bool.self, forKey: .showSpeed) ?? true
         showETA = try c.decodeIfPresent(Bool.self, forKey: .showETA) ?? true
         showServer = try c.decodeIfPresent(Bool.self, forKey: .showServer) ?? true
         showQueue = try c.decodeIfPresent(Bool.self, forKey: .showQueue) ?? true
+        showCantineStarterAndDessert = try c.decodeIfPresent(Bool.self, forKey: .showCantineStarterAndDessert) ?? true
+        showCantineSchoolName = try c.decodeIfPresent(Bool.self, forKey: .showCantineSchoolName) ?? true
+        showCourseRoomAndSource = try c.decodeIfPresent(Bool.self, forKey: .showCourseRoomAndSource) ?? true
+        maxCoursesInWidget = try c.decodeIfPresent(Int.self, forKey: .maxCoursesInWidget) ?? 3
         maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 4
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+    }
+
+    var effectivePrimaryColor: Color {
+        accentTheme == .custom ? customPrimaryRGB.swiftUIColor : accentTheme.primaryColor
+    }
+
+    var effectiveSecondaryColor: Color {
+        accentTheme == .custom ? customSecondaryRGB.swiftUIColor : accentTheme.secondaryColor
+    }
+
+    var prefersLightForeground: Bool {
+        surfaceStyle.isDarkAppearance
     }
 
     func isEnabled(_ kind: OUTActivityWidgetKind) -> Bool {
@@ -299,6 +435,13 @@ struct OUTWidgetCustomization: Codable, Equatable {
             }
             schemaVersion = 2
         }
+        if schemaVersion < 3 {
+            if !enabledKinds.contains(.coursesAndMenu) {
+                enabledKinds.insert(.coursesAndMenu, at: 0)
+            }
+            schemaVersion = 3
+        }
+        maxCoursesInWidget = min(max(maxCoursesInWidget, 1), 4)
         maxHistoryCount = min(max(maxHistoryCount, 2), 6)
     }
 }
@@ -326,6 +469,18 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         var isHappeningNow: Bool
     }
 
+    struct CantineTodaySummary: Codable, Equatable {
+        var schoolName: String
+        var dayLabel: String
+        var mealPeriod: String
+        var starter: String?
+        var mainCourse: String
+        var sideDish: String?
+        var dairyOrCheese: String?
+        var dessert: String?
+        var updatedAt: Date
+    }
+
     var updatedAt: Date
     var isFTPConnected: Bool
     var ftpServerLabel: String
@@ -337,6 +492,9 @@ struct OUTWidgetSnapshot: Codable, Equatable {
     var activeTransfer: ActiveTransferSummary?
     var recentEvents: [OUTActivityEventItem]
     var nextCalendarEvents: [UpcomingCalendarSummary] = []
+    var todayMenu: CantineTodaySummary? = nil
+    var torrentActiveDownloadsCount: Int = 0
+    var latestTorrentDownloadName: String? = nil
 
     init(
         updatedAt: Date,
@@ -349,7 +507,10 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         latestLocalFilename: String?,
         activeTransfer: ActiveTransferSummary?,
         recentEvents: [OUTActivityEventItem],
-        nextCalendarEvents: [UpcomingCalendarSummary] = []
+        nextCalendarEvents: [UpcomingCalendarSummary] = [],
+        todayMenu: CantineTodaySummary? = nil,
+        torrentActiveDownloadsCount: Int = 0,
+        latestTorrentDownloadName: String? = nil
     ) {
         self.updatedAt = updatedAt
         self.isFTPConnected = isFTPConnected
@@ -362,6 +523,9 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         self.activeTransfer = activeTransfer
         self.recentEvents = recentEvents
         self.nextCalendarEvents = nextCalendarEvents
+        self.todayMenu = todayMenu
+        self.torrentActiveDownloadsCount = torrentActiveDownloadsCount
+        self.latestTorrentDownloadName = latestTorrentDownloadName
     }
 
     init(from decoder: Decoder) throws {
@@ -377,6 +541,9 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         activeTransfer = try c.decodeIfPresent(ActiveTransferSummary.self, forKey: .activeTransfer)
         recentEvents = try c.decodeIfPresent([OUTActivityEventItem].self, forKey: .recentEvents) ?? []
         nextCalendarEvents = try c.decodeIfPresent([UpcomingCalendarSummary].self, forKey: .nextCalendarEvents) ?? []
+        todayMenu = try c.decodeIfPresent(CantineTodaySummary.self, forKey: .todayMenu)
+        torrentActiveDownloadsCount = try c.decodeIfPresent(Int.self, forKey: .torrentActiveDownloadsCount) ?? 0
+        latestTorrentDownloadName = try c.decodeIfPresent(String.self, forKey: .latestTorrentDownloadName)
     }
 
     static let placeholder = OUTWidgetSnapshot(
@@ -390,7 +557,10 @@ struct OUTWidgetSnapshot: Codable, Equatable {
         latestLocalFilename: nil,
         activeTransfer: nil,
         recentEvents: [],
-        nextCalendarEvents: []
+        nextCalendarEvents: [],
+        todayMenu: nil,
+        torrentActiveDownloadsCount: 0,
+        latestTorrentDownloadName: nil
     )
 }
 

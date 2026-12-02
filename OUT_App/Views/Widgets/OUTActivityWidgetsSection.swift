@@ -1,12 +1,51 @@
 import SwiftUI
 import UIKit
 
-/// Conteneur visuel commun aux widgets OUT respectant le thème, le style de surface et la densité.
+/// Conteneur visuel commun aux widgets OUT respectant le thème, les couleurs personnalisées, le style de surface et la densité.
 struct OUTWidgetCardContainer<Content: View>: View {
-    let theme: OUTWidgetAccentTheme
+    let primaryColor: Color
+    let secondaryColor: Color
     let surfaceStyle: OUTWidgetSurfaceStyle
     let density: OUTWidgetDensity
     @ViewBuilder let content: () -> Content
+
+    init(
+        customization: OUTWidgetCustomization,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.primaryColor = customization.effectivePrimaryColor
+        self.secondaryColor = customization.effectiveSecondaryColor
+        self.surfaceStyle = customization.surfaceStyle
+        self.density = customization.density
+        self.content = content
+    }
+
+    init(
+        theme: OUTWidgetAccentTheme,
+        surfaceStyle: OUTWidgetSurfaceStyle,
+        density: OUTWidgetDensity,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.primaryColor = theme.primaryColor
+        self.secondaryColor = theme.secondaryColor
+        self.surfaceStyle = surfaceStyle
+        self.density = density
+        self.content = content
+    }
+
+    init(
+        primaryColor: Color,
+        secondaryColor: Color,
+        surfaceStyle: OUTWidgetSurfaceStyle,
+        density: OUTWidgetDensity,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.primaryColor = primaryColor
+        self.secondaryColor = secondaryColor
+        self.surfaceStyle = surfaceStyle
+        self.density = density
+        self.content = content
+    }
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -33,9 +72,18 @@ struct OUTWidgetCardContainer<Content: View>: View {
                 .fill(
                     LinearGradient(
                         colors: [
-                            theme.primaryColor.opacity(colorScheme == .dark ? 0.24 : 0.12),
-                            theme.secondaryColor.opacity(colorScheme == .dark ? 0.12 : 0.05)
+                            primaryColor.opacity(colorScheme == .dark ? 0.24 : 0.12),
+                            secondaryColor.opacity(colorScheme == .dark ? 0.12 : 0.05)
                         ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        case .gradient:
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [primaryColor, secondaryColor],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -43,6 +91,9 @@ struct OUTWidgetCardContainer<Content: View>: View {
         case .solid:
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.10, blue: 0.13))
+        case .oledBlack:
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.black)
         }
     }
 
@@ -51,9 +102,13 @@ struct OUTWidgetCardContainer<Content: View>: View {
         case .frosted:
             return Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07)
         case .tinted:
-            return theme.primaryColor.opacity(0.32)
+            return primaryColor.opacity(0.32)
+        case .gradient:
+            return Color.white.opacity(0.22)
         case .solid:
-            return theme.primaryColor.opacity(0.45)
+            return primaryColor.opacity(0.45)
+        case .oledBlack:
+            return Color.white.opacity(0.14)
         }
     }
 
@@ -66,7 +121,7 @@ struct OUTWidgetCardContainer<Content: View>: View {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
-            .foregroundColor(surfaceStyle == .solid ? .white : .primary)
+            .foregroundColor(surfaceStyle.isDarkAppearance ? .white : .primary)
     }
 }
 
@@ -78,9 +133,13 @@ struct OUTActivityWidgetsSection: View {
     @ObservedObject var localFilesService: LocalFilesService
     @ObservedObject var localNetworkManager: LocalNetworkManager
     @ObservedObject var calendarViewModel: CalendarViewModel
+    @ObservedObject var cantineViewModel: CantineViewModel
+    @ObservedObject var torrentViewModel: TorrentViewModel
     let onOpenFTP: () -> Void
     let onOpenLocalFiles: () -> Void
     let onOpenCalendar: () -> Void
+    let onOpenCantine: () -> Void
+    let onOpenTorrent: () -> Void
     let onOpenCustomizer: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -109,6 +168,26 @@ struct OUTActivityWidgetsSection: View {
     @ViewBuilder
     private func widgetView(for kind: OUTActivityWidgetKind) -> some View {
         switch kind {
+        case .coursesAndMenu:
+            OUTCoursesAndMenuWidgetCard(
+                customization: customization,
+                calendarViewModel: calendarViewModel,
+                cantineViewModel: cantineViewModel,
+                onOpenCalendar: onOpenCalendar,
+                onOpenCantine: onOpenCantine
+            )
+        case .cantineMenu:
+            OUTCantineWidgetCard(
+                customization: customization,
+                cantineViewModel: cantineViewModel,
+                onOpenCantine: onOpenCantine
+            )
+        case .calendarUpcoming:
+            OUTCalendarWidgetCard(
+                customization: customization,
+                calendarViewModel: calendarViewModel,
+                onOpenCalendar: onOpenCalendar
+            )
         case .liveTransfer:
             OUTLiveTransferWidgetCard(
                 customization: customization,
@@ -120,6 +199,12 @@ struct OUTActivityWidgetsSection: View {
                 onTestLockScreen: { ftpViewModel.testLockScreenLiveActivity() },
                 onOpenFTP: onOpenFTP
             )
+        case .torrentDownloads:
+            OUTTorrentWidgetCard(
+                customization: customization,
+                torrentViewModel: torrentViewModel,
+                onOpenTorrent: onOpenTorrent
+            )
         case .activityFeed:
             OUTActivityFeedWidgetCard(
                 customization: customization,
@@ -128,12 +213,6 @@ struct OUTActivityWidgetsSection: View {
                     AppHaptics.light()
                     widgetStore.clearHistory()
                 }
-            )
-        case .calendarUpcoming:
-            OUTCalendarWidgetCard(
-                customization: customization,
-                calendarViewModel: calendarViewModel,
-                onOpenCalendar: onOpenCalendar
             )
         case .networkServer:
             OUTNetworkServerWidgetCard(
@@ -153,33 +232,29 @@ struct OUTActivityWidgetsSection: View {
     }
 
     private var emptyWidgetsCard: some View {
-        OUTWidgetCardContainer(
-            theme: customization.accentTheme,
-            surfaceStyle: customization.surfaceStyle,
-            density: .standard
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             HStack(spacing: 12) {
                 Image(systemName: "square.grid.2x2")
                     .font(.title2)
-                    .foregroundColor(customization.accentTheme.primaryColor)
+                    .foregroundColor(customization.effectivePrimaryColor)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Aucun widget affiché")
                         .font(.subheadline.weight(.semibold))
-                    Text("Active et réorganise tes widgets de suivi depuis le studio.")
+                    Text("Active et réorganise tes widgets de suivi depuis l'éditeur.")
                         .font(.caption)
-                        .foregroundColor(customization.surfaceStyle == .solid ? .white.opacity(0.75) : .secondary)
+                        .foregroundColor(customization.prefersLightForeground ? .white.opacity(0.75) : .secondary)
                 }
 
                 Spacer(minLength: 4)
 
-                Button("Configurer") {
+                Button("Éditeur") {
                     AppHaptics.selection()
                     onOpenCustomizer()
                 }
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderedProminent)
-                .tint(customization.accentTheme.primaryColor)
+                .tint(customization.effectivePrimaryColor)
             }
         }
     }
@@ -197,7 +272,7 @@ private struct OUTLiveTransferWidgetCard: View {
     let onOpenFTP: () -> Void
 
     private var secondaryColor: Color {
-        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
     }
 
     private var theme: OUTWidgetAccentTheme {
@@ -205,11 +280,7 @@ private struct OUTLiveTransferWidgetCard: View {
     }
 
     var body: some View {
-        OUTWidgetCardContainer(
-            theme: theme,
-            surfaceStyle: customization.surfaceStyle,
-            density: customization.density
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             if let task = transferState.task {
                 activeTransferBody(task)
             } else {
@@ -223,7 +294,7 @@ private struct OUTLiveTransferWidgetCard: View {
             HStack(spacing: 10) {
                 Image(systemName: task.direction == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                     .font(.title3.weight(.semibold))
-                    .foregroundColor(theme.primaryColor)
+                    .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(task.filename)
@@ -246,14 +317,14 @@ private struct OUTLiveTransferWidgetCard: View {
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(theme.primaryColor.opacity(0.18), in: Capsule())
-                        .foregroundColor(theme.primaryColor)
+                        .background((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor).opacity(0.18), in: Capsule())
+                        .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                 }
 
                 if let pct = task.progressPercent {
                     Text("\(pct)%")
                         .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundColor(theme.primaryColor)
+                        .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                 }
             }
 
@@ -268,7 +339,7 @@ private struct OUTLiveTransferWidgetCard: View {
                         Capsule()
                             .fill(
                                 LinearGradient(
-                                    colors: [theme.primaryColor, theme.secondaryColor],
+                                    colors: [(customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor), (customization.surfaceStyle == .gradient ? Color.white.opacity(0.85) : customization.effectiveSecondaryColor)],
                                     startPoint: .leading,
                                     endPoint: .trailing
                                 )
@@ -279,7 +350,7 @@ private struct OUTLiveTransferWidgetCard: View {
                 .frame(height: 6)
             } else {
                 ProgressView()
-                    .tint(theme.primaryColor)
+                    .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
             }
 
             HStack(spacing: 8) {
@@ -294,7 +365,7 @@ private struct OUTLiveTransferWidgetCard: View {
                     if !speed.isEmpty {
                         Text(speed)
                             .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundColor(theme.primaryColor)
+                            .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                     }
                 }
 
@@ -327,7 +398,7 @@ private struct OUTLiveTransferWidgetCard: View {
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.borderless)
-                    .tint(theme.primaryColor)
+                    .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                 }
             }
         }
@@ -338,7 +409,7 @@ private struct OUTLiveTransferWidgetCard: View {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.up.arrow.down.circle.fill")
                     .font(.title3.weight(.semibold))
-                    .foregroundColor(theme.primaryColor)
+                    .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Transfert en direct")
@@ -370,7 +441,7 @@ private struct OUTLiveTransferWidgetCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .tint(theme.primaryColor)
+                    .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                     .fixedSize()
 
                     Spacer()
@@ -394,7 +465,7 @@ private struct OUTActivityFeedWidgetCard: View {
     let onClearHistory: () -> Void
 
     private var secondaryColor: Color {
-        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
     }
 
     private var theme: OUTWidgetAccentTheme {
@@ -409,16 +480,12 @@ private struct OUTActivityFeedWidgetCard: View {
     }
 
     var body: some View {
-        OUTWidgetCardContainer(
-            theme: theme,
-            surfaceStyle: customization.surfaceStyle,
-            density: customization.density
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(theme.primaryColor)
+                        .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                     Text("Activités récentes")
                         .font(.subheadline.weight(.semibold))
@@ -428,8 +495,8 @@ private struct OUTActivityFeedWidgetCard: View {
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(theme.primaryColor.opacity(0.16), in: Capsule())
-                            .foregroundColor(theme.primaryColor)
+                            .background((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor).opacity(0.16), in: Capsule())
+                            .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                     }
 
                     Spacer()
@@ -496,8 +563,8 @@ private struct OUTActivityFeedWidgetCard: View {
         case .completed: return .green
         case .failed: return .red
         case .cancelled: return .orange
-        case .running: return theme.primaryColor
-        case .info: return theme.secondaryColor
+        case .running: return (customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor)
+        case .info: return (customization.surfaceStyle == .gradient ? Color.white.opacity(0.85) : customization.effectiveSecondaryColor)
         }
     }
 
@@ -522,7 +589,7 @@ private struct OUTNetworkServerWidgetCard: View {
     let onOpenFTP: () -> Void
 
     private var secondaryColor: Color {
-        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
     }
 
     private var theme: OUTWidgetAccentTheme {
@@ -530,15 +597,11 @@ private struct OUTNetworkServerWidgetCard: View {
     }
 
     var body: some View {
-        OUTWidgetCardContainer(
-            theme: theme,
-            surfaceStyle: customization.surfaceStyle,
-            density: customization.density
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             HStack(spacing: 12) {
                 Image(systemName: ftpViewModel.isConnected ? "externaldrive.connected.to.line.below.fill" : "wifi")
                     .font(.title3.weight(.semibold))
-                    .foregroundColor(ftpViewModel.isConnected ? .green : theme.primaryColor)
+                    .foregroundColor(ftpViewModel.isConnected ? .green : (customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -586,7 +649,7 @@ private struct OUTNetworkServerWidgetCard: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
-                .tint(theme.primaryColor)
+                .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
             }
         }
     }
@@ -609,7 +672,7 @@ private struct OUTLocalVaultWidgetCard: View {
     let onOpenLocalFiles: () -> Void
 
     private var secondaryColor: Color {
-        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
     }
 
     private var theme: OUTWidgetAccentTheme {
@@ -617,15 +680,11 @@ private struct OUTLocalVaultWidgetCard: View {
     }
 
     var body: some View {
-        OUTWidgetCardContainer(
-            theme: theme,
-            surfaceStyle: customization.surfaceStyle,
-            density: customization.density
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             HStack(spacing: 12) {
                 Image(systemName: "internaldrive.fill")
                     .font(.title3.weight(.semibold))
-                    .foregroundColor(theme.primaryColor)
+                    .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Coffre local OUT")
@@ -656,7 +715,7 @@ private struct OUTLocalVaultWidgetCard: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
-                .tint(theme.primaryColor)
+                .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
             }
         }
     }
@@ -669,7 +728,7 @@ private struct OUTCalendarWidgetCard: View {
     let onOpenCalendar: () -> Void
 
     private var secondaryColor: Color {
-        customization.surfaceStyle == .solid ? Color.white.opacity(0.72) : .secondary
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
     }
 
     private var theme: OUTWidgetAccentTheme {
@@ -685,16 +744,12 @@ private struct OUTCalendarWidgetCard: View {
     }
 
     var body: some View {
-        OUTWidgetCardContainer(
-            theme: theme,
-            surfaceStyle: customization.surfaceStyle,
-            density: customization.density
-        ) {
+        OUTWidgetCardContainer(customization: customization) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "calendar")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(theme.primaryColor)
+                        .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
 
                     Text("Agenda et cours")
                         .font(.subheadline.weight(.semibold))
@@ -709,7 +764,7 @@ private struct OUTCalendarWidgetCard: View {
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
-                    .tint(theme.primaryColor)
+                    .tint((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
                 }
 
                 let upcoming = Array(calendarViewModel.nextEventsForWidget.prefix(maxVisible))
@@ -745,24 +800,265 @@ private struct OUTCalendarWidgetCard: View {
 
                                     Text(details)
                                         .font(.caption2)
-                                        .foregroundColor(ev.isHappeningNow ? theme.primaryColor : secondaryColor)
+                                        .foregroundColor(ev.isHappeningNow ? (customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor) : secondaryColor)
                                         .lineLimit(1)
                                 }
 
                                 Spacer(minLength: 4)
 
-                                if ev.isHappeningNow {
-                                    Text("En cours")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(theme.primaryColor.opacity(0.18), in: Capsule())
-                                        .foregroundColor(theme.primaryColor)
+                    if ev.isHappeningNow {
+                        Text("En cours")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor).opacity(0.18), in: Capsule())
+                            .foregroundColor((customization.surfaceStyle == .gradient ? Color.white : customization.effectivePrimaryColor))
+                    }
+                }
+            }
+        }
+                }
+            }
+        }
+    }
+}
+
+/// Widget combiné : Cours + Menu du jour côte à côte dans le tableau de bord OUT.
+private struct OUTCoursesAndMenuWidgetCard: View {
+    let customization: OUTWidgetCustomization
+    @ObservedObject var calendarViewModel: CalendarViewModel
+    @ObservedObject var cantineViewModel: CantineViewModel
+    let onOpenCalendar: () -> Void
+    let onOpenCantine: () -> Void
+
+    private var primary: Color {
+        customization.surfaceStyle == .gradient ? .white : customization.effectivePrimaryColor
+    }
+
+    private var secondaryColor: Color {
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
+    }
+
+    var body: some View {
+        OUTWidgetCardContainer(customization: customization) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Journée : Menu & Cours", systemImage: "rectangle.split.2x1.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(primary)
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Button("Cantine") {
+                            AppHaptics.selection()
+                            onOpenCantine()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(primary)
+
+                        Button("Cours") {
+                            AppHaptics.selection()
+                            onOpenCalendar()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(primary)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    // Colonne Menu du jour
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Menu", systemImage: "fork.knife")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(primary)
+
+                        if let menu = cantineViewModel.todayMenu ?? cantineViewModel.menuResult?.days.first {
+                            if customization.showCantineStarterAndDessert, let starter = menu.starter, !starter.isEmpty {
+                                Text(starter)
+                                    .font(.caption2)
+                                    .foregroundColor(secondaryColor)
+                                    .lineLimit(1)
+                            }
+                            Text(menu.mainCourse)
+                                .font(.caption.weight(.bold))
+                                .lineLimit(2)
+                            if let side = menu.sideDish, !side.isEmpty {
+                                Text(side)
+                                    .font(.caption2)
+                                    .foregroundColor(secondaryColor)
+                                    .lineLimit(1)
+                            }
+                            if customization.showCantineStarterAndDessert, let dessert = menu.dessert, !dessert.isEmpty {
+                                Text(dessert)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundColor(primary)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text("Ouvrez Cantine IA pour charger votre menu.")
+                                .font(.caption2)
+                                .foregroundColor(secondaryColor)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Divider()
+                        .opacity(0.35)
+
+                    // Colonne Prochains cours
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("Cours", systemImage: "calendar")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(primary)
+
+                        let upcoming = Array(calendarViewModel.nextEventsForWidget.prefix(min(customization.maxCoursesInWidget, 3)))
+                        if upcoming.isEmpty {
+                            Text("Aucun cours proche.")
+                                .font(.caption2)
+                                .foregroundColor(secondaryColor)
+                        } else {
+                            ForEach(upcoming) { ev in
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(ev.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text([ev.formattedTimeRange, customization.showCourseRoomAndSource ? ev.location : nil].compactMap { $0 }.joined(separator: " • "))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(ev.isHappeningNow ? primary : secondaryColor)
+                                        .lineLimit(1)
                                 }
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            }
+        }
+    }
+}
+
+/// Widget dédié : Menu du jour (Cantine IA).
+private struct OUTCantineWidgetCard: View {
+    let customization: OUTWidgetCustomization
+    @ObservedObject var cantineViewModel: CantineViewModel
+    let onOpenCantine: () -> Void
+
+    private var primary: Color {
+        customization.surfaceStyle == .gradient ? .white : customization.effectivePrimaryColor
+    }
+
+    private var secondaryColor: Color {
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
+    }
+
+    var body: some View {
+        OUTWidgetCardContainer(customization: customization) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "fork.knife")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(primary)
+                    Text("Menu du jour")
+                        .font(.subheadline.weight(.semibold))
+                    if customization.showCantineSchoolName, let school = cantineViewModel.menuResult?.schoolName {
+                        Text("· \(school)")
+                            .font(.caption2)
+                            .foregroundColor(secondaryColor)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button("Cantine") {
+                        AppHaptics.selection()
+                        onOpenCantine()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .tint(primary)
+                }
+
+                if let menu = cantineViewModel.todayMenu ?? cantineViewModel.menuResult?.days.first {
+                    if customization.showCantineStarterAndDessert, let starter = menu.starter, !starter.isEmpty {
+                        Text("Entrée : \(starter)")
+                            .font(.caption)
+                            .foregroundColor(secondaryColor)
+                    }
+                    Text(menu.mainCourse)
+                        .font(.subheadline.weight(.bold))
+                    if let side = menu.sideDish, !side.isEmpty {
+                        Text("Accompagnement : \(side)")
+                            .font(.caption)
+                            .foregroundColor(secondaryColor)
+                    }
+                    if customization.showCantineStarterAndDessert {
+                        let extras = [menu.dairyOrCheese, menu.dessert].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " • ")
+                        if !extras.isEmpty {
+                            Text(extras)
+                                .font(.caption)
+                                .foregroundColor(primary)
+                        }
+                    }
+                } else {
+                    Text("Aucun menu en cache. Lancez une recherche dans Cantine IA.")
+                        .font(.caption)
+                        .foregroundColor(secondaryColor)
+                }
+            }
+        }
+    }
+}
+
+/// Widget dédié : Téléchargements Torrent & Streaming.
+private struct OUTTorrentWidgetCard: View {
+    let customization: OUTWidgetCustomization
+    @ObservedObject var torrentViewModel: TorrentViewModel
+    let onOpenTorrent: () -> Void
+
+    private var primary: Color {
+        customization.surfaceStyle == .gradient ? .white : customization.effectivePrimaryColor
+    }
+
+    private var secondaryColor: Color {
+        customization.prefersLightForeground ? Color.white.opacity(0.76) : .secondary
+    }
+
+    var body: some View {
+        OUTWidgetCardContainer(customization: customization) {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(primary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Téléchargements & Vidéos")
+                        .font(.subheadline.weight(.semibold))
+                    if torrentViewModel.activeDownloadCount > 0,
+                       let active = torrentViewModel.downloadTasks.first(where: { $0.phase.isActive }) {
+                        Text("\(active.fileName) · \(Int(active.progress * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(primary)
+                            .lineLimit(1)
+                    } else if let latest = torrentViewModel.downloadTasks.first {
+                        Text("Dernier : \(latest.fileName)")
+                            .font(.caption)
+                            .foregroundColor(secondaryColor)
+                            .lineLimit(1)
+                    } else {
+                        Text("\(torrentViewModel.savedSources.count) source(s) enregistrée(s)")
+                            .font(.caption)
+                            .foregroundColor(secondaryColor)
+                    }
+                }
+
+                Spacer()
+
+                Button("Ouvrir") {
+                    AppHaptics.selection()
+                    onOpenTorrent()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .tint(primary)
             }
         }
     }

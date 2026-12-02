@@ -16,7 +16,14 @@ final class TorrentViewModel: ObservableObject {
     @Published private(set) var recentManifests: [TorrentSourceManifest] = []
     @Published private(set) var savedSources: [SavedTorrentSource] = []
     @Published private(set) var catalogGroups: [CatalogMediaGroup] = []
-    @Published private(set) var downloadTasks: [TorrentDownloadTask] = []
+    @Published private(set) var downloadTasks: [TorrentDownloadTask] = [] {
+        didSet {
+            widgetCenterStore.syncTorrentDownloads(
+                activeCount: downloadTasks.filter { $0.phase.isActive }.count,
+                latestName: downloadTasks.first?.fileName
+            )
+        }
+    }
     @Published private(set) var cloudTorrents: [DebridCloudTorrentSummary] = []
 
     @Published private(set) var isInspectingSource: Bool = false
