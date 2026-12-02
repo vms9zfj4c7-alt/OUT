@@ -20,6 +20,16 @@ struct SalonFirebaseConfig: Codable, Equatable {
         "measurementId"
     ]
 
+    static let defaultOUTSite = SalonFirebaseConfig(
+        apiKey: "AIzaSyB5VBBoI7ITigfwfSVbE32YmE11x8wp5m4",
+        authDomain: "out-salon-app.firebaseapp.com",
+        projectId: "out-salon-app",
+        appId: "1:357272611547:web:04c1886eb4fed2fcf07afe",
+        webAppURL: "https://out-salon-app.web.app",
+        useEmulator: false,
+        emulatorHost: "127.0.0.1"
+    )
+
     var normalizedWebAppBaseURL: URL? {
         guard let raw = webAppURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {

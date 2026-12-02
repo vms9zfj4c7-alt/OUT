@@ -92,6 +92,8 @@ final class SalonViewModel: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.configStorageKey),
            let cfg = try? JSONDecoder().decode(SalonFirebaseConfig.self, from: data) {
             self.config = cfg
+        } else {
+            self.config = SalonFirebaseConfig.defaultOUTSite
         }
         if let authData = UserDefaults.standard.data(forKey: Self.authStorageKey),
            let savedAuth = try? JSONDecoder().decode(SalonAuthSession.self, from: authData) {

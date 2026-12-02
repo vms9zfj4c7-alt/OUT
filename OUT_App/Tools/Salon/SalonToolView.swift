@@ -771,6 +771,21 @@ private struct SalonConfigSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Site OUT par défaut") {
+                    Button("Connecter à https://out-salon-app.web.app") {
+                        sheetError = nil
+                        Task {
+                            do {
+                                try await viewModel.applyConfig(.defaultOUTSite)
+                                dismiss()
+                            } catch {
+                                sheetError = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(viewModel.isBusy)
+                }
+
                 Section("Importer automatiquement depuis votre site") {
                     TextField("URL du site (ex. https://mon-salon.web.app)", text: $webURLInput)
                         .keyboardType(.URL)
