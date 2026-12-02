@@ -69,6 +69,12 @@ targets:
         NSCalendarsUsageDescription: "OUT accède à vos calendriers iPhone pour afficher vos événements et synchroniser vos emplois du temps (Pronote, Mon Bureau Numérique, ENT)."
         NSCalendarsFullAccessUsageDescription: "OUT accède à vos calendriers iPhone pour lire vos événements existants et synchroniser vos emplois du temps."
         NSCameraUsageDescription: "OUT utilise l'appareil photo pour scanner les QR codes Pronote, Mon Bureau Numérique ou iCal."
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.out.app.urls
+            CFBundleURLSchemes:
+              - out
+              - magnet
 
   OUTLiveActivity:
     type: app-extension

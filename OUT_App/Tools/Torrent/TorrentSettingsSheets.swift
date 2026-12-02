@@ -1,0 +1,525 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Feuille d'ajout de source (Magnet, .torrent, Liste Films/Jeux, Lien direct)
+
+struct TorrentSourceInputSheet: View {
+    @ObservedObject var viewModel: TorrentViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var inputText: String = ""
+    @State private var directUnlockURL: String = ""
+    @State private var showingFileImporter = false
+    @State private var localFiles: [URL] = []
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ZStack(alignment: .topLeading) {
+                        if inputText.isEmpty {
+                            Text("Collez un lien magnet:?, un hash, l'URL d'un .torrent ou une liste entière de films / jeux vidéo (1 par ligne ou JSON)...")
+                                .font(.footnote)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $inputText)
+                            .font(.callout)
+                            .frame(minHeight: 110)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                inputText = clip
+                            }
+                            AppHaptics.light()
+                        } label: {
+                            Label("Coller", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Spacer()
+
+                        Button {
+                            let payload = inputText
+                            Task {
+                                await viewModel.loadFromUserInput(payload)
+                                if viewModel.errorMessage == nil {
+                                    dismiss()
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if viewModel.isInspectingSource {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "sparkle.magnifyingglass")
+                                }
+                                Text("Analyser")
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isInspectingSource)
+                    }
+                } header: {
+                    Text("Magnet, .torrent ou Liste Médias")
+                } footer: {
+                    Text("Détecte automatiquement les dossiers, sous-dossiers, films, séries et jeux vidéo (ROMs, Switch, 3DS, ISO, MKV...) et fusionne les doublons.")
+                }
+
+                Section {
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("Importer un fichier (.torrent, .txt, .json, .m3u, .dat...)", systemImage: "folder.badge.plus")
+                    }
+
+                    if !localFiles.isEmpty {
+                        ForEach(localFiles, id: \.self) { fileURL in
+                            Button {
+                                Task {
+                                    await viewModel.importFile(at: fileURL)
+                                    if viewModel.errorMessage == nil {
+                                        dismiss()
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: fileURL.pathExtension.lowercased() == "torrent" ? "doc.badge.gearshape.fill" : "doc.text.fill")
+                                        .foregroundStyle(.purple)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(fileURL.lastPathComponent)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("Présent dans OUT Fichiers")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Importer depuis un fichier")
+                }
+
+                Section {
+                    TextField("https://1fichier.com/... ou lien hébergeur", text: $directUnlockURL)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    Button {
+                        let urlToUnlock = directUnlockURL
+                        Task {
+                            await viewModel.unrestrictAndDownloadStandaloneURL(urlToUnlock)
+                            if viewModel.errorMessage == nil {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("Débrider et télécharger ce fichier", systemImage: "bolt.circle.fill")
+                    }
+                    .disabled(directUnlockURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("Débrider un lien direct")
+                } footer: {
+                    Text(viewModel.hasActiveDebridKey
+                         ? "Utilisera \(viewModel.debridConfig.activeProvider.displayName) pour débloquer et enregistrer le fichier dans OUT."
+                         : "Configurez un débrideur pour débloquer les hébergeurs.")
+                }
+
+                if !viewModel.recentManifests.isEmpty {
+                    Section("Sources récentes") {
+                        ForEach(viewModel.recentManifests) { recent in
+                            Button {
+                                viewModel.selectRecentManifest(recent)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Image(systemName: recent.kind.symbolName)
+                                        .foregroundStyle(.indigo)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(recent.title)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("\(recent.files.count) fichier(s) · \(OUTFormatters.formatSize(recent.totalBytes))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Ajouter une source")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Fermer") { dismiss() }
+                }
+            }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let picked = urls.first {
+                    Task {
+                        await viewModel.importFile(at: picked)
+                        if viewModel.errorMessage == nil {
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                localFiles = viewModel.availableLocalFilesForImport()
+            }
+        }
+    }
+}
+
+// MARK: - Feuille Réglages API Catalogue Style Apple (TMDB, RAWG, OMDb, API Perso)
+
+struct MediaCatalogAPISettingsSheet: View {
+    @ObservedObject var viewModel: TorrentViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var tmdbKey: String = ""
+    @State private var rawgKey: String = ""
+    @State private var omdbKey: String = ""
+    @State private var customURL: String = ""
+    @State private var customKey: String = ""
+    @State private var tmdbLanguage: String = "fr-FR"
+    @State private var usePublicFallback: Bool = true
+
+    @State private var isTesting = false
+    @State private var testFeedback: String?
+    @State private var testIsSuccess = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Enrichissement auto gratuit (Apple TV / Wikipédia FR)", isOn: $usePublicFallback)
+                } footer: {
+                    Text("Affiche déjà les affiches et résumés gratuitement sans clé. Ajoutez TMDB ou RAWG ci-dessous pour une qualité Apple TV / Apple Arcade complète.")
+                }
+
+                Section {
+                    SecureField("Clé API v3 ou Jeton Bearer v4 TMDB", text: $tmdbKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    Picker("Langue TMDB", selection: $tmdbLanguage) {
+                        Text("Français (fr-FR)").tag("fr-FR")
+                        Text("English (en-US)").tag("en-US")
+                    }
+
+                    Button {
+                        Task { await runTestTMDB() }
+                    } label: {
+                        Label("Tester la clé TMDB", systemImage: "film.fill")
+                    }
+                    .disabled(tmdbKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+                } header: {
+                    Text("Films & Séries · TMDB")
+                } footer: {
+                    Text("Créez une clé gratuite sur themoviedb.org pour les affiches HD, fonds floutés, synopsis et notes.")
+                }
+
+                Section {
+                    SecureField("Clé API RAWG (rawg.io)", text: $rawgKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    Button {
+                        Task { await runTestRAWG() }
+                    } label: {
+                        Label("Tester la clé RAWG", systemImage: "gamecontroller.fill")
+                    }
+                    .disabled(rawgKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+                } header: {
+                    Text("Jeux vidéo · RAWG")
+                } footer: {
+                    Text("Fournit les jaquettes HD, notes Metacritic, genres et plateformes des jeux vidéo.")
+                }
+
+                Section {
+                    SecureField("Clé API OMDb (optionnel)", text: $omdbKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    Text("Complément Films · OMDb")
+                }
+
+                Section {
+                    TextField("https://mon-api.exemple/search?q={query}", text: $customURL)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    SecureField("Jeton Bearer / Clé optionnelle", text: $customKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    Text("API Catalogue Personnalisée")
+                } footer: {
+                    Text("Supporte les variables {query}, {category}, {year}, {key}. Réponse JSON attendue avec title/name, poster/image, overview.")
+                }
+
+                if let feedback = testFeedback {
+                    Section("Résultat du test") {
+                        Label(feedback, systemImage: testIsSuccess ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(testIsSuccess ? .green : .orange)
+                    }
+                }
+            }
+            .navigationTitle("API Catalogue Médias")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Enregistrer") {
+                        saveAndApply()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                tmdbKey = viewModel.tmdbAPIKey
+                rawgKey = viewModel.rawgAPIKey
+                omdbKey = viewModel.omdbAPIKey
+                customKey = viewModel.customMediaAPIKey
+                customURL = viewModel.mediaAPIConfig.customCatalogURL
+                tmdbLanguage = viewModel.mediaAPIConfig.tmdbLanguage
+                usePublicFallback = viewModel.mediaAPIConfig.useFreePublicFallback
+            }
+        }
+    }
+
+    private func saveAndApply() {
+        viewModel.saveMediaAPIKeys(tmdb: tmdbKey, rawg: rawgKey, omdb: omdbKey, customKey: customKey)
+        viewModel.mediaAPIConfig = MediaMetadataAPIConfig(
+            tmdbLanguage: tmdbLanguage,
+            customCatalogURL: customURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            useFreePublicFallback: usePublicFallback
+        )
+        Task {
+            await viewModel.refreshAllCatalogMetadata(clearExistingCache: true)
+        }
+    }
+
+    private func runTestTMDB() async {
+        isTesting = true
+        defer { isTesting = false }
+        do {
+            testFeedback = try await MediaMetadataService.shared.testTMDB(apiKey: tmdbKey)
+            testIsSuccess = true
+            AppHaptics.success()
+        } catch {
+            testFeedback = error.localizedDescription
+            testIsSuccess = false
+            AppHaptics.warning()
+        }
+    }
+
+    private func runTestRAWG() async {
+        isTesting = true
+        defer { isTesting = false }
+        do {
+            testFeedback = try await MediaMetadataService.shared.testRAWG(apiKey: rawgKey)
+            testIsSuccess = true
+            AppHaptics.success()
+        } catch {
+            testFeedback = error.localizedDescription
+            testIsSuccess = false
+            AppHaptics.warning()
+        }
+    }
+}
+
+// MARK: - Feuille Réglages Débrideur (Real-Debrid, AllDebrid, TorBox, Premiumize, Perso)
+
+struct DebridSettingsSheet: View {
+    @ObservedObject var viewModel: TorrentViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedProvider: DebridProvider = .realDebrid
+    @State private var apiKeyInput: String = ""
+    @State private var customBaseURL: String = ""
+    @State private var revealKey: Bool = false
+    @State private var isTesting: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Fournisseur Débrideur") {
+                    Picker("Service", selection: $selectedProvider) {
+                        ForEach(DebridProvider.allCases) { provider in
+                            Label(provider.displayName, systemImage: provider.symbolName)
+                                .tag(provider)
+                        }
+                    }
+                    .onChange(of: selectedProvider) { newProvider in
+                        apiKeyInput = TorrentKeychainStore.load(slot: .forDebrid(newProvider))
+                        viewModel.debridAccountStatus = nil
+                    }
+
+                    Text(selectedProvider.helpNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    HStack {
+                        if revealKey {
+                            TextField(selectedProvider.tokenPlaceholder, text: $apiKeyInput)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        } else {
+                            SecureField(selectedProvider.tokenPlaceholder, text: $apiKeyInput)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+
+                        Button {
+                            revealKey.toggle()
+                        } label: {
+                            Image(systemName: revealKey ? "eye.slash.fill" : "eye.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack {
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                apiKeyInput = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            AppHaptics.light()
+                        } label: {
+                            Label("Coller la clé", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Spacer()
+
+                        Button {
+                            apiKeyInput = ""
+                            viewModel.saveDebridKey("", for: selectedProvider)
+                            viewModel.debridAccountStatus = nil
+                        } label: {
+                            Text("Effacer")
+                        }
+                        .foregroundStyle(.red)
+                    }
+
+                    if selectedProvider == .custom {
+                        TextField("URL API (ex: https://mon-debrideur.fr/api)", text: $customBaseURL)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                } header: {
+                    Text("Clé API (stockée dans le Trousseau iOS)")
+                }
+
+                Section {
+                    Button {
+                        Task { await applyAndTest() }
+                    } label: {
+                        HStack {
+                            if isTesting {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "checkmark.shield.fill")
+                            }
+                            Text("Tester et activer \(selectedProvider.displayName)")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+                }
+
+                if let status = viewModel.debridAccountStatus, status.provider == selectedProvider {
+                    Section("Compte vérifié") {
+                        HStack(spacing: 12) {
+                            Image(systemName: status.isPremium ? "crown.fill" : "person.crop.circle.fill")
+                                .font(.title2)
+                                .foregroundStyle(status.isPremium ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(status.username)
+                                    .font(.headline)
+                                Text(status.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if let exp = status.expirationText, !exp.isEmpty {
+                                    Text("Expiration : \(exp)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Réglages Débrideur")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Fermer") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Enregistrer") {
+                        persistSelection()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                selectedProvider = viewModel.debridConfig.activeProvider
+                customBaseURL = viewModel.debridConfig.customBaseURL
+                apiKeyInput = TorrentKeychainStore.load(slot: .forDebrid(selectedProvider))
+            }
+        }
+    }
+
+    private func persistSelection() {
+        viewModel.debridConfig = DebridConfiguration(
+            activeProvider: selectedProvider,
+            customBaseURL: customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        viewModel.saveDebridKey(apiKeyInput, for: selectedProvider)
+        Task {
+            await viewModel.refreshDebridCloudTorrents()
+        }
+    }
+
+    private func applyAndTest() async {
+        isTesting = true
+        defer { isTesting = false }
+        persistSelection()
+        _ = await viewModel.testActiveDebridAccount()
+    }
+}

@@ -8,11 +8,14 @@ struct OutilsHomeView: View {
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     @ObservedObject var calendarViewModel: CalendarViewModel
     @ObservedObject var cantineViewModel: CantineViewModel
+    @ObservedObject var torrentViewModel: TorrentViewModel
     @Binding var openCalendarRequested: Bool
+    @Binding var openTorrentRequested: Bool
     let onOpenTab: (OUTTab) -> Void
 
     @State private var isShowingWidgetCustomizer = false
     @State private var isShowingCalendarTool = false
+    @State private var isShowingTorrentTool = false
     @State private var showFeatureNotes: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -196,10 +199,18 @@ struct OutilsHomeView: View {
             .navigationDestination(isPresented: $isShowingCalendarTool) {
                 CalendarToolView(viewModel: calendarViewModel)
             }
+            .navigationDestination(isPresented: $isShowingTorrentTool) {
+                TorrentToolView(viewModel: torrentViewModel)
+            }
             .onChange(of: openCalendarRequested) { requested in
                 guard requested else { return }
                 openCalendarRequested = false
                 isShowingCalendarTool = true
+            }
+            .onChange(of: openTorrentRequested) { requested in
+                guard requested else { return }
+                openTorrentRequested = false
+                isShowingTorrentTool = true
             }
             .onAppear {
                 localNetworkManager.refreshSnapshot()
@@ -232,6 +243,8 @@ struct OutilsHomeView: View {
             CalendarToolView(viewModel: calendarViewModel)
         case .cantine:
             CantineToolView(viewModel: cantineViewModel)
+        case .torrentCatalog:
+            TorrentToolView(viewModel: torrentViewModel)
         case .networkProbe:
             NetworkProbeView(
                 initialHost: ftpViewModel.host,
@@ -262,6 +275,16 @@ struct OutilsHomeView: View {
                 return school.city.isEmpty ? school.name : school.city
             }
             return cantineViewModel.hasConfiguredAPIKey ? "Prêt" : "Config IA"
+        case .torrentCatalog:
+            if torrentViewModel.activeDownloadCount > 0 {
+                return "\(torrentViewModel.activeDownloadCount) DL"
+            }
+            if !torrentViewModel.catalogGroups.isEmpty {
+                return "\(torrentViewModel.catalogGroups.count) média(s)"
+            }
+            return torrentViewModel.hasActiveDebridKey
+                ? torrentViewModel.debridConfig.activeProvider.displayName
+                : "Débrideur"
         case .networkProbe:
             return localNetworkManager.snapshot.wifiIPv4 ?? "Hors Wi-Fi"
         }

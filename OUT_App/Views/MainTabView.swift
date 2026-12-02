@@ -8,9 +8,11 @@ struct MainTabView: View {
     @ObservedObject var widgetCenterStore: OUTWidgetCenterStore
     @ObservedObject var calendarViewModel: CalendarViewModel
     @ObservedObject var cantineViewModel: CantineViewModel
+    @ObservedObject var torrentViewModel: TorrentViewModel
     @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
     @FocusState private var isSearchFocused: Bool
     @State private var openCalendarRequested = false
+    @State private var openTorrentRequested = false
 
     private var selectedTabBinding: Binding<OUTTab> {
         Binding(
@@ -28,7 +30,9 @@ struct MainTabView: View {
                 widgetCenterStore: widgetCenterStore,
                 calendarViewModel: calendarViewModel,
                 cantineViewModel: cantineViewModel,
+                torrentViewModel: torrentViewModel,
                 openCalendarRequested: $openCalendarRequested,
+                openTorrentRequested: $openTorrentRequested,
                 onOpenTab: switchTab(to:)
             )
             .modifier(
@@ -86,7 +90,20 @@ struct MainTabView: View {
             isSearchFocused = false
         }
         .onOpenURL { url in
-            guard url.scheme?.lowercased() == "out" else { return }
+            let scheme = url.scheme?.lowercased()
+            if scheme == "magnet" {
+                switchTab(to: .tools)
+                openTorrentRequested = true
+                Task { await torrentViewModel.loadFromUserInput(url.absoluteString) }
+                return
+            }
+            if url.isFileURL && ["torrent", "txt", "json", "m3u", "dat"].contains(url.pathExtension.lowercased()) {
+                switchTab(to: .tools)
+                openTorrentRequested = true
+                Task { await torrentViewModel.importFile(at: url) }
+                return
+            }
+            guard scheme == "out" else { return }
             switch url.host?.lowercased() {
             case "ftp":
                 switchTab(to: .ftp)
@@ -97,6 +114,9 @@ struct MainTabView: View {
             case "calendar":
                 switchTab(to: .tools)
                 openCalendarRequested = true
+            case "torrent":
+                switchTab(to: .tools)
+                openTorrentRequested = true
             default:
                 break
             }

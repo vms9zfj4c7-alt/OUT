@@ -13,6 +13,7 @@ enum OUTToolID: String, CaseIterable, Identifiable {
     case localFiles
     case calendar
     case cantine
+    case torrentCatalog
     case networkProbe
 
     var id: String { rawValue }
@@ -61,6 +62,14 @@ enum ToolRegistry {
             title: "Cantine IA",
             subtitle: "Recherche lycée, menus PDF/ENT par IA, calibration au dernier repas",
             accentColor: .orange,
+            targetTab: nil
+        ),
+        OUTToolDescriptor(
+            id: .torrentCatalog,
+            symbolName: "film.stack.fill",
+            title: "Torrent & Médias",
+            subtitle: "Magnet, .torrent, catalogue Apple, fusion des versions & débrideur",
+            accentColor: .purple,
             targetTab: nil
         ),
         OUTToolDescriptor(
