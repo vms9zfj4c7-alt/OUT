@@ -1,24 +1,28 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
-/// Interface principale Torrent & Catalogue Médias (style Apple TV / Arcade, arborescence et débrideur).
+/// Interface principale épurée style Apple TV / App Store : source directe, grille uniforme sans chevauchement, dossiers et débrideur.
 struct TorrentToolView: View {
     @ObservedObject var viewModel: TorrentViewModel
 
     @State private var showingSourceSheet = false
     @State private var showingMediaAPISheet = false
     @State private var showingDebridSheet = false
+    @State private var showingQuickFileImporter = false
+    @State private var quickInputText = ""
 
     var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                topModeAndStatusBar
+                topSegmentedHeader
 
                 Group {
                     switch viewModel.selectedSection {
                     case .catalog:
-                        catalogScrollContent
+                        catalogContent
                     case .tree:
-                        folderTreeScrollContent
+                        folderTreeContent
                     case .downloads:
                         debridAndDownloadsContent
                     }
@@ -37,44 +41,26 @@ struct TorrentToolView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        showingSourceSheet = true
-                    } label: {
-                        Label("Ajouter Magnet / .torrent / Liste", systemImage: "plus.circle")
-                    }
-
-                    Button {
-                        showingMediaAPISheet = true
-                    } label: {
-                        Label("API Catalogue (TMDB / RAWG / Perso)", systemImage: "sparkles.tv")
-                    }
-
-                    Button {
-                        showingDebridSheet = true
-                    } label: {
-                        Label("Débrideur (\(viewModel.debridConfig.activeProvider.displayName))", systemImage: "bolt.shield")
-                    }
-
-                    if !viewModel.catalogGroups.isEmpty {
-                        Divider()
-                        Button {
-                            Task {
-                                await viewModel.refreshAllCatalogMetadata(clearExistingCache: true)
-                            }
-                        } label: {
-                            Label("Actualiser les affiches & fiches", systemImage: "arrow.clockwise")
-                        }
-                    }
+                Button {
+                    showingDebridSheet = true
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Image(systemName: "bolt.shield.fill")
+                        .foregroundStyle(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.accentColor : Color.secondary)
                 }
+                .accessibilityLabel("Débrideur")
+
+                Button {
+                    showingMediaAPISheet = true
+                } label: {
+                    Image(systemName: viewModel.hasConfiguredCatalogAPI ? "sparkles.tv.fill" : "sparkles.tv")
+                        .foregroundStyle(viewModel.hasConfiguredCatalogAPI ? Color.indigo : Color.secondary)
+                }
+                .accessibilityLabel("API Affiches")
 
                 Button {
                     showingSourceSheet = true
                 } label: {
                     Image(systemName: "plus.circle.fill")
-                        .font(.title3)
                 }
                 .accessibilityLabel("Ajouter une source")
             }
@@ -88,6 +74,15 @@ struct TorrentToolView: View {
         .sheet(isPresented: $showingDebridSheet) {
             DebridSettingsSheet(viewModel: viewModel)
         }
+        .fileImporter(
+            isPresented: $showingQuickFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let picked = urls.first {
+                Task { await viewModel.importFile(at: picked) }
+            }
+        }
         .task {
             if viewModel.hasActiveDebridKey && viewModel.cloudTorrents.isEmpty {
                 await viewModel.refreshDebridCloudTorrents()
@@ -95,80 +90,30 @@ struct TorrentToolView: View {
         }
     }
 
-    // MARK: - Barre supérieure (Onglets + État Débrideur & API)
+    // MARK: - En-tête simple (3 onglets + alerte erreur éventuelle)
 
-    private var topModeAndStatusBar: some View {
+    private var topSegmentedHeader: some View {
         VStack(spacing: 8) {
-            Picker("Vue", selection: $viewModel.selectedSection) {
+            Picker("Navigation", selection: $viewModel.selectedSection) {
                 ForEach(TorrentToolSection.allCases) { section in
                     if section == .downloads && viewModel.activeDownloadCount > 0 {
-                        Text("\(section.rawValue) (\(viewModel.activeDownloadCount))")
+                        Text("Téléchargements (\(viewModel.activeDownloadCount))")
+                            .tag(section)
+                    } else if section == .tree {
+                        Text("Dossiers")
+                            .tag(section)
+                    } else if section == .downloads {
+                        Text("Téléchargements")
                             .tag(section)
                     } else {
-                        Text(section.rawValue).tag(section)
+                        Text(section.rawValue)
+                            .tag(section)
                     }
                 }
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Button {
-                        showingDebridSheet = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.accentColor : Color.orange)
-                                .frame(width: 7, height: 7)
-                            Image(systemName: viewModel.debridConfig.activeProvider.symbolName)
-                                .font(.caption2)
-                            Text(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.displayName : "Ajouter Débrideur")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        showingMediaAPISheet = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "sparkles.tv.fill")
-                                .font(.caption2)
-                                .foregroundStyle(viewModel.hasConfiguredCatalogAPI ? Color.indigo : Color.secondary)
-                            Text(viewModel.hasConfiguredCatalogAPI ? "API Catalogue active" : "Configurer API Films/Jeux")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-
-                    if let banner = viewModel.statusBanner {
-                        HStack(spacing: 4) {
-                            if viewModel.isEnrichingMetadata {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Text(banner)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-            .padding(.bottom, 8)
+            .padding(.vertical, 8)
 
             if let error = viewModel.errorMessage {
                 HStack(spacing: 10) {
@@ -190,7 +135,7 @@ struct TorrentToolView: View {
                 .padding(10)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, 16)
-                .padding(.bottom, 6)
+                .padding(.bottom, 8)
             }
         }
         .background(Color(.systemBackground))
@@ -199,34 +144,31 @@ struct TorrentToolView: View {
         }
     }
 
-    // MARK: - Vue Catalogue Apple Style (Hero + Filtres + Grille + Fusion)
+    // MARK: - Onglet Catalogue (Simple et aligné sans aucun chevauchement)
 
-    private var catalogScrollContent: some View {
+    private var catalogContent: some View {
         ScrollView {
-            VStack(spacing: 18) {
+            VStack(spacing: 16) {
                 if viewModel.isInspectingSource {
                     inspectingLoaderCard
                 } else if viewModel.catalogGroups.isEmpty {
-                    emptyCatalogWelcomeView
+                    quickStartWelcomeView
                 } else {
-                    if let hero = viewModel.featuredHeroGroup, viewModel.searchText.isEmpty && viewModel.selectedFilter == .all {
-                        featuredHeroCard(hero)
-                    }
-
-                    catalogSearchAndFiltersBar
+                    sourceHeaderStrip
+                    searchAndFilterSection
 
                     if viewModel.filteredGroups.isEmpty {
-                        VStack(spacing: 10) {
+                        VStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .font(.title2)
                                 .foregroundStyle(.secondary)
-                            Text("Aucun média ne correspond à votre recherche.")
+                            Text("Aucun titre trouvé.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 40)
+                        .padding(.vertical, 44)
                     } else {
-                        catalogPosterGrid
+                        posterGrid
                     }
                 }
             }
@@ -240,53 +182,97 @@ struct TorrentToolView: View {
         VStack(spacing: 14) {
             ProgressView()
                 .controlSize(.large)
-            Text("Analyse des dossiers, films et jeux...")
+            Text("Analyse en cours...")
                 .font(.headline)
-            Text("Détection de l'arborescence et fusion des versions multiples.")
+            Text("Détection des dossiers et regroupement des versions multiples.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(32)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private var emptyCatalogWelcomeView: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                LinearGradient(
-                    colors: [Color.indigo.opacity(0.85), Color.purple.opacity(0.85)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                VStack(spacing: 12) {
-                    Image(systemName: "film.stack.fill")
-                        .font(.system(size: 42, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text("Torrent, Débrideur & Catalogue Apple")
-                        .font(.title3.bold())
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                    Text("Importez un fichier .torrent, un lien magnet ou une liste remplie de films et jeux vidéo. Les doublons de régions/résolutions sont fusionnés et vous ne téléchargez que le fichier choisi.")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.88))
-                        .multilineTextAlignment(.center)
+    private var quickStartWelcomeView: some View {
+        VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Ouvrir un torrent ou une liste", systemImage: "arrow.down.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+
+                Text("Collez un lien magnet, l'URL d'un .torrent ou une liste de films et jeux vidéo. Les doublons sont fusionnés automatiquement.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextField("magnet:?xt=..., URL ou titre...", text: $quickInputText)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+
+                HStack(spacing: 10) {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            quickInputText = clip
+                        }
+                        AppHaptics.light()
+                    } label: {
+                        Label("Coller", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Button {
+                        let text = quickInputText
+                        Task { await viewModel.loadFromUserInput(text) }
+                    } label: {
+                        Label("Ouvrir", systemImage: "arrow.right.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(quickInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .padding(24)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             VStack(spacing: 10) {
                 Button {
+                    showingQuickFileImporter = true
+                } label: {
+                    HStack {
+                        Image(systemName: "folder.badge.plus")
+                        Text("Choisir un fichier (.torrent, .txt, .json...)")
+                            .fontWeight(.semibold)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(15)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(.primary)
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+
+                Button {
                     showingSourceSheet = true
                 } label: {
-                    Label("Importer .torrent, Magnet ou Liste Médias", systemImage: "plus.circle.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                        .foregroundStyle(.white)
+                    HStack {
+                        Image(systemName: "bolt.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Débrider un lien direct ou liste multi-lignes")
+                            .fontWeight(.medium)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(15)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .foregroundStyle(.primary)
                 }
                 .buttonStyle(TactileScaleButtonStyle())
 
@@ -294,22 +280,30 @@ struct TorrentToolView: View {
                     Button {
                         showingDebridSheet = true
                     } label: {
-                        Label("Débrideur", systemImage: "bolt.shield.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.shield.fill")
+                            Text(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.displayName : "Ajouter Débrideur")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(TactileScaleButtonStyle())
 
                     Button {
                         showingMediaAPISheet = true
                     } label: {
-                        Label("API Affiches", systemImage: "sparkles.tv.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles.tv.fill")
+                            Text(viewModel.hasConfiguredCatalogAPI ? "API active" : "API Affiches")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(TactileScaleButtonStyle())
                 }
@@ -317,118 +311,60 @@ struct TorrentToolView: View {
                 Button {
                     viewModel.loadSampleShowcase()
                 } label: {
-                    Label("Aperçu catalogue exemple (Films & Jeux fusionnés)", systemImage: "sparkles")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(Color.purple.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .foregroundStyle(.purple)
+                    Text("Essayer avec un catalogue d'exemple")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.vertical, 6)
                 }
-                .buttonStyle(TactileScaleButtonStyle())
             }
         }
     }
 
-    private func featuredHeroCard(_ hero: CatalogMediaGroup) -> some View {
-        NavigationLink {
-            MediaVersionPickerView(group: hero, viewModel: viewModel)
-        } label: {
-            ZStack(alignment: .bottomLeading) {
-                MediaPosterThumbnailView(
-                    urlString: hero.preferredBackdropURL,
-                    category: hero.category,
-                    cornerRadius: 22
-                )
-                .frame(height: 235)
-                .frame(maxWidth: .infinity)
-
-                LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.35), Color.black.opacity(0.88)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Label("À la une · \(hero.category.singularLabel)", systemImage: hero.category.symbolName)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(hero.category.accentColor, in: Capsule())
-                            .foregroundStyle(.white)
-
-                        if hero.isMergedMultipleVersions {
-                            Text("\(hero.versions.count) versions fusionnées")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(Color.white.opacity(0.24), in: Capsule())
-                                .foregroundStyle(.white)
-                        }
-
-                        Spacer()
-
-                        if let rating = hero.metadata?.rating {
-                            HStack(spacing: 3) {
-                                Image(systemName: "star.fill")
-                                    .foregroundStyle(.yellow)
-                                Text(String(format: "%.1f", rating))
-                                    .foregroundStyle(.white)
-                            }
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.45), in: Capsule())
-                        }
+    private var sourceHeaderStrip: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.activeManifest?.title ?? "Catalogue")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("\(viewModel.catalogGroups.count) titre(s)")
+                    if viewModel.mergedGroupCount > 0 {
+                        Text("· \(viewModel.mergedGroupCount) fusion(s)")
                     }
-
-                    Text(hero.metadata?.title ?? hero.displayTitle)
-                        .font(.title2.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-
-                    if let overview = hero.metadata?.overview, !overview.isEmpty {
-                        Text(overview)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.82))
-                            .lineLimit(2)
+                    if viewModel.isEnrichingMetadata {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-
-                    HStack {
-                        HStack(spacing: 6) {
-                            Image(systemName: hero.isMergedMultipleVersions ? "square.stack.3d.up.fill" : "arrow.down.circle.fill")
-                            Text(hero.isMergedMultipleVersions ? "Choisir la version" : "Télécharger")
-                                .fontWeight(.semibold)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.white, in: Capsule())
-                        .foregroundStyle(.black)
-
-                        if let best = hero.primaryVersion {
-                            Text(best.versionTitle)
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.85))
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.top, 2)
                 }
-                .padding(16)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+
+            Spacer()
+
+            Button {
+                showingSourceSheet = true
+            } label: {
+                Label("Changer", systemImage: "plus")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(TactileScaleButtonStyle())
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var catalogSearchAndFiltersBar: some View {
+    private var searchAndFilterSection: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Rechercher un film, un jeu, une version...", text: $viewModel.searchText)
+                TextField("Rechercher un jeu ou un film...", text: $viewModel.searchText)
                     .autocorrectionDisabled()
                 if !viewModel.searchText.isEmpty {
                     Button {
@@ -446,7 +382,7 @@ struct TorrentToolView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(CatalogFilterScope.allCases) { scope in
+                    ForEach(availableFilterScopes) { scope in
                         let isSelected = viewModel.selectedFilter == scope
                         Button {
                             AppHaptics.selection()
@@ -471,28 +407,33 @@ struct TorrentToolView: View {
         }
     }
 
-    private func filterChipLabel(_ scope: CatalogFilterScope) -> String {
-        switch scope {
-        case .all: return "Tout (\(viewModel.catalogGroups.count))"
-        case .movies:
-            let n = viewModel.catalogGroups.filter { $0.category == .movie }.count
-            return "Films (\(n))"
-        case .games:
-            let n = viewModel.catalogGroups.filter { $0.category == .game }.count
-            return "Jeux (\(n))"
-        case .series:
-            let n = viewModel.catalogGroups.filter { $0.category == .series }.count
-            return "Séries (\(n))"
-        case .multiVersion:
-            return "Multi-versions (\(viewModel.mergedGroupCount))"
+    private var availableFilterScopes: [CatalogFilterScope] {
+        CatalogFilterScope.allCases.filter { scope in
+            switch scope {
+            case .all: return true
+            case .movies: return viewModel.catalogGroups.contains { $0.category == .movie }
+            case .games: return viewModel.catalogGroups.contains { $0.category == .game }
+            case .series: return viewModel.catalogGroups.contains { $0.category == .series }
+            case .multiVersion: return viewModel.mergedGroupCount > 0
+            }
         }
     }
 
-    private var catalogPosterGrid: some View {
+    private func filterChipLabel(_ scope: CatalogFilterScope) -> String {
+        switch scope {
+        case .all: return "Tout (\(viewModel.catalogGroups.count))"
+        case .movies: return "Films (\(viewModel.catalogGroups.filter { $0.category == .movie }.count))"
+        case .games: return "Jeux (\(viewModel.catalogGroups.filter { $0.category == .game }.count))"
+        case .series: return "Séries (\(viewModel.catalogGroups.filter { $0.category == .series }.count))"
+        case .multiVersion: return "Multi-versions (\(viewModel.mergedGroupCount))"
+        }
+    }
+
+    private var posterGrid: some View {
         LazyVGrid(
             columns: [
-                GridItem(.flexible(), spacing: 14),
-                GridItem(.flexible(), spacing: 14)
+                GridItem(.flexible(), spacing: 14, alignment: .top),
+                GridItem(.flexible(), spacing: 14, alignment: .top)
             ],
             spacing: 16
         ) {
@@ -513,52 +454,26 @@ struct TorrentToolView: View {
                 MediaPosterThumbnailView(
                     urlString: group.preferredArtworkURL,
                     category: group.category,
-                    cornerRadius: 16
+                    cornerRadius: 14
                 )
-                .frame(height: 205)
-                .frame(maxWidth: .infinity)
-                .overlay(alignment: .bottomLeading) {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.68)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(alignment: .bottomLeading) {
-                        HStack(spacing: 4) {
-                            Image(systemName: group.category.symbolName)
-                            if let best = group.primaryVersion, best.entry.sizeBytes > 0 {
-                                Text(OUTFormatters.formatSize(best.entry.sizeBytes))
-                            } else if let year = group.metadata?.releaseYear ?? group.year {
-                                Text(year)
-                            }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                    }
-                }
+                .frame(height: 170)
 
                 if group.isMergedMultipleVersions {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.stack.3d.up.fill")
-                        Text("\(group.versions.count) v.")
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.purple.opacity(0.92), in: Capsule())
-                    .foregroundStyle(.white)
-                    .padding(8)
-                    .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                    Text("\(group.versions.count) versions")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.purple, in: Capsule())
+                        .foregroundStyle(Color.white)
+                        .padding(8)
+                        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
                 } else if let fmt = group.primaryVersion?.entry.parsed.fileFormat, !fmt.isEmpty {
                     Text(fmt)
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.6), in: Capsule())
-                        .foregroundStyle(.white)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .foregroundStyle(Color.white)
                         .padding(8)
                 }
             }
@@ -572,25 +487,16 @@ struct TorrentToolView: View {
 
                 if let sub = subtitleForCard(group) {
                     Text(sub)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.down.circle.fill")
-                    Text(group.isMergedMultipleVersions ? "Choisir & télécharger" : "Télécharger")
-                        .fontWeight(.semibold)
-                }
-                .font(.caption2)
-                .foregroundStyle(group.category.accentColor)
-                .padding(.top, 2)
             }
-            .padding(.horizontal, 2)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
         }
-        .padding(8)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
+        .padding(10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipped()
     }
 
     private func subtitleForCard(_ group: CatalogMediaGroup) -> String? {
@@ -598,14 +504,17 @@ struct TorrentToolView: View {
             let formats = Set(group.versions.compactMap { $0.entry.parsed.fileFormat.isEmpty ? nil : $0.entry.parsed.fileFormat })
             let regions = Set(group.versions.compactMap { $0.entry.parsed.region })
             let merged = (Array(regions.prefix(2)) + Array(formats.prefix(2))).joined(separator: " · ")
-            return merged.isEmpty ? "\(group.versions.count) fichiers fusionnés" : merged
+            return merged.isEmpty ? "\(group.versions.count) versions disponibles" : merged
+        }
+        if let best = group.primaryVersion, best.entry.sizeBytes > 0 {
+            return "\(best.entry.parsed.fileFormat) · \(OUTFormatters.formatSize(best.entry.sizeBytes))"
         }
         return group.primaryVersion?.versionTitle ?? group.platformHint ?? group.year
     }
 
-    // MARK: - Vue Arborescence Dossiers & Fichiers
+    // MARK: - Onglet Dossiers & Fichiers
 
-    private var folderTreeScrollContent: some View {
+    private var folderTreeContent: some View {
         ScrollView {
             VStack(spacing: 14) {
                 if let manifest = viewModel.activeManifest {
@@ -625,7 +534,7 @@ struct TorrentToolView: View {
                             }
                         }
                     } else {
-                        Text("Aucun fichier détaillé dans cette source pour le moment.")
+                        Text("Aucun fichier détaillé disponible.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 32)
@@ -640,7 +549,7 @@ struct TorrentToolView: View {
     }
 
     private func manifestSummaryHeader(_ manifest: TorrentSourceManifest) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(manifest.kind.displayLabel, systemImage: manifest.kind.symbolName)
                     .font(.caption.weight(.semibold))
@@ -663,22 +572,13 @@ struct TorrentToolView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if let hash = manifest.infoHash {
-                Text("BTIH : \(hash)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
             if (manifest.kind == .magnet || manifest.kind == .torrentFile),
                manifest.debridTorrentID == nil,
                viewModel.hasActiveDebridKey {
                 Button {
-                    Task {
-                        await viewModel.inspectActiveSourceThroughDebrid()
-                    }
+                    Task { await viewModel.inspectActiveSourceThroughDebrid() }
                 } label: {
-                    Label("Vérifier / indexer sur \(viewModel.debridConfig.activeProvider.displayName)", systemImage: "bolt.horizontal.circle.fill")
+                    Label("Indexer sur \(viewModel.debridConfig.activeProvider.displayName)", systemImage: "bolt.horizontal.circle.fill")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -692,12 +592,12 @@ struct TorrentToolView: View {
 
     private var emptyTreePlaceholder: some View {
         VStack(spacing: 12) {
-            Image(systemName: "folder.badge.questionmark")
+            Image(systemName: "folder")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
             Text("Aucune source chargée")
                 .font(.headline)
-            Text("Importez un .torrent, un lien magnet ou une liste de fichiers pour explorer toute son arborescence.")
+            Text("Ouvrez un .torrent, un magnet ou une liste dans Catalogue pour parcourir ses dossiers.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -706,12 +606,12 @@ struct TorrentToolView: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(32)
+        .padding(28)
         .frame(maxWidth: .infinity)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // MARK: - Vue Débrideur Cloud & Téléchargements ciblés
+    // MARK: - Onglet Téléchargements & Débrideur Cloud
 
     private var debridAndDownloadsContent: some View {
         ScrollView {
@@ -727,7 +627,7 @@ struct TorrentToolView: View {
     private var downloadsQueueSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Téléchargements ciblés (OUT)")
+                Text("Téléchargements")
                     .font(.headline)
                 Spacer()
                 if viewModel.downloadTasks.contains(where: { !$0.phase.isActive }) {
@@ -743,7 +643,7 @@ struct TorrentToolView: View {
                     Image(systemName: "arrow.down.doc")
                         .font(.title2)
                         .foregroundStyle(.secondary)
-                    Text("Choisissez un film, un jeu ou un fichier individuel : seul ce fichier exact est téléchargé dans l'onglet Fichiers.")
+                    Text("Choisissez un fichier : il apparaîtra ici et dans l'onglet Fichiers une fois terminé.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -832,7 +732,7 @@ struct TorrentToolView: View {
     private var debridCloudLibrarySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Mes torrents \(viewModel.debridConfig.activeProvider.displayName)")
+                Text("Compte \(viewModel.debridConfig.activeProvider.displayName)")
                     .font(.headline)
                 Spacer()
                 if viewModel.hasActiveDebridKey {
@@ -851,7 +751,7 @@ struct TorrentToolView: View {
 
             if !viewModel.hasActiveDebridKey {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Connectez Real-Debrid, AllDebrid, TorBox ou Premiumize pour ouvrir vos torrents et télécharger uniquement les fichiers choisis à pleine vitesse.")
+                    Text("Ajoutez une clé Real-Debrid, AllDebrid, TorBox ou Premiumize pour télécharger uniquement le fichier choisi.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
@@ -865,7 +765,7 @@ struct TorrentToolView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             } else if viewModel.cloudTorrents.isEmpty {
-                Text("Aucun torrent détecté sur votre compte ou liste non encore actualisée.")
+                Text("Aucun torrent en cours sur votre compte.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(14)
@@ -874,9 +774,7 @@ struct TorrentToolView: View {
             } else {
                 ForEach(viewModel.cloudTorrents) { torrent in
                     Button {
-                        Task {
-                            await viewModel.openCloudTorrent(torrent)
-                        }
+                        Task { await viewModel.openCloudTorrent(torrent) }
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: torrent.isReady ? "checkmark.seal.fill" : "clock.arrow.circlepath")
@@ -944,7 +842,7 @@ struct TorrentToolView: View {
     }
 }
 
-// MARK: - Lignes récursives Dossier & Fichier de l'arborescence
+// MARK: - Lignes récursives Dossier & Fichier
 
 private struct TorrentFolderTreeRow: View {
     let node: TorrentFolderNode
