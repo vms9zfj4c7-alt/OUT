@@ -32,6 +32,17 @@ final class SalonCacheStore {
         loadAll().filter { $0.roomCode == roomCode }
     }
 
+    func allCachedRoomCodes() -> [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for item in loadAll() where !item.roomCode.isEmpty {
+            if seen.insert(item.roomCode).inserted {
+                ordered.append(item.roomCode)
+            }
+        }
+        return ordered
+    }
+
     func item(roomCode: String, transferId: String) -> SalonCachedItem? {
         let key = SalonCachedItem.makeKey(roomCode: roomCode, transferId: transferId)
         return loadAll().first { $0.cacheKey == key }
@@ -130,8 +141,18 @@ final class SalonCacheStore {
                 try? FileManager.default.removeItem(at: blobsDir.appendingPathComponent(blobName))
             }
         }
+        if let blobFiles = try? FileManager.default.contentsOfDirectory(at: blobsDir, includingPropertiesForKeys: nil) {
+            let prefix = "\(roomCode)_"
+            for fileURL in blobFiles where fileURL.lastPathComponent.hasPrefix(prefix) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
         list.removeAll { $0.roomCode == roomCode }
-        persist(list)
+        if list.isEmpty {
+            clearAll()
+        } else {
+            persist(list)
+        }
     }
 
     func clearAll() {
@@ -139,6 +160,11 @@ final class SalonCacheStore {
         for item in list {
             if let blobName = item.localFileName {
                 try? FileManager.default.removeItem(at: blobsDir.appendingPathComponent(blobName))
+            }
+        }
+        if let remainingFiles = try? FileManager.default.contentsOfDirectory(at: blobsDir, includingPropertiesForKeys: nil) {
+            for fileURL in remainingFiles {
+                try? FileManager.default.removeItem(at: fileURL)
             }
         }
         persist([])

@@ -307,6 +307,7 @@ final class SalonFirebaseClient {
             currentDocument: ["exists": true],
             serverTimestampFields: []
         )
+        try? await Task.sleep(nanoseconds: 180_000_000)
 
         if let transfers = try? await listTransfers(config: config, roomCode: roomCode) {
             for tr in transfers {

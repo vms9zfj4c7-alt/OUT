@@ -143,6 +143,19 @@ struct SalonToolView: View {
         .onAppear {
             if !viewModel.isConfigured {
                 showConfigSheet = true
+            } else if viewModel.viewPhase == .lobby {
+                Task { await viewModel.reconcileStaleLobbyCaches() }
+            }
+        }
+        .onChange(of: viewModel.viewPhase) { phase in
+            if phase == .lobby {
+                roomNameInput = ""
+                joinCodeInput = ""
+                textTitleInput = ""
+                textBodyInput = ""
+                codeTitleInput = ""
+                codeBodyInput = ""
+                Task { await viewModel.reconcileStaleLobbyCaches() }
             }
         }
     }
@@ -509,7 +522,7 @@ struct SalonToolView: View {
                             }
                             .padding(.top, 4)
                         } else {
-                            Text("20 Mo max par fichier · Stockage éphémère sur Firebase puis mise en cache locale sur chaque appareil.")
+                            Text("20 Mo max par fichier · Stockage éphémère sur Firebase pendant le salon, puis tout le cache est vidé lorsque tout le monde quitte.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

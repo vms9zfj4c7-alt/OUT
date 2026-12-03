@@ -43,6 +43,7 @@ final class SalonViewModel: ObservableObject {
     private static let maxFileBytes: Int64 = 20 * 1024 * 1024
     private static let maxTextChars = 250_000
     private static let activePeerWindowSec: TimeInterval = 80
+    private static let staleHostWindowSec: TimeInterval = 125
 
     @Published private(set) var config: SalonFirebaseConfig?
     @Published private(set) var authUID: String?
@@ -370,15 +371,16 @@ final class SalonViewModel: ObservableObject {
                     let (room, member) = try await (roomFetch, memberFetch)
                     guard !Task.isCancelled else { return }
 
-                    guard let room, room.status == "open" else {
-                        self.leaveLocallyToLobby()
-                        self.showNotice("Le salon \(roomCode) a été fermé par l'hôte.")
+                    let roomExpired = room?.expiresAt.map { $0 <= Date() } ?? false
+                    guard let room, room.status == "open", !roomExpired else {
+                        self.leaveLocallyToLobby(clearingRoomCache: roomCode)
+                        self.showNotice("Le salon \(roomCode) a été fermé. Tout le cache local a été vidé.")
                         return
                     }
                     self.activeRoom = room
 
                     guard let member else {
-                        self.leaveLocallyToLobby()
+                        self.leaveLocallyToLobby(clearingRoomCache: roomCode)
                         return
                     }
                     if member.status == .approved && (room.approvedUids.contains(uid) || room.hostUid == uid) {
@@ -434,16 +436,17 @@ final class SalonViewModel: ObservableObject {
         do {
             let roomOpt = try await client.getRoom(config: config, code: roomCode)
             guard !Task.isCancelled else { return }
-            guard let room = roomOpt, room.status == "open" else {
-                leaveLocallyToLobby()
-                showNotice("Salon \(roomCode) fermé par l'hôte. Les éléments déjà reçus restent dans votre cache local.")
+            let isExpired = roomOpt?.expiresAt.map { $0 <= Date() } ?? false
+            guard let room = roomOpt, room.status == "open", !isExpired else {
+                leaveLocallyToLobby(clearingRoomCache: roomCode)
+                showNotice("Salon \(roomCode) fermé. Tout le cache local a été vidé.")
                 return
             }
             activeRoom = room
 
             if room.hostUid != uid && !room.approvedUids.contains(uid) {
-                leaveLocallyToLobby()
-                errorMessage = "Votre accès à ce salon a été retiré par l'hôte."
+                leaveLocallyToLobby(clearingRoomCache: roomCode)
+                errorMessage = "Votre accès à ce salon a été retiré par l'hôte. Le cache local du salon a été vidé."
                 return
             }
 
@@ -495,12 +498,13 @@ final class SalonViewModel: ObservableObject {
 
     func cancelWaiting() async {
         let code = currentRoomCode
-        leaveLocallyToLobby()
+        leaveLocallyToLobby(clearingRoomCache: code)
         if let code, let cfg = config, let uid = authUID {
             if let m = try? await client.getMember(config: cfg, roomCode: code, uid: uid), m.status == .pending {
                 try? await client.leaveRoom(config: cfg, roomCode: code, uid: uid)
             }
         }
+        await reconcileStaleLobbyCaches()
     }
 
     func leaveRoom() async {
@@ -510,9 +514,30 @@ final class SalonViewModel: ObservableObject {
         }
         let cfg = config
         let uid = authUID
-        leaveLocallyToLobby()
+        leaveLocallyToLobby(clearingRoomCache: code)
+
+        var purgedWholeRoom = false
         if let cfg, let uid {
-            try? await client.leaveRoom(config: cfg, roomCode: code, uid: uid)
+            if let freshRoom = try? await client.getRoom(config: cfg, code: code),
+               freshRoom.hostUid != uid,
+               freshRoom.approvedUids.count == 2,
+               freshRoom.approvedUids.contains(uid) {
+                let hostOffline = await isHostOffline(config: cfg, roomCode: code, hostUid: freshRoom.hostUid)
+                if hostOffline {
+                    try? await client.closeAndPurgeRoom(config: cfg, roomCode: code)
+                    purgedWholeRoom = true
+                } else {
+                    try? await client.leaveRoom(config: cfg, roomCode: code, uid: uid)
+                }
+            } else {
+                try? await client.leaveRoom(config: cfg, roomCode: code, uid: uid)
+            }
+        }
+        await reconcileStaleLobbyCaches()
+        if purgedWholeRoom {
+            showNotice("Tout le monde a quitté le salon \(code). Le serveur et le cache local ont été vidés.")
+        } else {
+            showNotice("Vous avez quitté le salon \(code). Le cache local du salon a été vidé.")
         }
     }
 
@@ -520,19 +545,93 @@ final class SalonViewModel: ObservableObject {
         guard let code = currentRoomCode, let cfg = config, isHost else { return }
         isBusy = true
         defer { isBusy = false }
-        leaveLocallyToLobby()
+        leaveLocallyToLobby(clearingRoomCache: code)
         try? await client.closeAndPurgeRoom(config: cfg, roomCode: code)
-        showNotice("Salon \(code) fermé et purgé du serveur.")
+        await reconcileStaleLobbyCaches()
+        showNotice("Salon \(code) fermé. Le serveur et tout le cache local ont été vidés.")
     }
 
-    private func leaveLocallyToLobby() {
+    func reconcileStaleLobbyCaches() async {
+        guard viewPhase == .lobby, let cfg = config else { return }
+        let roomCodes = cacheStore.allCachedRoomCodes()
+        guard !roomCodes.isEmpty else {
+            archiveItems = []
+            return
+        }
+
+        let uid: String
+        if let existing = authUID {
+            uid = existing
+        } else if let session = try? await client.ensureAuthenticated(config: cfg) {
+            uid = session.uid
+            authUID = session.uid
+            persistAuth(session)
+        } else {
+            return
+        }
+
+        for cachedCode in roomCodes {
+            if let room = try? await client.getRoom(config: cfg, code: cachedCode) {
+                let expired = room.expiresAt.map { $0 <= Date() } ?? false
+                let closedOrRemoved = room.status != "open" || expired || (room.hostUid != uid && !room.approvedUids.contains(uid))
+                if closedOrRemoved {
+                    if room.hostUid == uid {
+                        try? await client.closeAndPurgeRoom(config: cfg, roomCode: cachedCode)
+                    }
+                    cacheStore.clearRoom(cachedCode)
+                    continue
+                }
+
+                // En accueil : l'ancien salon abandonné doit être proprement nettoyé.
+                if room.hostUid == uid {
+                    if room.approvedUids.count <= 1 {
+                        try? await client.closeAndPurgeRoom(config: cfg, roomCode: cachedCode)
+                    }
+                    cacheStore.clearRoom(cachedCode)
+                } else {
+                    if room.approvedUids.count == 2 && room.approvedUids.contains(uid),
+                       await isHostOffline(config: cfg, roomCode: cachedCode, hostUid: room.hostUid) {
+                        try? await client.closeAndPurgeRoom(config: cfg, roomCode: cachedCode)
+                    } else {
+                        try? await client.leaveRoom(config: cfg, roomCode: cachedCode, uid: uid)
+                    }
+                    cacheStore.clearRoom(cachedCode)
+                }
+            } else {
+                // Salon inexistant ou déjà purgé côté serveur
+                cacheStore.clearRoom(cachedCode)
+            }
+        }
+        archiveItems = cacheStore.loadAll()
+    }
+
+    private func isHostOffline(config: SalonFirebaseConfig, roomCode: String, hostUid: String) async -> Bool {
+        guard let hostMember = try? await client.getMember(config: config, roomCode: roomCode, uid: hostUid) else {
+            return true
+        }
+        guard let seen = hostMember.lastSeen else {
+            return false
+        }
+        return Date().timeIntervalSince(seen) > Self.staleHostWindowSec
+    }
+
+    private func leaveLocallyToLobby(clearingRoomCache roomToClear: String? = nil) {
         stopBackgroundLoops()
+        processingTransferIds.removeAll()
+        purgedAttemptedIds.removeAll()
+        if let code = roomToClear {
+            cacheStore.clearRoom(code)
+            if activeVideoPlayerItem != nil {
+                activeVideoPlayerItem = nil
+            }
+        }
         viewPhase = .lobby
         activeRoom = nil
         members = []
         serverTransfers = []
         cachedItems = []
         uploadProgressText = nil
+        uploadProgressFraction = 0
         downloadProgressById.removeAll()
         archiveItems = cacheStore.loadAll()
     }
