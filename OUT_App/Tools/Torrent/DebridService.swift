@@ -336,12 +336,17 @@ enum DebridService {
             guard let numID = Int(torrentID) else {
                 throw TorrentToolError.debridAPIError("Identifiant AllDebrid invalide.")
             }
+            async let statusHashTask = fetchAllDebridMagnetHash(id: numID, apiKey: cleanKey)
             let files = try await fetchAllDebridMagnetFiles(id: numID, apiKey: cleanKey)
+            let resolvedHash = await statusHashTask
+            let resolvedMagnet = resolvedHash.map {
+                TorrentBencodeParser.buildMagnetURI(hash: $0, displayName: fallbackName)
+            }
             return buildManifestFromEntries(
                 title: fallbackName,
                 kind: .debridTransfer,
-                hash: nil,
-                magnetURI: nil,
+                hash: resolvedHash,
+                magnetURI: resolvedMagnet,
                 rawData: nil,
                 entries: files,
                 provider: .allDebrid,
@@ -438,7 +443,11 @@ enum DebridService {
         case .allDebrid:
             let magnetID: Int
             let resolvedTitle: String
+            var resolvedHash: String? = magnetURI.flatMap { try? TorrentBencodeParser.parseMagnetURI($0).infoHash }
             if let rawData = rawTorrentData {
+                if resolvedHash == nil, let parsedRaw = try? TorrentBencodeParser.parseTorrentFile(data: rawData) {
+                    resolvedHash = parsedRaw.infoHash
+                }
                 let uploaded = try await uploadAllDebridTorrentFile(rawData: rawData, apiKey: cleanKey)
                 magnetID = uploaded.id
                 resolvedTitle = uploaded.name ?? titleHint ?? "Torrent AllDebrid"
@@ -452,17 +461,23 @@ enum DebridService {
 
             // Attend que AllDebrid termine la conversion / cache (statusCode == 4) avant de lire les fichiers
             _ = try? await waitForAllDebridReady(id: magnetID, apiKey: cleanKey, maxWaitSeconds: 18)
+            if resolvedHash == nil {
+                resolvedHash = await fetchAllDebridMagnetHash(id: magnetID, apiKey: cleanKey)
+            }
             var files: [TorrentFileEntry] = []
             for _ in 0..<6 {
                 files = (try? await fetchAllDebridMagnetFiles(id: magnetID, apiKey: cleanKey)) ?? []
                 if !files.isEmpty { break }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
             }
+            let finalMagnet = magnetURI ?? resolvedHash.map {
+                TorrentBencodeParser.buildMagnetURI(hash: $0, displayName: resolvedTitle)
+            }
             return buildManifestFromEntries(
                 title: resolvedTitle,
                 kind: .magnet,
-                hash: nil,
-                magnetURI: magnetURI,
+                hash: resolvedHash,
+                magnetURI: finalMagnet,
                 rawData: rawTorrentData,
                 entries: files,
                 provider: .allDebrid,
@@ -1098,6 +1113,30 @@ enum DebridService {
             throw TorrentToolError.debridAPIError("AllDebrid n'a renvoyé aucun torrent téléversé.")
         }
         return (id, first["name"] as? String)
+    }
+
+    private static func fetchAllDebridMagnetHash(id: Int, apiKey: String) async -> String? {
+        guard let data = try? await request(
+            url: "\(adBase)/v4.1/magnet/status?id=\(id)",
+            headers: ["Authorization": "Bearer \(apiKey)"]
+        ),
+        let env = try? parseJSONDictionary(data) else {
+            return nil
+        }
+        let magnetsRaw = (env["data"] as? [String: Any])?["magnets"]
+        let item: [String: Any]?
+        if let dict = magnetsRaw as? [String: Any] {
+            item = dict
+        } else if let arr = magnetsRaw as? [[String: Any]] {
+            item = arr.first
+        } else {
+            item = nil
+        }
+        if let hash = (item?["hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hash.isEmpty {
+            return hash.lowercased()
+        }
+        return nil
     }
 
     private static func waitForAllDebridReady(id: Int, apiKey: String, maxWaitSeconds: Int) async throws {

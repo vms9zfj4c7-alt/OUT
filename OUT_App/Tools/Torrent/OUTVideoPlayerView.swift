@@ -626,8 +626,24 @@ final class OUTVideoPlayerController: ObservableObject {
         entry: TorrentFileEntry,
         manifest: TorrentSourceManifest?
     ) async throws -> Data {
-        if let raw = manifest?.rawTorrentData {
+        if let raw = manifest?.rawTorrentData, !raw.isEmpty {
             return raw
+        }
+
+        if let direct = entry.directURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let directURL = URL(string: direct),
+           directURL.pathExtension.lowercased() == "torrent",
+           direct.lowercased().hasPrefix("http") {
+            preparingStatus = "Téléchargement du fichier .torrent..."
+            var req = URLRequest(url: directURL)
+            req.timeoutInterval = 15
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               data.first == UInt8(ascii: "d") {
+                return data
+            }
         }
 
         var extraTrackers = manifest?.trackers ?? []
@@ -658,7 +674,11 @@ final class OUTVideoPlayerController: ObservableObject {
             if let raw = fetched.rawTorrentData {
                 return raw
             }
-        } else if let hash = manifest?.infoHash {
+        } else if let hash = manifest?.infoHash, !hash.isEmpty {
+            preparingStatus = "Récupération des métadonnées du torrent..."
+            if let cached = try? await DebridService.fetchPublicCachedTorrentFallback(hash: hash) {
+                return cached
+            }
             preparingStatus = "Récupération BEP 9 depuis les pairs P2P..."
             let fetched = try await DirectTorrentEngine.fetchMagnetMetadata(
                 infoHashHex: hash,
@@ -675,7 +695,7 @@ final class OUTVideoPlayerController: ObservableObject {
             }
         }
 
-        throw TorrentToolError.invalidTorrentFormat("Données torrent introuvables pour streamer cette vidéo.")
+        throw TorrentToolError.networkFailure("Aucune source torrent ou lien vidéo exploitable pour streamer cet élément. Importez un vrai .torrent, magnet ou lien.")
     }
 
     private func startPlayer(with url: URL, isLocalFile: Bool) {

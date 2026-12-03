@@ -683,11 +683,65 @@ final class TorrentViewModel: ObservableObject {
         OUTVideoFormatSupport.isVideoExtension(entry.fileExtension)
     }
 
+    func hasPlayableOrDownloadableSource(_ entry: TorrentFileEntry) -> Bool {
+        if findExistingLocalFileURL(for: entry) != nil { return true }
+        if let direct = entry.directURL?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            let lower = direct.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("magnet:?") {
+                return true
+            }
+        }
+        if entry.debridTorrentID != nil { return true }
+        guard let manifest = activeManifest else { return false }
+        return manifest.rawTorrentData != nil
+            || manifest.magnetURI != nil
+            || manifest.infoHash != nil
+            || manifest.debridTorrentID != nil
+    }
+
+    private func findExistingLocalFileURL(for entry: TorrentFileEntry) -> URL? {
+        if let done = downloadTasks.first(where: {
+            $0.phase == .completed
+                && ($0.sourcePath == entry.path || $0.fileName == entry.name)
+                && ($0.localFileURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+        }) {
+            return done.localFileURL
+        }
+        return nil
+    }
+
     func watchVideo(_ entry: TorrentFileEntry, titleOverride: String? = nil, forceDebridUnlock: Bool = false) {
         let displayTitle = titleOverride ?? (entry.parsed.normalizedTitle.isEmpty ? entry.name : entry.parsed.normalizedTitle)
-        let isHTTPDirect = (entry.directURL?.lowercased().hasPrefix("http://") ?? false)
-            || (entry.directURL?.lowercased().hasPrefix("https://") ?? false)
-        let useDebridForStream = forceDebridUnlock || shouldUseDebrid
+
+        if let localURL = findExistingLocalFileURL(for: entry) {
+            activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
+                title: displayTitle,
+                fileName: localURL.lastPathComponent,
+                fileSizeBytes: entry.sizeBytes,
+                source: .direct(url: localURL, isLocalFile: true, sourceLabel: "Fichier local")
+            )
+            AppHaptics.medium()
+            return
+        }
+
+        guard hasPlayableOrDownloadableSource(entry) else {
+            errorMessage = "Élément sans lien ni source torrent (catalogue d'exemple ou liste sans URL). Importez un fichier .torrent, un lien magnet ou une URL vidéo."
+            AppHaptics.warning()
+            return
+        }
+
+        let trimmedDirect = entry.directURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerDirect = trimmedDirect.lowercased()
+        let isHTTPDirect = lowerDirect.hasPrefix("http://") || lowerDirect.hasPrefix("https://")
+        let isTorrentMetadataURL = URL(string: trimmedDirect)?.pathExtension.lowercased() == "torrent"
+        let hasNoLocalTorrentMeta = activeManifest?.rawTorrentData == nil
+            && activeManifest?.magnetURI == nil
+            && activeManifest?.infoHash == nil
+            && !lowerDirect.hasPrefix("magnet:?")
+        let cloudRequiresDebrid = (entry.debridTorrentID != nil || activeManifest?.debridTorrentID != nil)
+            && hasActiveDebridKey
+            && hasNoLocalTorrentMeta
+        let useDebridForStream = forceDebridUnlock || shouldUseDebrid || cloudRequiresDebrid
 
         if useDebridForStream {
             activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
@@ -703,7 +757,7 @@ final class TorrentViewModel: ObservableObject {
                     forceUnlock: forceDebridUnlock
                 )
             )
-        } else if isHTTPDirect, let directStr = entry.directURL, let url = URL(string: directStr) {
+        } else if isHTTPDirect && !isTorrentMetadataURL, let url = URL(string: trimmedDirect) {
             activeVideoPlayerItem = OUTVideoPlayerLaunchItem(
                 title: displayTitle,
                 fileName: entry.name,

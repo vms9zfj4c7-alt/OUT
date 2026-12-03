@@ -35,7 +35,7 @@ struct MediaVersionPickerView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 110)
+            .padding(.bottom, 140)
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(group.metadata?.title ?? group.displayTitle)
@@ -234,78 +234,136 @@ struct MediaVersionPickerView: View {
         .buttonStyle(TactileScaleButtonStyle())
     }
 
-    // MARK: - Bouton de téléchargement fixe en bas
+    // MARK: - Barre d'action fixe en bas (Regarder & Télécharger)
 
     private var bottomDownloadBar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             if let chosen = selectedVersion {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(chosen.versionTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        HStack(spacing: 6) {
-                            if chosen.entry.sizeBytes > 0 {
-                                Text(OUTFormatters.formatSize(chosen.entry.sizeBytes))
-                            }
-                            if viewModel.shouldUseDebrid {
-                                Text("· \(viewModel.debridConfig.activeProvider.displayName)")
-                            } else if let direct = chosen.entry.directURL, direct.lowercased().hasPrefix("http") {
-                                Text("· Lien direct")
-                            } else {
-                                Text("· P2P direct (sans débrideur)")
-                            }
+                let hasSource = viewModel.hasPlayableOrDownloadableSource(chosen.entry)
+
+                HStack(spacing: 8) {
+                    Text(chosen.versionTitle)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        if chosen.entry.sizeBytes > 0 {
+                            Text(OUTFormatters.formatSize(chosen.entry.sizeBytes))
+                                .fontWeight(.semibold)
+                                .monospacedDigit()
                         }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text(sourceModeShortLabel(for: chosen.entry, hasSource: hasSource))
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
 
-                    Spacer()
+                if viewModel.isVideoFile(chosen.entry) {
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.downloadSingleVersion(chosen.entry)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Télécharger")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(
+                                Color(.tertiarySystemFill),
+                                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle())
+                        .disabled(!hasSource)
+                        .opacity(hasSource ? 1 : 0.45)
 
-                    if viewModel.isVideoFile(chosen.entry) {
                         Button {
                             let metaTitle = group.metadata?.title ?? group.displayTitle
                             viewModel.watchVideo(chosen.entry, titleOverride: metaTitle)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Image(systemName: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
                                 Text("Regarder")
-                                    .fontWeight(.semibold)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
                             }
-                            .font(.subheadline)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 11)
-                            .background(Color.indigo, in: Capsule())
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(
+                                group.category.accentColor,
+                                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            )
                             .foregroundStyle(Color.white)
                         }
                         .buttonStyle(TactileScaleButtonStyle())
+                        .disabled(!hasSource)
+                        .opacity(hasSource ? 1 : 0.45)
                     }
-
+                } else {
                     Button {
                         viewModel.downloadSingleVersion(chosen.entry)
                         dismiss()
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: "arrow.down.circle.fill")
+                                .font(.body.weight(.semibold))
                             Text("Télécharger")
-                                .fontWeight(.semibold)
+                                .font(.body.weight(.semibold))
                         }
-                        .font(.subheadline)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .background(group.category.accentColor, in: Capsule())
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(
+                            group.category.accentColor,
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
                         .foregroundStyle(Color.white)
                     }
                     .buttonStyle(TactileScaleButtonStyle())
+                    .disabled(!hasSource)
+                    .opacity(hasSource ? 1 : 0.45)
+                }
+
+                if !hasSource {
+                    Text("Élément d'exemple sans lien réel · Importez un .torrent, magnet ou URL")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.top, 11)
+        .padding(.bottom, 12)
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
             Divider()
         }
+    }
+
+    private func sourceModeShortLabel(for entry: TorrentFileEntry, hasSource: Bool) -> String {
+        guard hasSource else { return "· Démo" }
+        if viewModel.shouldUseDebrid {
+            return "· \(viewModel.debridConfig.activeProvider.displayName)"
+        }
+        if let direct = entry.directURL, direct.lowercased().hasPrefix("http") {
+            return "· Lien direct"
+        }
+        return "· P2P direct"
     }
 }
 

@@ -965,12 +965,16 @@ struct TorrentToolView: View {
                         Button {
                             viewModel.watchDownloadedVideo(task)
                         } label: {
-                            Label("Regarder", systemImage: "play.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.indigo, in: Capsule())
-                                .foregroundStyle(Color.white)
+                            HStack(spacing: 5) {
+                                Image(systemName: "play.fill")
+                                    .font(.caption2.weight(.bold))
+                                Text("Regarder")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(Color.indigo, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(Color.white)
                         }
                         .buttonStyle(TactileScaleButtonStyle())
                     }
@@ -1137,39 +1141,45 @@ private struct TorrentFolderTreeRow: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    onDownloadFolder(node)
-                } label: {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(TactileScaleButtonStyle())
-                .accessibilityLabel("Télécharger tout le dossier \(node.name)")
-
-                Menu {
+                HStack(spacing: 8) {
                     Button {
                         onDownloadFolder(node)
                     } label: {
-                        Label("Télécharger tout le dossier", systemImage: "arrow.down.circle")
+                        Image(systemName: "arrow.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 32, height: 32)
+                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
-                    Button {
-                        onSaveFolder(node)
+                    .buttonStyle(TactileScaleButtonStyle())
+                    .accessibilityLabel("Télécharger tout le dossier \(node.name)")
+
+                    Menu {
+                        Button {
+                            onDownloadFolder(node)
+                        } label: {
+                            Label("Télécharger tout le dossier", systemImage: "arrow.down.circle")
+                        }
+                        Button {
+                            onSaveFolder(node)
+                        } label: {
+                            Label("Enregistrer dans mes dossiers", systemImage: "bookmark.fill")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            onDeleteFolder(node)
+                        } label: {
+                            Label("Supprimer de la vue", systemImage: "trash")
+                        }
                     } label: {
-                        Label("Enregistrer dans mes dossiers", systemImage: "bookmark.fill")
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
-                    Divider()
-                    Button(role: .destructive) {
-                        onDeleteFolder(node)
-                    } label: {
-                        Label("Supprimer de la vue", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(12)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1242,53 +1252,65 @@ private struct TorrentTreeFileRow: View {
 
             Spacer(minLength: 8)
 
-            if let onWatch = onWatch {
-                Button {
-                    onWatch()
-                } label: {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(Color.indigo)
-                }
-                .buttonStyle(TactileScaleButtonStyle())
-                .accessibilityLabel("Regarder \(entry.name)")
-            }
-
-            Button {
-                onDownload()
-            } label: {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-            }
-            .buttonStyle(TactileScaleButtonStyle())
-            .accessibilityLabel("Télécharger uniquement \(entry.name)")
-
-            Menu {
+            HStack(spacing: 6) {
                 if let onWatch = onWatch {
                     Button {
                         onWatch()
                     } label: {
-                        Label("Regarder en streaming", systemImage: "play.fill")
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Lire")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(Color.indigo.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
+                    .buttonStyle(TactileScaleButtonStyle())
+                    .accessibilityLabel("Regarder \(entry.name)")
                 }
+
                 Button {
                     onDownload()
                 } label: {
-                    Label("Télécharger", systemImage: "arrow.down.circle")
+                    Image(systemName: "arrow.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 32, height: 32)
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
-                Button(role: .destructive) {
-                    onDelete()
+                .buttonStyle(TactileScaleButtonStyle())
+                .accessibilityLabel("Télécharger uniquement \(entry.name)")
+
+                Menu {
+                    if let onWatch = onWatch {
+                        Button {
+                            onWatch()
+                        } label: {
+                            Label("Regarder en streaming", systemImage: "play.fill")
+                        }
+                    }
+                    Button {
+                        onDownload()
+                    } label: {
+                        Label("Télécharger", systemImage: "arrow.down.circle")
+                    }
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label("Retirer de la liste", systemImage: "trash")
+                    }
                 } label: {
-                    Label("Retirer de la liste", systemImage: "trash")
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(6)
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

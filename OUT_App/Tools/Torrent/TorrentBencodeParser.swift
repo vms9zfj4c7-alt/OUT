@@ -379,19 +379,30 @@ enum TorrentBencodeParser {
         guard trimmed.lowercased().hasPrefix("magnet:?") else {
             throw TorrentToolError.invalidMagnet("Le lien doit commencer par magnet:?")
         }
-        guard let components = URLComponents(string: trimmed) else {
-            throw TorrentToolError.invalidMagnet("Structure URL illisible.")
+
+        let queryPairs: [(String, String)]
+        if let components = URLComponents(string: trimmed)
+            ?? URLComponents(string: trimmed.replacingOccurrences(of: " ", with: "%20")),
+           let items = components.queryItems {
+            queryPairs = items.map { ($0.name, $0.value ?? "") }
+        } else {
+            let rawQuery = String(trimmed.dropFirst("magnet:?".count))
+            queryPairs = rawQuery.split(separator: "&", omittingEmptySubsequences: true).map { part in
+                let pieces = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let k = String(pieces.first ?? "").removingPercentEncoding ?? String(pieces.first ?? "")
+                let vRaw = pieces.count > 1 ? String(pieces[1]) : ""
+                let v = vRaw.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? vRaw
+                return (k, v)
+            }
         }
 
-        let queryItems = components.queryItems ?? []
         var infoHash: String?
         var displayName: String?
         var trackers: [String] = []
         var exactLength: Int64?
 
-        for item in queryItems {
-            let name = item.name.lowercased()
-            let value = item.value ?? ""
+        for (rawName, value) in queryPairs {
+            let name = rawName.lowercased()
             if name == "xt", value.lowercased().hasPrefix("urn:btih:") {
                 let candidate = String(value.dropFirst("urn:btih:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if candidate.count == 40, candidate.allSatisfy({ $0.isHexDigit }) {
