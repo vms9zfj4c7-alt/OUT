@@ -745,10 +745,22 @@ final class TorrentViewModel: ObservableObject {
                 targetIndex = chosen.fileIndex
                 targetSize = chosen.length
                 if let idx = downloadTasks.firstIndex(where: { $0.id == taskID }) {
-                    var updated = downloadTasks[idx]
-                    updated.fileName = outputName
-                    updated.expectedBytes = targetSize
-                    downloadTasks[idx] = updated
+                    let old = downloadTasks[idx]
+                    downloadTasks[idx] = TorrentDownloadTask(
+                        id: old.id,
+                        fileName: outputName,
+                        sourcePath: targetPath,
+                        expectedBytes: targetSize,
+                        phase: old.phase,
+                        progress: old.progress,
+                        bytesReceived: old.bytesReceived,
+                        speedBytesPerSec: old.speedBytesPerSec,
+                        usedDebrid: old.usedDebrid,
+                        statusDetail: old.statusDetail,
+                        localFileURL: old.localFileURL,
+                        errorMessage: old.errorMessage,
+                        startedAt: old.startedAt
+                    )
                 }
             }
         }
