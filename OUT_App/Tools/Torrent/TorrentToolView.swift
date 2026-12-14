@@ -40,32 +40,68 @@ struct TorrentToolView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationTitle("Torrent & Médias")
+        .navigationTitle("Médias")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    showingDebridSheet = true
-                } label: {
-                    Image(systemName: viewModel.shouldUseDebrid ? "bolt.shield.fill" : "antenna.radiowaves.left.and.right")
-                        .foregroundStyle(viewModel.shouldUseDebrid ? viewModel.debridConfig.activeProvider.accentColor : Color.blue)
-                }
-                .accessibilityLabel("Débrideur")
-
-                Button {
-                    showingMediaAPISheet = true
-                } label: {
-                    Image(systemName: viewModel.hasConfiguredCatalogAPI ? "sparkles.tv.fill" : "sparkles.tv")
-                        .foregroundStyle(viewModel.hasConfiguredCatalogAPI ? Color.indigo : Color.secondary)
-                }
-                .accessibilityLabel("API Affiches")
-
-                Button {
                     showingSourceSheet = true
                 } label: {
-                    Image(systemName: "plus.circle.fill")
+                    Image(systemName: "plus")
                 }
                 .accessibilityLabel("Ajouter une source")
+
+                Menu {
+                    Button {
+                        showingDebridSheet = true
+                    } label: {
+                        Label(
+                            viewModel.shouldUseDebrid
+                                ? "Débrideur (\(viewModel.debridConfig.activeProvider.displayName))"
+                                : "Débrideur",
+                            systemImage: viewModel.shouldUseDebrid
+                                ? "bolt.shield.fill"
+                                : "antenna.radiowaves.left.and.right"
+                        )
+                    }
+
+                    Button {
+                        showingMediaAPISheet = true
+                    } label: {
+                        Label(
+                            viewModel.hasConfiguredCatalogAPI ? "API Affiches (active)" : "API Affiches",
+                            systemImage: viewModel.hasConfiguredCatalogAPI ? "sparkles.tv.fill" : "sparkles.tv"
+                        )
+                    }
+
+                    if !viewModel.catalogGroups.isEmpty {
+                        Divider()
+
+                        Button {
+                            saveTargetNode = nil
+                            showingSaveToFolderSheet = true
+                        } label: {
+                            Label("Enregistrer dans mes dossiers", systemImage: "bookmark.fill")
+                        }
+
+                        Button {
+                            Task { await viewModel.refreshAllCatalogMetadata(clearExistingCache: true) }
+                        } label: {
+                            Label("Recharger les affiches", systemImage: "arrow.clockwise")
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            viewModel.clearActiveManifest()
+                        } label: {
+                            Label("Fermer ce catalogue", systemImage: "xmark.circle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("Options médias")
             }
         }
         .sheet(isPresented: $showingSourceSheet) {
@@ -132,13 +168,13 @@ struct TorrentToolView: View {
             Picker("Navigation", selection: $viewModel.selectedSection) {
                 ForEach(TorrentToolSection.allCases) { section in
                     if section == .downloads && viewModel.activeDownloadCount > 0 {
-                        Text("Téléchargements (\(viewModel.activeDownloadCount))")
+                        Text("Activité (\(viewModel.activeDownloadCount))")
                             .tag(section)
                     } else if section == .tree {
                         Text("Dossiers")
                             .tag(section)
                     } else if section == .downloads {
-                        Text("Téléchargements")
+                        Text("Activité")
                             .tag(section)
                     } else {
                         Text(section.rawValue)
@@ -311,34 +347,23 @@ struct TorrentToolView: View {
                 }
                 .buttonStyle(TactileScaleButtonStyle())
 
-                HStack(spacing: 10) {
+                if !viewModel.hasActiveDebridKey {
                     Button {
                         showingDebridSheet = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack {
                             Image(systemName: "bolt.shield.fill")
-                            Text(viewModel.hasActiveDebridKey ? viewModel.debridConfig.activeProvider.displayName : "Ajouter Débrideur")
-                                .lineLimit(1)
+                                .foregroundStyle(.secondary)
+                            Text("Configurer un débrideur (optionnel)")
+                                .fontWeight(.medium)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(TactileScaleButtonStyle())
-
-                    Button {
-                        showingMediaAPISheet = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles.tv.fill")
-                            Text(viewModel.hasConfiguredCatalogAPI ? "API active" : "API Affiches")
-                                .lineLimit(1)
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(15)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .foregroundStyle(.primary)
                     }
                     .buttonStyle(TactileScaleButtonStyle())
                 }
@@ -469,19 +494,6 @@ struct TorrentToolView: View {
 
             Spacer()
 
-            Button {
-                saveTargetNode = nil
-                showingSaveToFolderSheet = true
-            } label: {
-                Image(systemName: "bookmark.fill")
-                    .font(.caption.weight(.semibold))
-                    .padding(8)
-                    .background(Color.purple.opacity(0.14), in: Circle())
-                    .foregroundStyle(Color.purple)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Enregistrer dans un dossier")
-
             Menu {
                 Button {
                     showingSourceSheet = true
@@ -567,6 +579,7 @@ struct TorrentToolView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 2)
             }
         }
     }

@@ -13,6 +13,7 @@ struct FTPView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showLocalUploadSheet = false
     @State private var showLogsSheet = false
+    @State private var showNetworkProbe = false
     @State private var showAdvancedOptions = false
     @State private var revealPassword = false
     @State private var showNewFolderAlert = false
@@ -161,15 +162,31 @@ struct FTPView: View {
                             .accessibilityLabel("Plus d'options")
                         }
                     } else {
-                        Button {
-                            AppHaptics.selection()
-                            showLogsSheet = true
+                        Menu {
+                            Button {
+                                AppHaptics.selection()
+                                showNetworkProbe = true
+                            } label: {
+                                Label("Testeur IP & Port", systemImage: "network")
+                            }
+                            Button {
+                                AppHaptics.selection()
+                                showLogsSheet = true
+                            } label: {
+                                Label("Journal FTP", systemImage: "terminal")
+                            }
                         } label: {
-                            Image(systemName: "terminal")
+                            Image(systemName: "ellipsis.circle")
                         }
-                        .accessibilityLabel("Journal FTP")
+                        .accessibilityLabel("Outils réseau et journal")
                     }
                 }
+            }
+            .navigationDestination(isPresented: $showNetworkProbe) {
+                NetworkProbeView(
+                    initialHost: viewModel.host,
+                    initialPort: viewModel.portText
+                )
             }
             .onAppear {
                 viewModel.refreshNetworkStatus()
@@ -336,57 +353,121 @@ struct FTPView: View {
 
     private var disconnectedConnectForm: some View {
         Form {
-            Section("Réseau local") {
-                HStack(spacing: 10) {
-                    LivePulseBeacon(
-                        color: localNetworkManager.authState == .denied
-                            ? .red
-                            : (viewModel.networkSnapshot.wifiIPv4 == nil ? .orange : .green),
-                        isPulsing: localNetworkManager.authState == .checking,
-                        dotSize: 8
-                    )
-                    Text(viewModel.networkSnapshot.statusSummary)
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    NavigationLink("Tester") {
-                        NetworkProbeView(
-                            initialHost: viewModel.host,
-                            initialPort: viewModel.portText
-                        )
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-
-                if localNetworkManager.authState == .denied {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text("Permission Réseau local désactivée sur l'iPhone.")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                        Spacer()
-                        Button("Réglages") {
-                            AppHaptics.selection()
-                            viewModel.openIPhoneSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .controlSize(.mini)
-                    }
-                } else if localNetworkManager.authState != .granted {
-                    HStack(spacing: 10) {
-                        Image(systemName: "wifi.circle.fill")
-                            .foregroundStyle(Color.accentColor)
-                        Text("Autoriser l'accès au réseau local Wi-Fi")
-                            .font(.caption.weight(.medium))
-                        Spacer()
-                        Button(localNetworkManager.authState == .checking ? "Demande..." : "Autoriser") {
+            if !viewModel.savedProfiles.isEmpty {
+                Section("Serveurs favoris") {
+                    ForEach(viewModel.savedProfiles) { profile in
+                        Button {
                             AppHaptics.medium()
-                            viewModel.requestWiFiPermission()
+                            viewModel.connect(with: profile)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.accentColor.opacity(0.14))
+                                        .frame(width: 40, height: 40)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.75)
+                                        .frame(width: 40, height: 40)
+                                    Image(systemName: "server.rack")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(profile.displayTitle)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if profile.forceControlHostForPassive {
+                                            Text("NAT")
+                                                .font(.caption2.weight(.bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.16))
+                                                .foregroundStyle(.orange)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text(profile.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(localNetworkManager.authState == .checking)
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing) {
+                            Button("Supprimer", role: .destructive) {
+                                viewModel.deleteSavedProfile(profile)
+                            }
+                        }
+                        .contextMenu {
+                            Button("Connecter") { viewModel.connect(with: profile) }
+                            Button("Charger dans le formulaire") { viewModel.applyProfileToForm(profile) }
+                            Button("Supprimer", role: .destructive) { viewModel.deleteSavedProfile(profile) }
+                        }
+                    }
+                }
+            }
+
+            if localNetworkManager.authState != .granted || viewModel.networkSnapshot.wifiIPv4 == nil {
+                Section("Réseau local") {
+                    HStack(spacing: 10) {
+                        LivePulseBeacon(
+                            color: localNetworkManager.authState == .denied
+                                ? .red
+                                : (viewModel.networkSnapshot.wifiIPv4 == nil ? .orange : .green),
+                            isPulsing: localNetworkManager.authState == .checking,
+                            dotSize: 8
+                        )
+                        Text(viewModel.networkSnapshot.statusSummary)
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        NavigationLink("Tester") {
+                            NetworkProbeView(
+                                initialHost: viewModel.host,
+                                initialPort: viewModel.portText
+                            )
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+
+                    if localNetworkManager.authState == .denied {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text("Permission Réseau local désactivée sur l'iPhone.")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button("Réglages") {
+                                AppHaptics.selection()
+                                viewModel.openIPhoneSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.mini)
+                        }
+                    } else if localNetworkManager.authState != .granted {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wifi.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                            Text("Autoriser l'accès au réseau local Wi-Fi")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Button(localNetworkManager.authState == .checking ? "Demande..." : "Autoriser") {
+                                AppHaptics.medium()
+                                viewModel.requestWiFiPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(localNetworkManager.authState == .checking)
+                        }
                     }
                 }
             }
@@ -493,68 +574,6 @@ struct FTPView: View {
                     }
                 }
                 .disabled(viewModel.connectionState.isBusy)
-            }
-
-            if !viewModel.savedProfiles.isEmpty {
-                Section("Serveurs favoris") {
-                    ForEach(viewModel.savedProfiles) { profile in
-                        Button {
-                            AppHaptics.medium()
-                            viewModel.connect(with: profile)
-                        } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.accentColor.opacity(0.14))
-                                        .frame(width: 40, height: 40)
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.75)
-                                        .frame(width: 40, height: 40)
-                                    Image(systemName: "server.rack")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(profile.displayTitle)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if profile.forceControlHostForPassive {
-                                            Text("NAT")
-                                                .font(.caption2.weight(.bold))
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.orange.opacity(0.16))
-                                                .foregroundStyle(.orange)
-                                                .clipShape(Capsule())
-                                        }
-                                    }
-                                    Text(profile.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing) {
-                            Button("Supprimer", role: .destructive) {
-                                viewModel.deleteSavedProfile(profile)
-                            }
-                        }
-                        .contextMenu {
-                            Button("Connecter") { viewModel.connect(with: profile) }
-                            Button("Charger dans le formulaire") { viewModel.applyProfileToForm(profile) }
-                            Button("Supprimer", role: .destructive) { viewModel.deleteSavedProfile(profile) }
-                        }
-                    }
-                }
             }
         }
         .scrollDismissesKeyboard(.interactively)

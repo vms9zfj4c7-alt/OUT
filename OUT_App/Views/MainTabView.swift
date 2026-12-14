@@ -10,15 +10,13 @@ struct MainTabView: View {
     @ObservedObject var cantineViewModel: CantineViewModel
     @ObservedObject var torrentViewModel: TorrentViewModel
     @ObservedObject var salonViewModel: SalonViewModel
-    @AppStorage("out_selected_tab_v1") private var selectedTabRaw: Int = OUTTab.ftp.rawValue
+    @AppStorage("out_selected_tab_v2") private var selectedTabRaw: Int = OUTTab.tools.rawValue
     @FocusState private var isSearchFocused: Bool
-    @State private var openCalendarRequested = false
-    @State private var openTorrentRequested = false
     @State private var openSalonRequested = false
 
     private var selectedTabBinding: Binding<OUTTab> {
         Binding(
-            get: { OUTTab(rawValue: selectedTabRaw) ?? .ftp },
+            get: { OUTTab(rawValue: selectedTabRaw) ?? .tools },
             set: { selectedTabRaw = $0.rawValue }
         )
     }
@@ -34,8 +32,6 @@ struct MainTabView: View {
                 cantineViewModel: cantineViewModel,
                 torrentViewModel: torrentViewModel,
                 salonViewModel: salonViewModel,
-                openCalendarRequested: $openCalendarRequested,
-                openTorrentRequested: $openTorrentRequested,
                 openSalonRequested: $openSalonRequested,
                 onOpenTab: switchTab(to:)
             )
@@ -49,9 +45,43 @@ struct MainTabView: View {
                 )
             )
             .tabItem {
-                Label("Outils", systemImage: "square.grid.2x2.fill")
+                Label("Accueil", systemImage: "house.fill")
             }
             .tag(OUTTab.tools)
+
+            NavigationStack {
+                CalendarToolView(viewModel: calendarViewModel, isRootTab: true)
+            }
+            .modifier(
+                OUTBottomDockModifier(
+                    tab: .calendar,
+                    ftpViewModel: ftpViewModel,
+                    localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
+                    onOpenTab: switchTab(to:)
+                )
+            )
+            .tabItem {
+                Label("Agenda", systemImage: "calendar")
+            }
+            .tag(OUTTab.calendar)
+
+            NavigationStack {
+                TorrentToolView(viewModel: torrentViewModel)
+            }
+            .modifier(
+                OUTBottomDockModifier(
+                    tab: .media,
+                    ftpViewModel: ftpViewModel,
+                    localFilesViewModel: localFilesViewModel,
+                    isSearchFocused: $isSearchFocused,
+                    onOpenTab: switchTab(to:)
+                )
+            )
+            .tabItem {
+                Label("Médias", systemImage: "play.rectangle.on.rectangle.fill")
+            }
+            .tag(OUTTab.media)
 
             FTPView(
                 viewModel: ftpViewModel,
@@ -96,14 +126,12 @@ struct MainTabView: View {
         .onOpenURL { url in
             let scheme = url.scheme?.lowercased()
             if scheme == "magnet" {
-                switchTab(to: .tools)
-                openTorrentRequested = true
+                switchTab(to: .media)
                 Task { await torrentViewModel.loadFromUserInput(url.absoluteString) }
                 return
             }
             if url.isFileURL && ["torrent", "txt", "json", "m3u", "dat"].contains(url.pathExtension.lowercased()) {
-                switchTab(to: .tools)
-                openTorrentRequested = true
+                switchTab(to: .media)
                 Task { await torrentViewModel.importFile(at: url) }
                 return
             }
@@ -116,11 +144,9 @@ struct MainTabView: View {
             case "tools":
                 switchTab(to: .tools)
             case "calendar":
-                switchTab(to: .tools)
-                openCalendarRequested = true
+                switchTab(to: .calendar)
             case "torrent":
-                switchTab(to: .tools)
-                openTorrentRequested = true
+                switchTab(to: .media)
             case "salon":
                 switchTab(to: .tools)
                 openSalonRequested = true
@@ -147,7 +173,7 @@ struct MainTabView: View {
     }
 
     private var selectedTab: OUTTab {
-        OUTTab(rawValue: selectedTabRaw) ?? .ftp
+        OUTTab(rawValue: selectedTabRaw) ?? .tools
     }
 }
 

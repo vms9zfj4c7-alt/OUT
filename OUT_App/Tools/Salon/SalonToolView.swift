@@ -5,41 +5,30 @@ import UniformTypeIdentifiers
 struct SalonToolView: View {
     @ObservedObject var viewModel: SalonViewModel
 
+    @State private var lobbyMode: LobbyMode = .join
     @State private var roomNameInput = ""
     @State private var joinCodeInput = ""
     @State private var selectedComposerTab: ComposerTab = .text
-    @State private var textTitleInput = ""
-    @State private var textBodyInput = ""
-    @State private var codeTitleInput = ""
-    @State private var codeLanguage = "swift"
-    @State private var codeBodyInput = ""
 
+    @State private var showComposerSheet = false
+    @State private var showMembersExpanded = false
     @State private var showConfigSheet = false
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
     @State private var showVaultPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
-    enum ComposerTab: String, CaseIterable, Identifiable {
-        case text = "Texte"
-        case code = "Code"
-        case file = "Fichier"
+    enum LobbyMode: String, CaseIterable, Identifiable {
+        case join = "Rejoindre"
+        case create = "Créer"
         var id: String { rawValue }
     }
 
-    private let codeLanguages = [
-        ("texte", "Brut"),
-        ("swift", "Swift"),
-        ("javascript", "JavaScript"),
-        ("typescript", "TypeScript"),
-        ("python", "Python"),
-        ("html", "HTML"),
-        ("css", "CSS"),
-        ("json", "JSON"),
-        ("bash", "Shell / Bash"),
-        ("sql", "SQL"),
-        ("c", "C / C++")
-    ]
+    enum ComposerTab: String, CaseIterable, Identifiable {
+        case text = "Texte"
+        case code = "Code"
+        var id: String { rawValue }
+    }
 
     var body: some View {
         Group {
@@ -55,17 +44,108 @@ struct SalonToolView: View {
         .navigationTitle("Salon")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    AppHaptics.selection()
-                    showConfigSheet = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(viewModel.isConfigured ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(viewModel.isConfigured ? "Firebase" : "Configurer")
-                            .font(.caption.weight(.semibold))
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if case .activeRoom(let code) = viewModel.viewPhase {
+                    Menu {
+                        Button {
+                            selectedComposerTab = .text
+                            showComposerSheet = true
+                        } label: {
+                            Label("Écrire un texte", systemImage: "text.alignleft")
+                        }
+
+                        Button {
+                            selectedComposerTab = .code
+                            showComposerSheet = true
+                        } label: {
+                            Label("Partager du code", systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+
+                        Divider()
+
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            Label("Envoyer un fichier", systemImage: "doc")
+                        }
+
+                        Button {
+                            showPhotosPicker = true
+                        } label: {
+                            Label("Envoyer photo / vidéo", systemImage: "photo.on.rectangle")
+                        }
+
+                        Button {
+                            showVaultPicker = true
+                        } label: {
+                            Label("Depuis Coffre OUT", systemImage: "folder")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .accessibilityLabel("Partager dans le salon")
+                    }
+
+                    Menu {
+                        Button {
+                            viewModel.copyText(code, label: "Code \(code) copié.")
+                        } label: {
+                            Label("Copier le code (\(code))", systemImage: "doc.on.doc")
+                        }
+
+                        if viewModel.config?.normalizedWebAppBaseURL != nil {
+                            Button {
+                                viewModel.copyInviteLink(for: code)
+                            } label: {
+                                Label("Copier le lien web", systemImage: "link")
+                            }
+                        }
+
+                        if !viewModel.cachedItems.isEmpty {
+                            Button {
+                                viewModel.clearCurrentRoomCache()
+                            } label: {
+                                Label("Vider le cache local", systemImage: "internaldrive")
+                            }
+                        }
+
+                        Button {
+                            AppHaptics.selection()
+                            showConfigSheet = true
+                        } label: {
+                            Label("Configuration Firebase", systemImage: "gearshape")
+                        }
+
+                        Divider()
+
+                        if viewModel.isHost {
+                            Button(role: .destructive) {
+                                Task { await viewModel.closeAndPurgeRoom() }
+                            } label: {
+                                Label("Fermer le salon", systemImage: "xmark.circle")
+                            }
+                        } else {
+                            Button(role: .destructive) {
+                                Task { await viewModel.leaveRoom() }
+                            } label: {
+                                Label("Quitter le salon", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("Options du salon")
+                    }
+                } else {
+                    Button {
+                        AppHaptics.selection()
+                        showConfigSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(viewModel.isConfigured ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                            Text(viewModel.isConfigured ? "Firebase" : "Configurer")
+                                .font(.caption.weight(.semibold))
+                        }
                     }
                 }
             }
@@ -98,6 +178,13 @@ struct SalonToolView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
+        }
+        .sheet(isPresented: $showComposerSheet) {
+            SalonComposerSheet(
+                viewModel: viewModel,
+                selectedTab: $selectedComposerTab,
+                isPresented: $showComposerSheet
+            )
         }
         .sheet(isPresented: $showConfigSheet) {
             SalonConfigSheet(viewModel: viewModel)
@@ -151,10 +238,8 @@ struct SalonToolView: View {
             if phase == .lobby {
                 roomNameInput = ""
                 joinCodeInput = ""
-                textTitleInput = ""
-                textBodyInput = ""
-                codeTitleInput = ""
-                codeBodyInput = ""
+                showComposerSheet = false
+                showMembersExpanded = false
                 Task { await viewModel.reconcileStaleLobbyCaches() }
             }
         }
@@ -182,44 +267,61 @@ struct SalonToolView: View {
                 }
             }
 
-            Section("Cet appareil") {
-                TextField("Nom affiché dans le salon", text: $viewModel.displayName)
-                    .textInputAutocapitalization(.words)
-            }
+            Section {
+                Picker("Mode", selection: $lobbyMode) {
+                    ForEach(LobbyMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
 
-            Section("Créer un salon") {
-                TextField("Nom du salon (optionnel)", text: $roomNameInput)
-                Button {
-                    AppHaptics.medium()
-                    Task { await viewModel.createRoom(named: roomNameInput) }
-                } label: {
-                    HStack {
-                        Text("Créer un salon")
-                            .fontWeight(.semibold)
-                        Spacer()
-                        if viewModel.isBusy {
-                            ProgressView()
+                if lobbyMode == .join {
+                    TextField("Code à 6 caractères (ex. A7K9P2)", text: $joinCodeInput)
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .onChange(of: joinCodeInput) { val in
+                            let norm = SalonViewModel.normalizeRoomCode(val)
+                            if norm != val { joinCodeInput = norm }
+                        }
+
+                    Button {
+                        AppHaptics.medium()
+                        Task { await viewModel.joinRoom(rawCode: joinCodeInput) }
+                    } label: {
+                        HStack {
+                            Text("Demander l'accès")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if viewModel.isBusy { ProgressView() }
                         }
                     }
+                    .disabled(viewModel.isBusy || joinCodeInput.count < 6)
+                } else {
+                    TextField("Nom du salon (optionnel)", text: $roomNameInput)
+
+                    Button {
+                        AppHaptics.medium()
+                        Task { await viewModel.createRoom(named: roomNameInput) }
+                    } label: {
+                        HStack {
+                            Text("Créer un salon")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if viewModel.isBusy { ProgressView() }
+                        }
+                    }
+                    .disabled(viewModel.isBusy)
                 }
-                .disabled(viewModel.isBusy)
+            } footer: {
+                Text(lobbyMode == .join
+                     ? "Saisissez le code affiché sur l'appareil hôte pour demander l'accès."
+                     : "Les partages restent disponibles pendant la session puis sont purgés à la fermeture.")
             }
 
-            Section("Rejoindre avec un code") {
-                TextField("Code à 6 caractères (ex. A7K9P2)", text: $joinCodeInput)
-                    .font(.system(.title3, design: .monospaced).weight(.semibold))
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .onChange(of: joinCodeInput) { val in
-                        let norm = SalonViewModel.normalizeRoomCode(val)
-                        if norm != val { joinCodeInput = norm }
-                    }
-
-                Button("Demander l'accès") {
-                    AppHaptics.medium()
-                    Task { await viewModel.joinRoom(rawCode: joinCodeInput) }
-                }
-                .disabled(viewModel.isBusy || joinCodeInput.count < 6)
+            Section("Identité") {
+                TextField("Nom affiché", text: $viewModel.displayName)
+                    .textInputAutocapitalization(.words)
             }
 
             if !viewModel.archiveItems.isEmpty {
@@ -293,68 +395,93 @@ struct SalonToolView: View {
 
     private func activeRoomView(code: String) -> some View {
         List {
-            // En-tête salon & code
+            // En-tête compact du salon
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(viewModel.activeRoom?.name ?? "Salon")
                                 .font(.headline)
-                            Text(viewModel.isHost ? "Vous êtes l'hôte" : "Participant validé")
+                            Text("\(viewModel.isHost ? "Hôte" : "Participant") · \(viewModel.approvedMembers.count) appareil\(viewModel.approvedMembers.count > 1 ? "s" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+
                         Spacer()
-                        Text(code)
-                            .font(.system(.title3, design: .monospaced).weight(.bold))
-                            .tracking(3)
-                            .padding(.horizontal, 12)
+
+                        Button {
+                            AppHaptics.selection()
+                            viewModel.copyText(code, label: "Code \(code) copié.")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(code)
+                                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                                    .tracking(2)
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption2)
+                            }
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+
+                        Menu {
+                            Button {
+                                selectedComposerTab = .text
+                                showComposerSheet = true
+                            } label: {
+                                Label("Texte", systemImage: "text.alignleft")
+                            }
+                            Button {
+                                selectedComposerTab = .code
+                                showComposerSheet = true
+                            } label: {
+                                Label("Code", systemImage: "chevron.left.forwardslash.chevron.right")
+                            }
+                            Divider()
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Fichier", systemImage: "doc")
+                            }
+                            Button {
+                                showPhotosPicker = true
+                            } label: {
+                                Label("Photo / Vidéo", systemImage: "photo.on.rectangle")
+                            }
+                            Button {
+                                showVaultPicker = true
+                            } label: {
+                                Label("Coffre OUT", systemImage: "folder")
+                            }
+                        } label: {
+                            Label("Partager", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
                     }
 
-                    HStack(spacing: 8) {
-                        Button("Copier code") {
-                            viewModel.copyText(code, label: "Code \(code) copié.")
+                    if let uploadText = viewModel.uploadProgressText {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: viewModel.uploadProgressFraction)
+                            Text(uploadText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        if viewModel.config?.normalizedWebAppBaseURL != nil {
-                            Button("Lien web") {
-                                viewModel.copyInviteLink(for: code)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Spacer()
-
-                        if viewModel.isHost {
-                            Button("Fermer le salon", role: .destructive) {
-                                Task { await viewModel.closeAndPurgeRoom() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                            .controlSize(.small)
-                        } else {
-                            Button("Quitter", role: .destructive) {
-                                Task { await viewModel.leaveRoom() }
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.red)
-                            .controlSize(.small)
-                        }
+                        .padding(.top, 2)
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
             }
 
             // Demandes en attente pour l'hôte
             if viewModel.isHost && !viewModel.pendingMembers.isEmpty {
                 Section("Demandes d'accès (\(viewModel.pendingMembers.count))") {
                     ForEach(viewModel.pendingMembers) { reqMember in
-                        HStack {
+                        HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(reqMember.displayName)
                                     .font(.subheadline.weight(.semibold))
@@ -369,6 +496,7 @@ struct SalonToolView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .fixedSize()
 
                             Button("Refuser", role: .destructive) {
                                 AppHaptics.warning()
@@ -376,167 +504,29 @@ struct SalonToolView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .fixedSize()
                         }
                     }
                 }
             }
 
-            // Appareils connectés
-            Section("Appareils connectés (\(viewModel.approvedMembers.count))") {
-                ForEach(viewModel.approvedMembers) { member in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(viewModel.isMemberOnline(member) ? Color.green : Color.secondary)
-                            .frame(width: 8, height: 8)
-
-                        Text(member.displayName)
-                            .font(.subheadline)
-
-                        if member.uid == viewModel.authUID {
-                            Text("vous")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        if member.role == .host {
-                            Text("hôte")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        }
-                        Spacer()
-
-                        if viewModel.isHost && member.uid != viewModel.authUID {
-                            Button("Retirer") {
-                                Task { await viewModel.rejectMember(member) }
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.red)
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-
-            // Zone d'envoi Texte / Code / Fichier
-            Section("Partager dans le salon") {
-                Picker("Type", selection: $selectedComposerTab) {
-                    ForEach(ComposerTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                switch selectedComposerTab {
-                case .text:
-                    TextField("Titre (optionnel)", text: $textTitleInput)
-                    TextEditor(text: $textBodyInput)
-                        .frame(minHeight: 100, maxHeight: 180)
-                        .font(.body)
-                    Button {
-                        AppHaptics.medium()
-                        Task {
-                            let ok = await viewModel.sendTextOrCode(
-                                kind: .text,
-                                title: textTitleInput,
-                                language: "texte",
-                                body: textBodyInput
-                            )
-                            if ok {
-                                textTitleInput = ""
-                                textBodyInput = ""
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Text("Envoyer le texte")
-                                .fontWeight(.semibold)
-                            Spacer()
-                            if viewModel.isBusy { ProgressView() }
-                        }
-                    }
-                    .disabled(viewModel.isBusy || textBodyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                case .code:
-                    TextField("Nom du fichier / titre (ex. script.py)", text: $codeTitleInput)
-                    Picker("Langage", selection: $codeLanguage) {
-                        ForEach(codeLanguages, id: \.0) { item in
-                            Text(item.1).tag(item.0)
-                        }
-                    }
-                    TextEditor(text: $codeBodyInput)
-                        .frame(minHeight: 130, maxHeight: 220)
-                        .font(.system(.footnote, design: .monospaced))
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button {
-                        AppHaptics.medium()
-                        Task {
-                            let ok = await viewModel.sendTextOrCode(
-                                kind: .code,
-                                title: codeTitleInput,
-                                language: codeLanguage,
-                                body: codeBodyInput
-                            )
-                            if ok {
-                                codeTitleInput = ""
-                                codeBodyInput = ""
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Text("Envoyer le code")
-                                .fontWeight(.semibold)
-                            Spacer()
-                            if viewModel.isBusy { ProgressView() }
-                        }
-                    }
-                    .disabled(viewModel.isBusy || codeBodyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                case .file:
-                    VStack(alignment: .leading, spacing: 10) {
-                        Button("Choisir depuis Fichiers iPhone") {
-                            showFileImporter = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Button("Choisir une Photo ou Vidéo") {
-                            showPhotosPicker = true
-                        }
-                        .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Button("Choisir depuis Coffre local OUT") {
-                            showVaultPicker = true
-                        }
-                        .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if let uploadText = viewModel.uploadProgressText {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ProgressView(value: viewModel.uploadProgressFraction)
-                                Text(uploadText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 4)
-                        } else {
-                            Text("20 Mo max par fichier · Stockage éphémère sur Firebase pendant le salon, puis tout le cache est vidé lorsque tout le monde quitte.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-
-            // Flux partagé & Cache local
+            // Flux partagé en premier
             Section {
                 if viewModel.feedEntries.isEmpty {
-                    Text("Aucun partage pour le moment.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Aucun partage pour le moment.")
+                            .font(.subheadline.weight(.medium))
+                        Text("Utilisez + ou Partager pour envoyer un texte, du code ou un fichier (20 Mo max).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Partager un contenu") {
+                            selectedComposerTab = .text
+                            showComposerSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     ForEach(viewModel.feedEntries) { entry in
                         feedEntryCard(entry)
@@ -544,7 +534,7 @@ struct SalonToolView: View {
                 }
             } header: {
                 HStack {
-                    Text("Partages et cache local")
+                    Text("Partages")
                     Spacer()
                     if !viewModel.cachedItems.isEmpty {
                         Button("Vider le cache") {
@@ -556,6 +546,48 @@ struct SalonToolView: View {
                     }
                 }
             }
+
+            // Appareils connectés (repliés par défaut)
+            Section {
+                DisclosureGroup(
+                    "Appareils connectés (\(viewModel.approvedMembers.count))",
+                    isExpanded: $showMembersExpanded
+                ) {
+                    ForEach(viewModel.approvedMembers) { member in
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(viewModel.isMemberOnline(member) ? Color.green : Color.secondary)
+                                .frame(width: 8, height: 8)
+
+                            Text(member.displayName)
+                                .font(.subheadline)
+
+                            if member.uid == viewModel.authUID {
+                                Text("vous")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if member.role == .host {
+                                Text("hôte")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            }
+                            Spacer()
+
+                            if viewModel.isHost && member.uid != viewModel.authUID {
+                                Button("Retirer") {
+                                    Task { await viewModel.rejectMember(member) }
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.red)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
         }
         .listStyle(.insetGrouped)
     }
@@ -564,6 +596,13 @@ struct SalonToolView: View {
 
     @ViewBuilder
     private func feedEntryCard(_ entry: SalonFeedEntry) -> some View {
+        let cachedURL = entry.kind == .file ? viewModel.cachedFileURL(for: entry) : nil
+        let entryFileName = entry.fileName.isEmpty ? entry.title : entry.fileName
+        let isPlayableVideo = cachedURL != nil && viewModel.canPlayInVideoPlayer(fileName: entryFileName)
+        let canPurgeServer = entry.serverTransfer.map { viewModel.isHost || $0.senderUid == viewModel.authUID } ?? false
+        let canSaveVault = entry.cachedItem != nil || !entry.textBody.isEmpty
+        let hasSecondaryMenu = isPlayableVideo || canSaveVault || canPurgeServer || entry.cachedItem != nil
+
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -596,7 +635,7 @@ struct SalonToolView: View {
                 .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
                 HStack {
-                    Text(entry.fileName.isEmpty ? entry.title : entry.fileName)
+                    Text(entryFileName)
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     Spacer()
@@ -614,56 +653,73 @@ struct SalonToolView: View {
                     .foregroundStyle(.orange)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+            if entry.kind == .text || entry.kind == .code || cachedURL != nil || hasSecondaryMenu {
+                HStack(spacing: 10) {
                     if entry.kind == .text || entry.kind == .code {
                         Button("Copier") {
                             viewModel.copyText(entry.textBody)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                    }
-
-                    if entry.kind == .file,
-                       let fileURL = viewModel.cachedFileURL(for: entry) {
-                        if viewModel.canPlayInVideoPlayer(fileName: entry.fileName.isEmpty ? entry.title : entry.fileName) {
-                            Button("Lire la vidéo") {
+                        .fixedSize()
+                    } else if let fileURL = cachedURL {
+                        if isPlayableVideo {
+                            Button("Lire") {
                                 viewModel.openVideoFromEntry(entry)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .fixedSize()
+                        } else {
+                            ShareLink(item: fileURL) {
+                                Text("Partager")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .fixedSize()
                         }
-
-                        ShareLink(item: fileURL) {
-                            Text("Partager")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
 
-                    if entry.cachedItem != nil || !entry.textBody.isEmpty {
-                        Button("Enregistrer dans OUT") {
-                            viewModel.saveToLocalVault(entry)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                    Spacer()
 
-                    if let srv = entry.serverTransfer,
-                       (viewModel.isHost || srv.senderUid == viewModel.authUID) {
-                        Button("Purger serveur", role: .destructive) {
-                            Task { await viewModel.purgeServerEntry(entry) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                    if hasSecondaryMenu {
+                        Menu {
+                            if let fileURL = cachedURL, isPlayableVideo {
+                                ShareLink(item: fileURL) {
+                                    Label("Partager le fichier", systemImage: "square.and.arrow.up")
+                                }
+                            }
 
-                    if entry.cachedItem != nil {
-                        Button("Retirer cache") {
-                            viewModel.deleteCachedEntry(roomCode: entry.roomCode, transferId: entry.transferId)
+                            if canSaveVault {
+                                Button {
+                                    viewModel.saveToLocalVault(entry)
+                                } label: {
+                                    Label("Enregistrer dans OUT", systemImage: "folder.badge.plus")
+                                }
+                            }
+
+                            if canPurgeServer {
+                                Button(role: .destructive) {
+                                    Task { await viewModel.purgeServerEntry(entry) }
+                                } label: {
+                                    Label("Purger du serveur", systemImage: "trash")
+                                }
+                            }
+
+                            if entry.cachedItem != nil {
+                                Button {
+                                    viewModel.deleteCachedEntry(roomCode: entry.roomCode, transferId: entry.transferId)
+                                } label: {
+                                    Label("Retirer du cache", systemImage: "xmark.circle")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 28)
+                                .accessibilityLabel("Plus d'actions")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
             }
@@ -673,6 +729,10 @@ struct SalonToolView: View {
 
     @ViewBuilder
     private func archiveRow(_ cached: SalonCachedItem) -> some View {
+        let cachedURL = viewModel.cachedFileURL(for: cached)
+        let cachedFileName = cached.fileName.isEmpty ? cached.title : cached.fileName
+        let isPlayableVideo = cachedURL != nil && viewModel.canPlayInVideoPlayer(fileName: cachedFileName)
+
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(cached.title.isEmpty ? cached.fileName : cached.title)
@@ -695,33 +755,52 @@ struct SalonToolView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                } else if let url = viewModel.cachedFileURL(for: cached) {
-                    if viewModel.canPlayInVideoPlayer(fileName: cached.fileName.isEmpty ? cached.title : cached.fileName) {
-                        Button("Lire vidéo") {
+                    .fixedSize()
+                } else if let url = cachedURL {
+                    if isPlayableVideo {
+                        Button("Lire") {
                             viewModel.openVideoFromArchive(cached)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
+                        .fixedSize()
+                    } else {
+                        ShareLink(item: url) {
+                            Text("Partager")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
                     }
-                    ShareLink(item: url) {
-                        Text("Partager")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
-
-                Button("Enregistrer dans OUT") {
-                    viewModel.saveCachedItemToLocalVault(cached)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
 
                 Spacer()
 
-                Button("Supprimer", role: .destructive) {
-                    viewModel.deleteCachedEntry(roomCode: cached.roomCode, transferId: cached.transferId)
+                Menu {
+                    if let url = cachedURL, isPlayableVideo {
+                        ShareLink(item: url) {
+                            Label("Partager le fichier", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button {
+                        viewModel.saveCachedItemToLocalVault(cached)
+                    } label: {
+                        Label("Enregistrer dans OUT", systemImage: "folder.badge.plus")
+                    }
+
+                    Button(role: .destructive) {
+                        viewModel.deleteCachedEntry(roomCode: cached.roomCode, transferId: cached.transferId)
+                    } label: {
+                        Label("Supprimer du cache", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 24)
+                        .accessibilityLabel("Actions sur l'archive")
                 }
-                .font(.caption)
             }
         }
         .padding(.vertical, 3)
@@ -767,6 +846,113 @@ struct SalonToolView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Color(.tertiarySystemFill), in: Capsule())
+        }
+    }
+}
+
+// MARK: - Modale de composition Texte / Code
+
+private struct SalonComposerSheet: View {
+    @ObservedObject var viewModel: SalonViewModel
+    @Binding var selectedTab: SalonToolView.ComposerTab
+    @Binding var isPresented: Bool
+
+    @State private var textTitleInput = ""
+    @State private var textBodyInput = ""
+    @State private var codeTitleInput = ""
+    @State private var codeLanguage = "swift"
+    @State private var codeBodyInput = ""
+
+    private let codeLanguages = [
+        ("texte", "Brut"),
+        ("swift", "Swift"),
+        ("javascript", "JavaScript"),
+        ("typescript", "TypeScript"),
+        ("python", "Python"),
+        ("html", "HTML"),
+        ("css", "CSS"),
+        ("json", "JSON"),
+        ("bash", "Shell / Bash"),
+        ("sql", "SQL"),
+        ("c", "C / C++")
+    ]
+
+    private var canSend: Bool {
+        let body = selectedTab == .text ? textBodyInput : codeBodyInput
+        return !viewModel.isBusy && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Type", selection: $selectedTab) {
+                        ForEach(SalonToolView.ComposerTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if selectedTab == .text {
+                    Section("Texte") {
+                        TextField("Titre (optionnel)", text: $textTitleInput)
+                        TextEditor(text: $textBodyInput)
+                            .frame(minHeight: 160, maxHeight: 280)
+                            .font(.body)
+                    }
+                } else {
+                    Section("Code") {
+                        TextField("Nom du fichier / titre (ex. script.py)", text: $codeTitleInput)
+                        Picker("Langage", selection: $codeLanguage) {
+                            ForEach(codeLanguages, id: \.0) { item in
+                                Text(item.1).tag(item.0)
+                            }
+                        }
+                        TextEditor(text: $codeBodyInput)
+                            .frame(minHeight: 180, maxHeight: 300)
+                            .font(.system(.footnote, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                }
+            }
+            .navigationTitle("Partager")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") {
+                        isPresented = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Envoyer") {
+                        AppHaptics.medium()
+                        Task {
+                            let ok: Bool
+                            if selectedTab == .text {
+                                ok = await viewModel.sendTextOrCode(
+                                    kind: .text,
+                                    title: textTitleInput,
+                                    language: "texte",
+                                    body: textBodyInput
+                                )
+                            } else {
+                                ok = await viewModel.sendTextOrCode(
+                                    kind: .code,
+                                    title: codeTitleInput,
+                                    language: codeLanguage,
+                                    body: codeBodyInput
+                                )
+                            }
+                            if ok {
+                                isPresented = false
+                            }
+                        }
+                    }
+                    .disabled(!canSend)
+                }
+            }
         }
     }
 }

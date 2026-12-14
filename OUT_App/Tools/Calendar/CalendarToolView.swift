@@ -3,6 +3,7 @@ import SwiftUI
 /// Vue principale de l'outil Calendrier & Services (Pronote, MBN, iCal, EventKit iPhone).
 struct CalendarToolView: View {
     @ObservedObject var viewModel: CalendarViewModel
+    var isRootTab: Bool = false
 
     @State private var showServicesSheet = false
     @State private var showEventEditor = false
@@ -28,8 +29,8 @@ struct CalendarToolView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("Calendrier")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(isRootTab ? "Agenda" : "Calendrier")
+        .navigationBarTitleDisplayMode(isRootTab ? .large : .inline)
         .searchable(text: $viewModel.searchText, prompt: "Cours, salle, service, événement...")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -792,6 +793,7 @@ private struct CalendarTimeRangeCheckerSheet: View {
                                 applyHourPreset(startH: 8, startM: 0, endH: 12, endM: 0, dayOffset: 1)
                             }
                         }
+                        .padding(.horizontal, 2)
                         .padding(.vertical, 2)
                     }
                 }
