@@ -65,6 +65,7 @@ enum TorrentBencodeParser {
         let totalLength: Int64
         let files: [BitTorrentFileSpan]
         let trackers: [String]
+        let isPrivate: Bool
     }
 
     static func decodePrefix(_ bytes: [UInt8]) throws -> (node: BencodeNode, nextOffset: Int) {
@@ -216,6 +217,13 @@ enum TorrentBencodeParser {
             runningOffset = len
         }
 
+        let isPrivate = (infoDict.dictValue(for: "private")?.int64Value() ?? 0) == 1
+
+        let expectedPieces = runningOffset > 0 ? Int((runningOffset + pieceLength - 1) / pieceLength) : 0
+        guard pieceHashes.count >= expectedPieces else {
+            throw TorrentToolError.invalidTorrentFormat("Nombre d'empreintes SHA-1 insuffisant.")
+        }
+
         return BitTorrentLayout(
             infoHashBytes: hashBytes,
             infoHashHex: hashHex,
@@ -224,7 +232,8 @@ enum TorrentBencodeParser {
             pieceHashes: pieceHashes,
             totalLength: runningOffset,
             files: spans,
-            trackers: trackers
+            trackers: trackers,
+            isPrivate: isPrivate
         )
     }
 
@@ -246,6 +255,11 @@ enum TorrentBencodeParser {
               case .dictionary = infoDict,
               let infoRange = infoDict.rawRange() else {
             throw TorrentToolError.invalidTorrentFormat("Section 'info' absente ou invalide.")
+        }
+
+        let hasV1Pieces = infoDict.dictValue(for: "pieces")?.rawBytesValue()?.isEmpty == false
+        if !hasV1Pieces && (infoDict.dictValue(for: "meta version")?.int64Value() == 2 || infoDict.dictValue(for: "file tree") != nil) {
+            throw TorrentToolError.invalidTorrentFormat("Les torrents BitTorrent v2 seuls ne sont pas encore supportés.")
         }
 
         let infoHash = sha1Hex(of: bytes[infoRange])
@@ -380,41 +394,40 @@ enum TorrentBencodeParser {
             throw TorrentToolError.invalidMagnet("Le lien doit commencer par magnet:?")
         }
 
-        let queryPairs: [(String, String)]
-        if let components = URLComponents(string: trimmed)
-            ?? URLComponents(string: trimmed.replacingOccurrences(of: " ", with: "%20")),
-           let items = components.queryItems {
-            queryPairs = items.map { ($0.name, $0.value ?? "") }
-        } else {
-            let rawQuery = String(trimmed.dropFirst("magnet:?".count))
-            queryPairs = rawQuery.split(separator: "&", omittingEmptySubsequences: true).map { part in
+        let withoutScheme = String(trimmed.dropFirst("magnet:?".count))
+        let rawQuery = withoutScheme.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? withoutScheme
+        let rawPairs: [(name: String, rawValue: String)] = rawQuery
+            .split(separator: "&", omittingEmptySubsequences: true)
+            .map { part in
                 let pieces = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                let k = String(pieces.first ?? "").removingPercentEncoding ?? String(pieces.first ?? "")
-                let vRaw = pieces.count > 1 ? String(pieces[1]) : ""
-                let v = vRaw.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? vRaw
-                return (k, v)
+                let key = (String(pieces.first ?? "").removingPercentEncoding ?? String(pieces.first ?? "")).lowercased()
+                let rawVal = pieces.count > 1 ? String(pieces[1]) : ""
+                return (key, rawVal)
             }
-        }
 
         var infoHash: String?
         var displayName: String?
         var trackers: [String] = []
         var exactLength: Int64?
 
-        for (rawName, value) in queryPairs {
-            let name = rawName.lowercased()
-            if name == "xt", value.lowercased().hasPrefix("urn:btih:") {
-                let candidate = String(value.dropFirst("urn:btih:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        for (name, rawValue) in rawPairs {
+            let decoded = rawValue.removingPercentEncoding ?? rawValue
+            if name == "xt", decoded.lowercased().hasPrefix("urn:btih:") {
+                let candidate = String(decoded.dropFirst("urn:btih:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if candidate.count == 40, candidate.allSatisfy({ $0.isHexDigit }) {
                     infoHash = candidate.lowercased()
                 } else if candidate.count == 32, let decodedHex = decodeBase32ToHex(candidate) {
                     infoHash = decodedHex
                 }
-            } else if name == "dn", !value.isEmpty {
-                displayName = value.replacingOccurrences(of: "+", with: " ")
-            } else if name == "tr", !value.isEmpty {
-                trackers.append(value)
-            } else if name == "xl", let size = Int64(value), size > 0 {
+            } else if name == "dn", !rawValue.isEmpty {
+                let plusSpaced = rawValue.replacingOccurrences(of: "+", with: " ")
+                let decodedName = plusSpaced.removingPercentEncoding ?? plusSpaced
+                if !decodedName.isEmpty {
+                    displayName = decodedName
+                }
+            } else if name == "tr", !decoded.isEmpty, !trackers.contains(decoded) {
+                trackers.append(decoded)
+            } else if name == "xl", let size = Int64(decoded), size > 0 {
                 exactLength = size
             }
         }
@@ -443,16 +456,22 @@ enum TorrentBencodeParser {
         return nil
     }
 
+    private static let magnetQueryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
     static func buildMagnetURI(hash: String, displayName: String? = nil, trackers: [String] = []) -> String {
         var parts = ["magnet:?xt=urn:btih:\(hash.lowercased())"]
         if let dn = displayName, !dn.isEmpty,
-           let encoded = dn.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+           let encoded = dn.addingPercentEncoding(withAllowedCharacters: magnetQueryValueAllowed) {
             parts.append("dn=\(encoded)")
         }
-        for tr in trackers.prefix(8) {
-            if let encoded = tr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+        var seenTrackers: Set<String> = []
+        for tr in trackers {
+            let clean = tr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seenTrackers.insert(clean).inserted else { continue }
+            if let encoded = clean.addingPercentEncoding(withAllowedCharacters: magnetQueryValueAllowed) {
                 parts.append("tr=\(encoded)")
             }
+            if seenTrackers.count >= 20 { break }
         }
         return parts.joined(separator: "&")
     }
@@ -916,7 +935,7 @@ enum TorrentBencodeParser {
                 throw TorrentToolError.invalidTorrentFormat("Longueur de chaîne Bencode invalide.")
             }
             cursor += 1
-            guard cursor + length <= bytes.count else {
+            guard length <= bytes.count - cursor else {
                 throw TorrentToolError.invalidTorrentFormat("Chaîne Bencode tronquée.")
             }
             let slice = Array(bytes[cursor..<(cursor + length)])
@@ -932,9 +951,8 @@ enum TorrentBencodeParser {
 
     static func sha1Bytes(of bytes: ArraySlice<UInt8>) -> [UInt8] {
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
-        let arr = Array(bytes)
-        arr.withUnsafeBytes { ptr in
-            _ = CC_SHA1(ptr.baseAddress, CC_LONG(arr.count), &digest)
+        bytes.withUnsafeBufferPointer { ptr in
+            _ = CC_SHA1(ptr.baseAddress, CC_LONG(ptr.count), &digest)
         }
         return digest
     }

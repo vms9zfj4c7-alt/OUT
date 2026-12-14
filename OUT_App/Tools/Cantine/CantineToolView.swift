@@ -9,6 +9,7 @@ struct CantineToolView: View {
     @State private var showAISettings = false
     @State private var showSchoolPicker = false
     @State private var showLastMealQuestion = false
+    @State private var showDiscoveredSources = false
     @State private var showPDFImporter = false
     @State private var showPhotosPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -33,6 +34,9 @@ struct CantineToolView: View {
                 if viewModel.isSearchingMenus {
                     loadingSection
                 } else {
+                    if !viewModel.discoveredDocuments.isEmpty {
+                        discoveredSourcesBannerSection
+                    }
                     emptyMenuGuideSection
                 }
             }
@@ -45,9 +49,16 @@ struct CantineToolView: View {
                 Menu {
                     Button {
                         AppHaptics.medium()
-                        triggerSearchAction()
+                        triggerDirectSearchAction()
                     } label: {
-                        Label("Rechercher en ligne (IA)", systemImage: "magnifyingglass")
+                        Label("Rechercher en ligne", systemImage: "magnifyingglass")
+                    }
+
+                    Button {
+                        AppHaptics.selection()
+                        showLastMealQuestion = true
+                    } label: {
+                        Label("Calibrer avec le dernier repas", systemImage: "fork.knife")
                     }
 
                     Button {
@@ -94,6 +105,15 @@ struct CantineToolView: View {
 
                     Toggle("Lycées du même secteur", isOn: $viewModel.searchSameAreaSchools)
 
+                    if !viewModel.discoveredDocuments.isEmpty {
+                        Button {
+                            AppHaptics.selection()
+                            showDiscoveredSources = true
+                        } label: {
+                            Label("Sources trouvées (\(viewModel.discoveredDocuments.count))", systemImage: "doc.text.magnifyingglass")
+                        }
+                    }
+
                     if viewModel.menuResult != nil {
                         Divider()
                         Button(role: .destructive) {
@@ -117,10 +137,11 @@ struct CantineToolView: View {
         }
         .sheet(isPresented: $showLastMealQuestion) {
             LastMealQuestionSheet(viewModel: viewModel) {
-                Task {
-                    await viewModel.searchOnlineAndAnalyzeWithAI()
-                }
+                viewModel.startMenuSearch()
             }
+        }
+        .sheet(isPresented: $showDiscoveredSources) {
+            CantineDiscoveredSourcesSheet(viewModel: viewModel)
         }
         .sheet(item: $inspectedDay) { day in
             CantineDayDetailSheet(day: day)
@@ -130,10 +151,16 @@ struct CantineToolView: View {
             allowedContentTypes: [.pdf],
             allowsMultipleSelection: false
         ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                Task {
-                    await viewModel.analyzeImportedPDF(at: first)
+            switch result {
+            case .success(let urls):
+                if let first = urls.first {
+                    Task {
+                        await viewModel.analyzeImportedPDF(at: first)
+                    }
                 }
+            case .failure(let error):
+                viewModel.errorMessage = "Impossible d'ouvrir le PDF : \(error.localizedDescription)"
+                AppHaptics.warning()
             }
         }
         .photosPicker(
@@ -195,13 +222,19 @@ struct CantineToolView: View {
         }
     }
 
-    private func triggerSearchAction() {
-        if !viewModel.hasConfiguredAPIKey {
-            showAISettings = true
-        } else if !viewModel.hasSchoolSelected {
+    private func triggerDirectSearchAction() {
+        if !viewModel.hasSchoolSelected {
             showSchoolPicker = true
         } else {
-            showLastMealQuestion = true
+            viewModel.startMenuSearch()
+        }
+    }
+
+    private func triggerSearchAction() {
+        if !viewModel.hasSchoolSelected {
+            showSchoolPicker = true
+        } else {
+            viewModel.startMenuSearch()
         }
     }
 
@@ -222,6 +255,11 @@ struct CantineToolView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .lineLimit(1)
+                    }
+                    if viewModel.isCachedMenuStale {
+                        Text("Menu d'une semaine précédente — appuyez sur Actualiser")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.orange)
                     }
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -369,8 +407,42 @@ struct CantineToolView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+                Spacer()
+                Button("Annuler", role: .destructive) {
+                    viewModel.cancelMenuSearch()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private var discoveredSourcesBannerSection: some View {
+        Section("Sources trouvées") {
+            Button {
+                AppHaptics.selection()
+                showDiscoveredSources = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(viewModel.discoveredDocuments.count) document(s) détecté(s)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                        Text("Ouvrir un PDF, analyser une autre semaine ou épingler le lien")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -408,6 +480,19 @@ struct CantineToolView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+
+                if !viewModel.discoveredDocuments.isEmpty {
+                    Button {
+                        AppHaptics.selection()
+                        showDiscoveredSources = true
+                    } label: {
+                        Label("Voir les \(viewModel.discoveredDocuments.count) sources trouvées", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .padding(.top, 2)
+                }
             }
             .padding(.vertical, 4)
         } header: {
@@ -419,9 +504,35 @@ struct CantineToolView: View {
     private func menuDaysSection(_ result: CantineMenuResult) -> some View {
         if result.days.isEmpty {
             Section("Résultat") {
-                Text("Aucun plat daté trouvé dans les sources analysées. Essaie d'importer le PDF du menu ou de préciser le lien Mon Bureau Numérique dans Choisir mon lycée.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(viewModel.requiresENTLogin
+                         ? "Le portail ENT de l'établissement demande une connexion élève/parent. Ouvrez le site, téléchargez le PDF du menu puis importez-le ici."
+                         : "Aucun plat daté trouvé dans les sources analysées.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    HStack(spacing: 8) {
+                        Button("Coller un lien") {
+                            showSchoolPicker = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Importer PDF") {
+                            showPDFImporter = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+
+                        if let siteURL = viewModel.selectedSchool?.normalizedWebsiteURL {
+                            Link("Site lycée", destination: siteURL)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
             }
         } else {
             Section {
@@ -572,6 +683,93 @@ private struct CantineDayRowView: View {
             Text(value)
                 .font(.caption)
                 .foregroundColor(.primary)
+        }
+    }
+}
+
+private struct CantineDiscoveredSourcesSheet: View {
+    @ObservedObject var viewModel: CantineViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if viewModel.discoveredDocuments.isEmpty {
+                    Text("Aucune source détectée.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    Section {
+                        ForEach(viewModel.discoveredDocuments) { doc in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: doc.isPDF ? "doc.richtext.fill" : "doc.text")
+                                        .foregroundColor(.orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(doc.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(2)
+                                        if let school = doc.sourceSchoolName, !school.isEmpty {
+                                            Text(school)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 10) {
+                                    if viewModel.hasConfiguredAPIKey {
+                                        Button("Analyser") {
+                                            dismiss()
+                                            Task {
+                                                await viewModel.analyzeSpecificDocument(doc)
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.mini)
+                                        .fixedSize()
+                                    }
+
+                                    if let rawURL = doc.sourceURLString, let url = URL(string: rawURL) {
+                                        Link("Ouvrir", destination: url)
+                                            .font(.caption.weight(.semibold))
+                                            .fixedSize()
+                                    }
+
+                                    Spacer()
+
+                                    if let rawURL = doc.sourceURLString, !rawURL.isEmpty {
+                                        Button {
+                                            viewModel.pinMenuSourceURL(rawURL)
+                                        } label: {
+                                            Label("Épingler", systemImage: "pin")
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .fixedSize()
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    } header: {
+                        Text("\(viewModel.discoveredDocuments.count) document(s) classés par pertinence et date")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Sources trouvées")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fermer") {
+                        dismiss()
+                    }
+                }
+            }
         }
     }
 }

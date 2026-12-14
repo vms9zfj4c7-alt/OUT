@@ -56,42 +56,44 @@ enum SchoolDirectoryService {
             let coordinates: [Double]?
         }
         let nom: String?
+        let codesPostaux: [String]?
+        let codeDepartement: String?
         let centre: Centre?
     }
+
+    private static let stopWords: Set<String> = [
+        "d", "l", "de", "du", "la", "le", "les", "au", "aux", "des", "et", "en", "a"
+    ]
 
     static func searchSchools(query: String, filter: SchoolSearchFilter = .highAndMiddleSchool) async throws -> [SchoolSuggestion] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return [] }
 
-        let escaped = trimmed
-            .replacingOccurrences(of: "\"", with: " ")
-            .replacingOccurrences(of: "'", with: " ")
-
-        let tokens = escaped.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        let tokens = normalizedSearchTokens(from: trimmed)
         guard !tokens.isEmpty else { return [] }
 
         let tokenClauses = tokens.map { token in
             "(search(nom_etablissement,\"\(token)\") OR search(nom_commune,\"\(token)\") OR search(code_postal,\"\(token)\"))"
         }.joined(separator: " AND ")
 
+        let openClause = "etat=\"OUVERT\""
         let whereClause: String
         switch filter {
         case .highAndMiddleSchool:
-            whereClause = "(type_etablissement=\"Lycée\" OR type_etablissement=\"Collège\") AND (\(tokenClauses))"
+            whereClause = "\(openClause) AND (type_etablissement=\"Lycée\" OR type_etablissement=\"Collège\") AND (\(tokenClauses))"
         case .allTypes:
-            whereClause = tokenClauses
+            whereClause = "\(openClause) AND (\(tokenClauses))"
         }
 
-        var directSchools = try await fetchEducationRecords(whereClause: whereClause, orderBy: nil, limit: 20)
+        let postalHint = extractPostalCode(from: trimmed)
+        var directSchools = try await fetchEducationRecords(whereClause: whereClause, orderBy: nil, limit: 40)
             .sorted { lhs, rhs in
-                let lIsLycee = lhs.schoolType.localizedCaseInsensitiveContains("lyc")
-                let rIsLycee = rhs.schoolType.localizedCaseInsensitiveContains("lyc")
-                if lIsLycee != rIsLycee { return lIsLycee }
-                if lhs.hasCanteen != rhs.hasCanteen { return lhs.hasCanteen }
+                let ls = relevanceScore(for: lhs, query: trimmed, tokens: tokens, postalHint: postalHint)
+                let rs = relevanceScore(for: rhs, query: trimmed, tokens: tokens, postalHint: postalHint)
+                if ls != rs { return ls > rs }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
 
-        let postalHint = extractPostalCode(from: trimmed)
         let shouldExpandToArea = (filter == .highAndMiddleSchool && directSchools.count < 4 && (postalHint != nil || directSchools.isEmpty))
             || (postalHint != nil && directSchools.isEmpty)
 
@@ -99,9 +101,9 @@ enum SchoolDirectoryService {
             let nearby = (try? await fetchSchoolsNear(
                 latitude: area.lat,
                 longitude: area.lon,
-                radiusKm: 35,
-                limit: 18,
-                highAndMiddleOnly: true
+                radiusKm: 30,
+                limit: 20,
+                highAndMiddleOnly: filter == .highAndMiddleSchool
             )) ?? []
 
             var merged: [SchoolSuggestion] = []
@@ -109,17 +111,17 @@ enum SchoolDirectoryService {
 
             if let postal = postalHint ?? area.postalCode {
                 let sectorTitle = area.label.isEmpty
-                    ? "Secteur \(postal) (lycées et collèges proches)"
+                    ? "Secteur \(postal) (établissements proches)"
                     : "Secteur \(postal) • \(area.label)"
                 let anchor = SchoolSuggestion(
                     id: "sector_\(postal)",
                     name: sectorTitle,
-                    schoolType: "Zone même endroit",
+                    schoolType: "Zone géographique",
                     postalCode: postal,
                     city: area.label,
                     websiteURLString: nil,
                     hasCanteen: true,
-                    departmentCode: String(postal.prefix(2)),
+                    departmentCode: area.departmentCode ?? inferredDepartmentCode(fromPostal: postal),
                     latitude: area.lat,
                     longitude: area.lon,
                     distanceKm: 0
@@ -138,6 +140,87 @@ enum SchoolDirectoryService {
         }
 
         return directSchools
+    }
+
+    private static func normalizedSearchTokens(from raw: String) -> [String] {
+        let cleaned = raw
+            .replacingOccurrences(of: "\"", with: " ")
+            .replacingOccurrences(of: "\\", with: " ")
+            .replacingOccurrences(of: "'", with: " ")
+            .replacingOccurrences(of: "\u{2019}", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "/", with: " ")
+
+        let rawTokens = cleaned
+            .split(separator: " ", omittingEmptySubsequences: true)
+            .map { tok -> String in
+                let s = String(tok)
+                let lower = s.lowercased()
+                if lower == "st" { return "saint" }
+                if lower == "ste" { return "sainte" }
+                return s
+            }
+
+        let meaningful = rawTokens.filter { tok in
+            let lower = tok.lowercased()
+            if tok.allSatisfy(\.isNumber) { return tok.count >= 2 }
+            return tok.count > 1 && !stopWords.contains(lower)
+        }
+        return meaningful.isEmpty ? rawTokens : meaningful
+    }
+
+    private static func relevanceScore(
+        for school: SchoolSuggestion,
+        query: String,
+        tokens: [String],
+        postalHint: String?
+    ) -> Int {
+        var score = 0
+        let foldOpts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let lowerQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !lowerQuery.isEmpty {
+            if school.name.compare(lowerQuery, options: foldOpts) == .orderedSame {
+                score += 120
+            } else if school.name.range(of: lowerQuery, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil {
+                score += 80
+            } else if school.name.range(of: lowerQuery, options: foldOpts) != nil {
+                score += 55
+            }
+        }
+
+        for token in tokens {
+            if school.name.range(of: token, options: foldOpts) != nil {
+                score += 18
+            }
+            if school.city.range(of: token, options: foldOpts) != nil {
+                score += 12
+            }
+        }
+
+        if let postalHint, school.postalCode == postalHint {
+            score += 40
+        }
+        if school.normalizedWebsiteURL != nil {
+            score += 28
+        }
+        if school.hasCanteen {
+            score += 14
+        }
+        if school.schoolType.localizedCaseInsensitiveContains("lyc") {
+            score += 8
+        }
+        return score
+    }
+
+    private static func inferredDepartmentCode(fromPostal postal: String) -> String {
+        if postal.hasPrefix("97") || postal.hasPrefix("98") {
+            return String(postal.prefix(3))
+        }
+        if postal.hasPrefix("20") {
+            return "20"
+        }
+        return String(postal.prefix(2))
     }
 
     /// Résout le secteur géographique (code postal / commune / lycée) et renvoie tous les lycées & collèges du même endroit.
@@ -193,21 +276,29 @@ enum SchoolDirectoryService {
             highAndMiddleOnly: true
         )) ?? []
 
-        // Priorise les établissements distincts qui ont un site public (et exclut l'ancre exacte si déjà traitée séparément).
-        var seenHosts: Set<String> = []
-        var filtered: [SchoolSuggestion] = []
+        // Priorise les établissements distincts qui ont un site public (déduplication par host + chemin complet pour préserver les domaines ENT/académiques partagés).
+        var seenURLKeys: Set<String> = []
+        var withWebsite: [SchoolSuggestion] = []
+        var fallbackNoWebsite: [SchoolSuggestion] = []
 
         for school in candidates {
             if let selectedSchool, !selectedSchool.isSectorSearchAnchor, school.id == selectedSchool.id {
                 continue
             }
-            if let host = school.normalizedWebsiteURL?.host?.lowercased() {
-                if !seenHosts.insert(host).inserted { continue }
-            } else if !school.hasCanteen {
-                continue
+            if let url = school.normalizedWebsiteURL {
+                let host = (url.host ?? "").lowercased()
+                let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                let key = "\(host)/\(path)"
+                if !seenURLKeys.insert(key).inserted { continue }
+                withWebsite.append(school)
+            } else if school.hasCanteen {
+                fallbackNoWebsite.append(school)
             }
-            filtered.append(school)
-            if filtered.count >= limit { break }
+        }
+
+        var filtered = Array(withWebsite.prefix(limit))
+        if filtered.count < limit {
+            filtered.append(contentsOf: fallbackNoWebsite.prefix(limit - filtered.count))
         }
 
         let finalZone = [anchorPostal, zoneLabel]
@@ -245,8 +336,8 @@ enum SchoolDirectoryService {
         let orderBy = String(format: "distance(position, geom'POINT(%.6f %.6f)')", locale: posix, longitude, latitude)
 
         let whereClause = highAndMiddleOnly
-            ? "(type_etablissement=\"Lycée\" OR type_etablissement=\"Collège\") AND \(geoFilter)"
-            : geoFilter
+            ? "etat=\"OUVERT\" AND (type_etablissement=\"Lycée\" OR type_etablissement=\"Collège\") AND \(geoFilter)"
+            : "etat=\"OUVERT\" AND \(geoFilter)"
 
         let raw = try await fetchEducationRecords(whereClause: whereClause, orderBy: orderBy, limit: limit)
         return raw.map { item in
@@ -294,7 +385,11 @@ enum SchoolDirectoryService {
 
         let (data, response) = try await fastSession.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            return []
+            throw NSError(
+                domain: "SchoolDirectoryService",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "Annuaire scolaire indisponible (HTTP \(http.statusCode))."]
+            )
         }
 
         let decoded = try JSONDecoder().decode(APIResponse.self, from: data)
@@ -325,10 +420,10 @@ enum SchoolDirectoryService {
     private static func lookupAreaCenter(
         query: String,
         postalCode: String?
-    ) async -> (lat: Double, lon: Double, label: String, postalCode: String?)? {
+    ) async -> (lat: Double, lon: Double, label: String, postalCode: String?, departmentCode: String?)? {
         // 1. Si un code postal est présent, geo.api.gouv.fr donne précisément le centroïde de l'ensemble des communes du code postal.
         if let postal = postalCode,
-           let url = URL(string: "https://geo.api.gouv.fr/communes?codePostal=\(postal)&fields=centre,nom") {
+           let url = URL(string: "https://geo.api.gouv.fr/communes?codePostal=\(postal)&fields=centre,nom,codeDepartement") {
             var req = URLRequest(url: url)
             req.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
             if let (data, resp) = try? await fastSession.data(for: req),
@@ -344,31 +439,46 @@ enum SchoolDirectoryService {
                     let avgLat = coords.map(\.0).reduce(0, +) / Double(coords.count)
                     let avgLon = coords.map(\.1).reduce(0, +) / Double(coords.count)
                     let label = communes.first?.nom ?? postal
-                    return (avgLat, avgLon, label, postal)
+                    return (avgLat, avgLon, label, postal, communes.first?.codeDepartement)
                 }
             }
         }
 
-        // 2. Repli sur n'importe quel établissement scolaire (même primaire) de l'annuaire pour récupérer les coordonnées locales.
-        let clean = query
-            .replacingOccurrences(of: "\"", with: " ")
-            .replacingOccurrences(of: "'", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return nil }
+        // 2. Recherche de commune par nom sur geo.api.gouv.fr (boostée par population)
+        let tokens = normalizedSearchTokens(from: query).filter { !$0.allSatisfy(\.isNumber) }
+        let geoKeywordsToDrop: Set<String> = ["lycee", "lycée", "college", "collège", "ecole", "école", "cantine", "secteur"]
+        let cityTokens = tokens.filter { !geoKeywordsToDrop.contains($0.lowercased()) }
+        if !cityTokens.isEmpty,
+           let encodedName = cityTokens.joined(separator: " ").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://geo.api.gouv.fr/communes?nom=\(encodedName)&boost=population&fields=centre,nom,codesPostaux,codeDepartement&limit=5") {
+            var req = URLRequest(url: url)
+            req.setValue("OUT-iOS/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await fastSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let communes = try? JSONDecoder().decode([GeoCommune].self, from: data),
+               let best = communes.first(where: { ($0.centre?.coordinates?.count ?? 0) >= 2 }),
+               let coords = best.centre?.coordinates {
+                return (coords[1], coords[0], best.nom ?? cityTokens.joined(separator: " "), best.codesPostaux?.first, best.codeDepartement)
+            }
+        }
 
+        // 3. Repli sur n'importe quel établissement scolaire ouvert (même primaire) de l'annuaire pour récupérer les coordonnées locales.
         let fallbackWhere: String
         if let postal = postalCode {
-            fallbackWhere = "code_postal=\"\(postal)\""
+            fallbackWhere = "etat=\"OUVERT\" AND code_postal=\"\(postal)\""
+        } else if !tokens.isEmpty {
+            let clause = tokens.map { "(search(nom_commune,\"\($0)\") OR search(nom_etablissement,\"\($0)\"))" }.joined(separator: " AND ")
+            fallbackWhere = "etat=\"OUVERT\" AND (\(clause))"
         } else {
-            let tokens = clean.split(separator: " ").map(String.init)
-            fallbackWhere = tokens.map { "(search(nom_commune,\"\($0)\") OR search(nom_etablissement,\"\($0)\"))" }.joined(separator: " AND ")
+            return nil
         }
 
         if let records = try? await fetchEducationRecords(whereClause: fallbackWhere, orderBy: nil, limit: 5),
            let first = records.first(where: { $0.latitude != nil && $0.longitude != nil }),
            let lat = first.latitude,
            let lon = first.longitude {
-            return (lat, lon, first.city, first.postalCode.nilIfEmpty ?? postalCode)
+            return (lat, lon, first.city, first.postalCode.nilIfEmpty ?? postalCode, first.departmentCode)
         }
 
         return nil

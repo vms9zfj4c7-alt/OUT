@@ -68,8 +68,9 @@ enum DirectTorrentEngine {
         let discovered = await discoverPeers(
             infoHashBytes: infoHashBytes,
             peerID: peerID,
-            trackers: trackers,
-            maxPeers: 60
+            trackers: orderedUniqueTrackers(trackers),
+            maxPeers: 60,
+            isPrivate: false
         )
 
         guard !discovered.isEmpty else {
@@ -92,7 +93,7 @@ enum DirectTorrentEngine {
             infoHash: manifest.infoHash,
             magnetURI: manifest.magnetURI,
             rawTorrentData: fullTorrentData,
-            trackers: Array(Set(manifest.trackers + trackers)),
+            trackers: orderedUniqueTrackers(manifest.trackers, trackers),
             files: manifest.files,
             rootFolders: manifest.rootFolders,
             rootFiles: manifest.rootFiles,
@@ -120,22 +121,25 @@ enum DirectTorrentEngine {
     ) async throws -> URL {
         let layout = try TorrentBencodeParser.parseBitTorrentLayout(from: torrentData)
 
-        let matchedSpan = layout.files.first(where: { $0.fileIndex == targetFileIndex })
-            ?? layout.files.first(where: { $0.path.caseInsensitiveCompare(targetPath) == .orderedSame })
-            ?? layout.files.first(where: {
-                ($0.path as NSString).lastPathComponent.caseInsensitiveCompare(outputFileName) == .orderedSame
-                    && (targetSizeBytes <= 0 || $0.length == targetSizeBytes)
-            })
-            ?? layout.files.first
-
-        guard let targetSpan = matchedSpan else {
+        guard let targetSpan = resolveTargetSpan(
+            in: layout,
+            targetFileIndex: targetFileIndex,
+            targetPath: targetPath,
+            fileName: outputFileName,
+            targetSizeBytes: targetSizeBytes
+        ) else {
             throw TorrentToolError.noDownloadLinkFound
         }
 
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
+        let effectiveOutputName = (outputFileName as NSString).pathExtension.isEmpty
+            && !(targetSpan.path as NSString).pathExtension.isEmpty
+            ? (targetSpan.path as NSString).lastPathComponent
+            : outputFileName
+
         if targetSpan.length == 0 {
-            let finalURL = uniqueDestinationURL(in: destinationDirectory, fileName: sanitizeFileName(outputFileName))
+            let finalURL = uniqueDestinationURL(in: destinationDirectory, fileName: sanitizeFileName(effectiveOutputName))
             FileManager.default.createFile(atPath: finalURL.path, contents: Data())
             onProgress(0, 0, 0, 0)
             return finalURL
@@ -147,14 +151,15 @@ enum DirectTorrentEngine {
         let lastPiece = Int((targetEnd - 1) / layout.pieceLength)
 
         let peerID = generatePeerID()
-        let mergedTrackers = Array(Set(layout.trackers + extraTrackers))
+        let mergedTrackers = orderedUniqueTrackers(layout.trackers, extraTrackers)
 
         onStatus("Recherche des sources P2P...")
         let initialPeers = await discoverPeers(
             infoHashBytes: layout.infoHashBytes,
             peerID: peerID,
             trackers: mergedTrackers,
-            maxPeers: 90
+            maxPeers: 90,
+            isPrivate: layout.isPrivate
         )
 
         guard !initialPeers.isEmpty else {
@@ -173,104 +178,183 @@ enum DirectTorrentEngine {
             targetStart: targetStart,
             targetEnd: targetEnd,
             outputHandle: handle,
-            initialPeers: initialPeers
+            initialPeers: initialPeers,
+            allowPEX: !layout.isPrivate
         )
 
+        var didMoveCompletedFile = false
         defer {
-            try? handle.close()
-            try? FileManager.default.removeItem(at: tempURL)
+            if !didMoveCompletedFile {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
         }
 
         let workerCount = min(14, max(4, initialPeers.count))
-        var latestReannounce = Date()
-        var discoveryRetries = 0
-        let transferStartedAt = Date()
-
         onStatus("Connexion aux pairs P2P...")
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            // Boucle de supervision / progression
-            group.addTask {
-                var lastBytes: Int64 = 0
-                var lastSample = Date()
-                var smoothSpeed: Double = 0
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                // Boucle de supervision / progression (tous les compteurs restent locaux à cette tâche)
+                group.addTask {
+                    var lastBytes: Int64 = 0
+                    var lastSample = Date()
+                    var lastProgressAt = Date()
+                    var latestReannounce = Date()
+                    var discoveryRetries = 0
+                    var smoothSpeed: Double = 0
 
-                while !Task.isCancelled {
-                    try await Task.sleep(nanoseconds: 350_000_000)
-                    await coordinator.reclaimStalledPieces()
+                    while !Task.isCancelled {
+                        try await Task.sleep(nanoseconds: 350_000_000)
+                        await coordinator.reclaimStalledPieces()
 
-                    let snap = await coordinator.snapshot()
-                    let now = Date()
-                    let dt = now.timeIntervalSince(lastSample)
-                    if dt >= 0.3 {
-                        let inst = Double(max(0, snap.verifiedTargetBytes - lastBytes)) / dt
-                        smoothSpeed = smoothSpeed <= 0 ? inst : (smoothSpeed * 0.6 + inst * 0.4)
-                        lastBytes = snap.verifiedTargetBytes
-                        lastSample = now
+                        let snap = await coordinator.snapshot()
+                        let now = Date()
+                        if snap.verifiedTargetBytes > lastBytes {
+                            lastProgressAt = now
+                        }
+                        let dt = now.timeIntervalSince(lastSample)
+                        if dt >= 0.3 {
+                            let delta = max(0, snap.verifiedTargetBytes - lastBytes)
+                            let inst = Double(delta) / dt
+                            smoothSpeed = smoothSpeed <= 0 ? inst : (smoothSpeed * 0.6 + inst * 0.4)
+                            lastBytes = snap.verifiedTargetBytes
+                            lastSample = now
+                        }
+
+                        onProgress(snap.verifiedTargetBytes, snap.totalTargetBytes, smoothSpeed, snap.activePeers)
+
+                        if snap.isFinished {
+                            return
+                        }
+
+                        if snap.activePeers == 0 && snap.pendingPeerCount == 0
+                            && discoveryRetries >= 3 && now.timeIntervalSince(lastProgressAt) > 65 {
+                            throw TorrentToolError.networkFailure("Aucun pair P2P disponible pour envoyer ce fichier actuellement.")
+                        }
+
+                        if now.timeIntervalSince(lastProgressAt) > 15 && now.timeIntervalSince(latestReannounce) > 12
+                            && (snap.pendingPeerCount == 0 || snap.activePeers < 2) {
+                            latestReannounce = now
+                            discoveryRetries += 1
+                            let remaining = max(0, snap.totalTargetBytes - snap.verifiedTargetBytes)
+                            let fresh = await discoverPeers(
+                                infoHashBytes: layout.infoHashBytes,
+                                peerID: peerID,
+                                trackers: mergedTrackers,
+                                maxPeers: 80,
+                                isPrivate: layout.isPrivate,
+                                leftBytes: remaining,
+                                isReannounce: true
+                            )
+                            await coordinator.enqueuePeers(fresh)
+                        }
                     }
+                }
 
-                    onProgress(snap.verifiedTargetBytes, snap.totalTargetBytes, smoothSpeed, snap.activePeers)
-
-                    if snap.isFinished {
-                        return
-                    }
-
-                    if snap.activePeers == 0 && snap.pendingPeerCount == 0 && snap.verifiedTargetBytes == 0
-                        && discoveryRetries >= 2 && now.timeIntervalSince(transferStartedAt) > 60 {
-                        throw TorrentToolError.networkFailure("Aucun pair P2P disponible pour envoyer ce fichier actuellement.")
-                    }
-
-                    // Ré-interroge les trackers/DHT si on manque de pairs en cours de route
-                    if snap.pendingPeerCount == 0 && snap.activePeers < 2 && now.timeIntervalSince(latestReannounce) > 10 {
-                        latestReannounce = now
-                        discoveryRetries += 1
-                        let fresh = await discoverPeers(
+                for _ in 0..<workerCount {
+                    group.addTask {
+                        await runPeerDownloadWorker(
+                            coordinator: coordinator,
                             infoHashBytes: layout.infoHashBytes,
                             peerID: peerID,
-                            trackers: mergedTrackers,
-                            maxPeers: 80
+                            totalPiecesCount: layout.pieceHashes.count
                         )
-                        await coordinator.enqueuePeers(fresh)
+                    }
+                }
+
+                // Attend la tâche de supervision : dès qu'elle sort sans erreur, tout le fichier est vérifié
+                for try await _ in group {
+                    let done = await coordinator.isCompleted()
+                    if done {
+                        group.cancelAll()
+                        break
                     }
                 }
             }
-
-            for _ in 0..<workerCount {
-                group.addTask {
-                    await runPeerDownloadWorker(
-                        coordinator: coordinator,
-                        infoHashBytes: layout.infoHashBytes,
-                        peerID: peerID,
-                        totalPiecesCount: layout.pieceHashes.count
-                    )
-                }
-            }
-
-            // Attend la tâche de supervision : dès qu'elle sort sans erreur, tout le fichier est vérifié
-            for try await _ in group {
-                let done = await coordinator.isCompleted()
-                if done {
-                    group.cancelAll()
-                    break
-                }
-            }
+        } catch {
+            await coordinator.shutdown()
+            throw error
         }
 
+        try Task.checkCancellation()
         let completed = await coordinator.isCompleted()
         guard completed else {
+            await coordinator.shutdown()
             throw TorrentToolError.networkFailure("Transfert interrompu avant la fin des pièces requises.")
         }
 
-        try handle.synchronize()
-        try handle.close()
+        try? handle.synchronize()
+        await coordinator.shutdown()
 
-        let finalName = sanitizeFileName(outputFileName)
+        let finalName = sanitizeFileName(effectiveOutputName)
         let destURL = uniqueDestinationURL(in: destinationDirectory, fileName: finalName)
         if FileManager.default.fileExists(atPath: destURL.path) {
             try FileManager.default.removeItem(at: destURL)
         }
         try FileManager.default.moveItem(at: tempURL, to: destURL)
+        didMoveCompletedFile = true
         return destURL
+    }
+
+    private static func orderedUniqueTrackers(_ lists: [String]...) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for list in lists {
+            for raw in list {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && seen.insert(clean).inserted {
+                    result.append(clean)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func resolveTargetSpan(
+        in layout: TorrentBencodeParser.BitTorrentLayout,
+        targetFileIndex: Int,
+        targetPath: String,
+        fileName: String,
+        targetSizeBytes: Int64
+    ) -> TorrentBencodeParser.BitTorrentFileSpan? {
+        let trimmedPath = targetPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPath.isEmpty,
+           let exactPathMatch = layout.files.first(where: { $0.path.caseInsensitiveCompare(trimmedPath) == .orderedSame }) {
+            return exactPathMatch
+        }
+
+        if let indexMatch = layout.files.first(where: { $0.fileIndex == targetFileIndex }) {
+            let lastName = (indexMatch.path as NSString).lastPathComponent
+            let nameMatches = !fileName.isEmpty && lastName.caseInsensitiveCompare(fileName) == .orderedSame
+            let sizeMatches = targetSizeBytes > 0 && indexMatch.length == targetSizeBytes
+            if trimmedPath.isEmpty || nameMatches || sizeMatches {
+                return indexMatch
+            }
+        }
+
+        let targetLeaf = (trimmedPath.isEmpty ? fileName : (trimmedPath as NSString).lastPathComponent)
+        if !targetLeaf.isEmpty {
+            if let sizeAndName = layout.files.first(where: {
+                ($0.path as NSString).lastPathComponent.caseInsensitiveCompare(targetLeaf) == .orderedSame
+                    && (targetSizeBytes <= 0 || $0.length == targetSizeBytes)
+            }) {
+                return sizeAndName
+            }
+        }
+
+        if layout.files.count == 1 {
+            return layout.files.first
+        }
+
+        if trimmedPath.isEmpty && targetSizeBytes <= 0 {
+            let junkExts: Set<String> = ["nfo", "txt", "jpg", "jpeg", "png", "url", "srt", "sub", "idx"]
+            let substantive = layout.files.filter {
+                !junkExts.contains((($0.path as NSString).pathExtension).lowercased())
+            }
+            return (substantive.isEmpty ? layout.files : substantive).max(by: { $0.length < $1.length })
+        }
+
+        return nil
     }
 
     // MARK: - Découverte des pairs (Trackers HTTP/HTTPS + Trackers UDP + DHT BEP 5)
@@ -279,49 +363,92 @@ enum DirectTorrentEngine {
         infoHashBytes: [UInt8],
         peerID: [UInt8],
         trackers: [String],
-        maxPeers: Int
+        maxPeers: Int,
+        isPrivate: Bool = false,
+        leftBytes: Int64 = 1_000_000,
+        isReannounce: Bool = false,
+        onPeers: (@Sendable ([PeerEndpoint]) async -> Void)? = nil
     ) async -> [PeerEndpoint] {
-        var combinedTrackers = trackers
-        for pub in fallbackPublicTrackers where !combinedTrackers.contains(pub) {
-            combinedTrackers.append(pub)
+        var combinedTrackers = orderedUniqueTrackers(trackers)
+        if !isPrivate {
+            combinedTrackers = orderedUniqueTrackers(combinedTrackers, fallbackPublicTrackers)
         }
 
         let limitedTrackers = Array(combinedTrackers.prefix(16))
-        var discovered: Set<PeerEndpoint> = []
+        var discoveredSet: Set<PeerEndpoint> = []
+        var orderedPeers: [PeerEndpoint] = []
+        let earlyReturnTarget = max(12, min(maxPeers, 28))
 
         await withTaskGroup(of: [PeerEndpoint].self) { group in
             for tr in limitedTrackers {
                 group.addTask {
-                    await announceToTracker(trackerURLString: tr, infoHashBytes: infoHashBytes, peerID: peerID)
+                    await announceToTracker(
+                        trackerURLString: tr,
+                        infoHashBytes: infoHashBytes,
+                        peerID: peerID,
+                        leftBytes: leftBytes,
+                        isReannounce: isReannounce
+                    )
                 }
             }
-            group.addTask {
-                await queryMainlineDHT(infoHashBytes: infoHashBytes, maxNodesToFollow: 14)
+            if !isPrivate {
+                group.addTask {
+                    await queryMainlineDHT(infoHashBytes: infoHashBytes, maxNodesToFollow: 14)
+                }
             }
 
             for await batch in group {
-                for p in batch {
-                    discovered.insert(p)
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                var fresh: [PeerEndpoint] = []
+                for p in batch where discoveredSet.insert(p).inserted {
+                    orderedPeers.append(p)
+                    fresh.append(p)
+                }
+                if let onPeers, !fresh.isEmpty {
+                    await onPeers(fresh)
+                }
+                if orderedPeers.count >= earlyReturnTarget {
+                    group.cancelAll()
+                    break
                 }
             }
         }
 
-        return Array(discovered.prefix(maxPeers))
+        return Array(orderedPeers.prefix(maxPeers))
     }
 
     private static func announceToTracker(
         trackerURLString: String,
         infoHashBytes: [UInt8],
-        peerID: [UInt8]
+        peerID: [UInt8],
+        leftBytes: Int64,
+        isReannounce: Bool
     ) async -> [PeerEndpoint] {
         let lower = trackerURLString.lowercased()
         if lower.hasPrefix("udp://") {
             guard let url = URL(string: trackerURLString),
-                  let host = url.host else { return [] }
-            let port = UInt16(url.port ?? 80)
-            return (try? await announceUDPTracker(host: host, port: port, infoHashBytes: infoHashBytes, peerID: peerID)) ?? []
+                  let host = url.host,
+                  let port = UInt16(exactly: url.port ?? 80),
+                  port > 0 else { return [] }
+            return (try? await announceUDPTracker(
+                host: host,
+                port: port,
+                infoHashBytes: infoHashBytes,
+                peerID: peerID,
+                leftBytes: leftBytes,
+                isReannounce: isReannounce
+            )) ?? []
         } else if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return (try? await announceHTTPTracker(baseURLString: trackerURLString, infoHashBytes: infoHashBytes, peerID: peerID)) ?? []
+            return (try? await announceHTTPTracker(
+                baseURLString: trackerURLString,
+                infoHashBytes: infoHashBytes,
+                peerID: peerID,
+                leftBytes: leftBytes,
+                isReannounce: isReannounce
+            )) ?? []
         }
         return []
     }
@@ -329,12 +456,15 @@ enum DirectTorrentEngine {
     private static func announceHTTPTracker(
         baseURLString: String,
         infoHashBytes: [UInt8],
-        peerID: [UInt8]
+        peerID: [UInt8],
+        leftBytes: Int64,
+        isReannounce: Bool
     ) async throws -> [PeerEndpoint] {
         let sep = baseURLString.contains("?") ? "&" : "?"
         let hashPct = percentEncodeRawBytes(infoHashBytes)
         let peerPct = percentEncodeRawBytes(peerID)
-        let fullURLString = "\(baseURLString)\(sep)info_hash=\(hashPct)&peer_id=\(peerPct)&port=6881&uploaded=0&downloaded=0&left=1000000&compact=1&numwant=60&event=started"
+        let eventPart = isReannounce ? "" : "&event=started"
+        let fullURLString = "\(baseURLString)\(sep)info_hash=\(hashPct)&peer_id=\(peerPct)&port=6881&uploaded=0&downloaded=0&left=\(max(0, leftBytes))&compact=1&numwant=60\(eventPart)"
 
         guard let url = URL(string: fullURLString) else { return [] }
         var req = URLRequest(url: url)
@@ -367,7 +497,9 @@ enum DirectTorrentEngine {
         host: String,
         port: UInt16,
         infoHashBytes: [UInt8],
-        peerID: [UInt8]
+        peerID: [UInt8],
+        leftBytes: Int64,
+        isReannounce: Bool
     ) async throws -> [PeerEndpoint] {
         let txID = UInt32.random(in: 1...UInt32.max)
         var connectReq = Data()
@@ -396,9 +528,9 @@ enum DirectTorrentEngine {
         ann.append(contentsOf: infoHashBytes)
         ann.append(contentsOf: peerID)
         appendBigEndian(UInt64(0), to: &ann) // downloaded
-        appendBigEndian(UInt64(1_000_000), to: &ann) // left
+        appendBigEndian(UInt64(max(0, leftBytes)), to: &ann) // left
         appendBigEndian(UInt64(0), to: &ann) // uploaded
-        appendBigEndian(UInt32(2), to: &ann) // started
+        appendBigEndian(UInt32(isReannounce ? 0 : 2), to: &ann) // event: 0=none, 2=started
         appendBigEndian(UInt32(0), to: &ann) // ip
         appendBigEndian(UInt32.random(in: 1...UInt32.max), to: &ann) // key
         appendBigEndian(UInt32(bitPattern: -1), to: &ann) // num_want = -1
@@ -619,7 +751,7 @@ enum DirectTorrentEngine {
         var expectedPieceCount = 0
 
         let deadline = Date().addingTimeInterval(14.0)
-        while Date() < deadline {
+        while Date() < deadline && !Task.isCancelled {
             let remaining = max(1.0, deadline.timeIntervalSinceNow)
             guard let msg = try await socket.readWireMessage(timeoutSeconds: remaining) else { continue }
 
@@ -688,12 +820,26 @@ enum DirectTorrentEngine {
             let isFinished: Bool
         }
 
-        private struct InFlightPiece {
+        private final class InFlightPiece {
             var buffer: [UInt8]
-            var expectedLength: Int
-            var requestedOffsets: Set<Int>
+            let expectedLength: Int
+            var requestedBlocks: [Int: (peerID: UUID, requestedAt: Date)]
             var receivedOffsets: Set<Int>
             var lastActivityAt: Date
+
+            init(
+                buffer: [UInt8],
+                expectedLength: Int,
+                requestedBlocks: [Int: (peerID: UUID, requestedAt: Date)] = [:],
+                receivedOffsets: Set<Int> = [],
+                lastActivityAt: Date = Date()
+            ) {
+                self.buffer = buffer
+                self.expectedLength = expectedLength
+                self.requestedBlocks = requestedBlocks
+                self.receivedOffsets = receivedOffsets
+                self.lastActivityAt = lastActivityAt
+            }
         }
 
         let layout: TorrentBencodeParser.BitTorrentLayout
@@ -701,16 +847,19 @@ enum DirectTorrentEngine {
         let lastPiece: Int
         let targetStart: Int64
         let targetEnd: Int64
+        let allowPEX: Bool
         private let outputHandle: FileHandle
 
         private var pendingPeers: [PeerEndpoint]
-        private var seenPeers: Set<PeerEndpoint>
+        private var pendingPeerSet: Set<PeerEndpoint>
+        private var peerCooldownUntil: [PeerEndpoint: Date] = [:]
         private var missingPieces: [Int]
         private var verifiedPieces: Set<Int> = []
         private var inFlight: [Int: InFlightPiece] = [:]
         private var activePeerIDs: Set<UUID> = []
         private var verifiedTargetBytes: Int64 = 0
         private var isCancelled: Bool = false
+        private var isShutdown: Bool = false
         private var rangeWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
         init(
@@ -720,27 +869,42 @@ enum DirectTorrentEngine {
             targetStart: Int64,
             targetEnd: Int64,
             outputHandle: FileHandle,
-            initialPeers: [PeerEndpoint]
+            initialPeers: [PeerEndpoint],
+            allowPEX: Bool = true
         ) {
             self.layout = layout
             self.firstPiece = firstPiece
             self.lastPiece = lastPiece
             self.targetStart = targetStart
             self.targetEnd = targetEnd
+            self.allowPEX = allowPEX
             self.outputHandle = outputHandle
-            self.pendingPeers = initialPeers
-            self.seenPeers = Set(initialPeers)
+            var uniqueInitial: [PeerEndpoint] = []
+            var seenInit: Set<PeerEndpoint> = []
+            for p in initialPeers where seenInit.insert(p).inserted {
+                uniqueInitial.append(p)
+            }
+            self.pendingPeers = uniqueInitial
+            self.pendingPeerSet = seenInit
             self.missingPieces = Array(firstPiece...lastPiece)
         }
 
         func takeNextPeer() -> PeerEndpoint? {
             guard !pendingPeers.isEmpty else { return nil }
-            return pendingPeers.removeFirst()
+            let peer = pendingPeers.removeFirst()
+            pendingPeerSet.remove(peer)
+            peerCooldownUntil[peer] = Date().addingTimeInterval(45.0)
+            return peer
         }
 
         func enqueuePeers(_ newPeers: [PeerEndpoint]) {
-            for p in newPeers where !seenPeers.contains(p) {
-                seenPeers.insert(p)
+            let now = Date()
+            for p in newPeers {
+                guard !pendingPeerSet.contains(p) else { continue }
+                if let cooldownUntil = peerCooldownUntil[p], cooldownUntil > now {
+                    continue
+                }
+                pendingPeerSet.insert(p)
                 pendingPeers.append(p)
             }
         }
@@ -769,19 +933,35 @@ enum DirectTorrentEngine {
 
         func reclaimStalledPieces() {
             let now = Date()
-            var stalled: [Int] = []
+            var emptyStalled: [Int] = []
             for (idx, state) in inFlight {
-                if now.timeIntervalSince(state.lastActivityAt) > 14.0 {
-                    stalled.append(idx)
+                // Libère uniquement les blocs individuels expirés sans jeter les blocs valides déjà reçus
+                let expiredOffsets = state.requestedBlocks.compactMap { offset, req in
+                    now.timeIntervalSince(req.requestedAt) > 12.0 ? offset : nil
+                }
+                for offset in expiredOffsets {
+                    state.requestedBlocks.removeValue(forKey: offset)
+                }
+                if state.receivedOffsets.isEmpty && state.requestedBlocks.isEmpty
+                    && now.timeIntervalSince(state.lastActivityAt) > 25.0 {
+                    emptyStalled.append(idx)
                 }
             }
-            for idx in stalled {
+            for idx in emptyStalled {
                 inFlight.removeValue(forKey: idx)
                 if !verifiedPieces.contains(idx) && !missingPieces.contains(idx) {
                     missingPieces.insert(idx, at: 0)
                 }
             }
             wakeRangeWaiters()
+        }
+
+        func shutdown() {
+            guard !isShutdown else { return }
+            isShutdown = true
+            isCancelled = true
+            wakeRangeWaiters()
+            try? outputHandle.close()
         }
 
         func cancelAllWaiters() {
@@ -795,6 +975,20 @@ enum DirectTorrentEngine {
             rangeWaiters.removeAll()
             for cont in pending {
                 cont.resume(returning: !isCancelled)
+            }
+        }
+
+        private func addRangeWaiter(id: UUID, fileOffset: Int64, length: Int, cont: CheckedContinuation<Bool, Never>) {
+            if isCancelled || isByteRangeVerified(fileOffset: fileOffset, length: length) {
+                cont.resume(returning: !isCancelled)
+                return
+            }
+            rangeWaiters[id] = cont
+        }
+
+        private func resolveRangeWaiter(id: UUID, result: Bool) {
+            if let cont = rangeWaiters.removeValue(forKey: id) {
+                cont.resume(returning: result)
             }
         }
 
@@ -869,13 +1063,24 @@ enum DirectTorrentEngine {
 
             let deadline = Date().addingTimeInterval(timeoutSeconds)
             while !isCancelled && !Task.isCancelled && Date() < deadline {
-                let keepWaiting = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                    if self.isCancelled || self.isByteRangeVerified(fileOffset: fileOffset, length: length) {
-                        cont.resume(returning: !self.isCancelled)
-                        return
-                    }
-                    self.rangeWaiters[UUID()] = cont
+                let waiterID = UUID()
+                let sleepNs = UInt64(max(0.25, deadline.timeIntervalSinceNow) * 1_000_000_000)
+                let timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: sleepNs)
+                    self.resolveRangeWaiter(id: waiterID, result: !self.isCancelled)
                 }
+                let keepWaiting = await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        Task {
+                            self.addRangeWaiter(id: waiterID, fileOffset: fileOffset, length: length, cont: cont)
+                        }
+                    }
+                } onCancel: {
+                    Task {
+                        await self.resolveRangeWaiter(id: waiterID, result: false)
+                    }
+                }
+                timeoutTask.cancel()
                 if !keepWaiting { return false }
                 if isByteRangeVerified(fileOffset: fileOffset, length: length) {
                     return true
@@ -884,20 +1089,20 @@ enum DirectTorrentEngine {
             return isByteRangeVerified(fileOffset: fileOffset, length: length)
         }
 
-        /// Assigne un prochain bloc `(pieceIndex, begin, length)` disponible sur le bitfield du pair.
-        func nextBlockRequests(for availablePieces: Set<Int>, peerHasAll: Bool, maxRequests: Int) -> [(index: Int, begin: Int, length: Int)] {
+        /// Assigne un prochain bloc `(pieceIndex, begin, length)` disponible sur le bitfield du pair (avec mode Endgame).
+        func nextBlockRequests(for availablePieces: Set<Int>, peerHasAll: Bool, maxRequests: Int, peerID: UUID) -> [(index: Int, begin: Int, length: Int)] {
             var tasks: [(Int, Int, Int)] = []
+            let now = Date()
 
             // 1. Complète d'abord les pièces déjà commencées pour valider le SHA-1 au plus vite
-            for (pieceIdx, var state) in inFlight {
+            for (pieceIdx, state) in inFlight {
                 guard peerHasAll || availablePieces.contains(pieceIdx) else { continue }
                 var offset = 0
                 while offset < state.expectedLength && tasks.count < maxRequests {
-                    if !state.receivedOffsets.contains(offset) && !state.requestedOffsets.contains(offset) {
+                    if !state.receivedOffsets.contains(offset) && state.requestedBlocks[offset] == nil {
                         let reqLen = min(blockSize, state.expectedLength - offset)
-                        state.requestedOffsets.insert(offset)
-                        state.lastActivityAt = Date()
-                        inFlight[pieceIdx] = state
+                        state.requestedBlocks[offset] = (peerID: peerID, requestedAt: now)
+                        state.lastActivityAt = now
                         tasks.append((pieceIdx, offset, reqLen))
                     }
                     offset += blockSize
@@ -910,45 +1115,79 @@ enum DirectTorrentEngine {
                   let pickPos = missingPieces.firstIndex(where: { peerHasAll || availablePieces.contains($0) }) {
                 let pieceIdx = missingPieces.remove(at: pickPos)
                 let len = pieceByteLength(pieceIdx)
-                var state = InFlightPiece(
+                let state = InFlightPiece(
                     buffer: [UInt8](repeating: 0, count: len),
                     expectedLength: len,
-                    requestedOffsets: [],
+                    requestedBlocks: [:],
                     receivedOffsets: [],
-                    lastActivityAt: Date()
+                    lastActivityAt: now
                 )
                 var offset = 0
                 while offset < len && tasks.count < maxRequests {
                     let reqLen = min(blockSize, len - offset)
-                    state.requestedOffsets.insert(offset)
+                    state.requestedBlocks[offset] = (peerID: peerID, requestedAt: now)
                     tasks.append((pieceIdx, offset, reqLen))
                     offset += blockSize
                 }
                 inFlight[pieceIdx] = state
             }
 
+            // 3. Mode Endgame : lorsque toutes les pièces restantes sont en vol, duplique les derniers blocs lents
+            if missingPieces.isEmpty && tasks.count < maxRequests {
+                var remainingBlocksCount = 0
+                for state in inFlight.values {
+                    let expectedCount = (state.expectedLength + blockSize - 1) / blockSize
+                    remainingBlocksCount += max(0, expectedCount - state.receivedOffsets.count)
+                }
+                let allowEndgameAll = remainingBlocksCount <= 24
+                for (pieceIdx, state) in inFlight {
+                    guard peerHasAll || availablePieces.contains(pieceIdx) else { continue }
+                    var offset = 0
+                    while offset < state.expectedLength && tasks.count < maxRequests {
+                        if !state.receivedOffsets.contains(offset),
+                           let req = state.requestedBlocks[offset],
+                           req.peerID != peerID,
+                           (allowEndgameAll || now.timeIntervalSince(req.requestedAt) > 4.0) {
+                            let reqLen = min(blockSize, state.expectedLength - offset)
+                            state.requestedBlocks[offset] = (peerID: peerID, requestedAt: now)
+                            tasks.append((pieceIdx, offset, reqLen))
+                        }
+                        offset += blockSize
+                    }
+                    if tasks.count >= maxRequests { break }
+                }
+            }
+
             return tasks
         }
 
-        func releaseRequestedBlock(pieceIndex: Int, begin: Int) {
-            guard var state = inFlight[pieceIndex] else { return }
-            state.requestedOffsets.remove(begin)
-            inFlight[pieceIndex] = state
+        func releaseRequestedBlock(pieceIndex: Int, begin: Int, peerID: UUID) {
+            guard let state = inFlight[pieceIndex] else { return }
+            if state.requestedBlocks[begin]?.peerID == peerID {
+                state.requestedBlocks.removeValue(forKey: begin)
+            }
         }
 
         func storeReceivedBlock(pieceIndex: Int, begin: Int, block: [UInt8]) {
-            guard !verifiedPieces.contains(pieceIndex),
-                  var state = inFlight[pieceIndex],
+            guard !isShutdown,
+                  !verifiedPieces.contains(pieceIndex),
+                  pieceIndex >= 0,
+                  pieceIndex < layout.pieceHashes.count,
+                  let state = inFlight[pieceIndex],
                   begin >= 0,
-                  begin + block.count <= state.expectedLength else {
+                  begin % blockSize == 0 else {
+                return
+            }
+
+            let expectedBlockLen = min(blockSize, state.expectedLength - begin)
+            guard expectedBlockLen > 0, block.count == expectedBlockLen else {
                 return
             }
 
             state.buffer.replaceSubrange(begin..<(begin + block.count), with: block)
             state.receivedOffsets.insert(begin)
-            state.requestedOffsets.remove(begin)
+            state.requestedBlocks.removeValue(forKey: begin)
             state.lastActivityAt = Date()
-            inFlight[pieceIndex] = state
 
             let expectedBlockCount = (state.expectedLength + blockSize - 1) / blockSize
             if state.receivedOffsets.count >= expectedBlockCount {
@@ -975,6 +1214,7 @@ enum DirectTorrentEngine {
         }
 
         private func writeVerifiedPieceOverlap(pieceIndex: Int, pieceData: [UInt8]) {
+            guard !isShutdown else { return }
             let pieceGlobalStart = Int64(pieceIndex) * layout.pieceLength
             let pieceGlobalEnd = pieceGlobalStart + Int64(pieceData.count)
             let overlapStart = max(targetStart, pieceGlobalStart)
@@ -989,7 +1229,6 @@ enum DirectTorrentEngine {
             do {
                 try outputHandle.seek(toOffset: fileOffset)
                 try outputHandle.write(contentsOf: slice)
-                try outputHandle.synchronize()
                 verifiedTargetBytes += Int64(slice.count)
                 wakeRangeWaiters()
             } catch {
@@ -1041,7 +1280,7 @@ enum DirectTorrentEngine {
             Task {
                 await coordinator.unregisterActivePeer(workerPeerID)
                 for b in blocksToRelease {
-                    await coordinator.releaseRequestedBlock(pieceIndex: b.index, begin: b.begin)
+                    await coordinator.releaseRequestedBlock(pieceIndex: b.index, begin: b.begin, peerID: workerPeerID)
                 }
             }
         }
@@ -1061,18 +1300,25 @@ enum DirectTorrentEngine {
             if (resp[25] & 0x10) != 0 {
                 try? await socket.send(buildExtendedHandshakeMessage(utMetadataID: 1, utPexID: 2))
             }
-            // Annonce immédiatement qu'on est intéressé par les pièces du pair
-            try await socket.send(buildSimpleWireMessage(id: 2))
 
+            var sentInterested = false
+            let connectedAt = Date()
+            var lastUsefulDataAt = Date()
             var isChoked = true
             var peerHasAll = false
             var availablePieces: Set<Int> = []
             let maxPipeline = 14
+            let targetRange = coordinator.firstPiece...coordinator.lastPiece
 
             while !Task.isCancelled {
                 if await coordinator.isCompleted() { return }
 
-                let msg = try await socket.readWireMessage(timeoutSeconds: 32.0)
+                // Déconnecte un pair qui nous garde bloqué ou muet > 22s sans aucun bloc
+                if Date().timeIntervalSince(lastUsefulDataAt) > 22.0 {
+                    return
+                }
+
+                let msg = try await socket.readWireMessage(timeoutSeconds: 24.0)
                 guard let msg = msg else { continue }
 
                 switch msg {
@@ -1082,10 +1328,12 @@ enum DirectTorrentEngine {
                 case .choke:
                     isChoked = true
                     for b in pendingBlocks {
-                        await coordinator.releaseRequestedBlock(pieceIndex: b.index, begin: b.begin)
+                        await coordinator.releaseRequestedBlock(pieceIndex: b.index, begin: b.begin, peerID: workerPeerID)
                     }
                     pendingBlocks.removeAll()
-                    try? await socket.send(buildSimpleWireMessage(id: 2))
+                    if sentInterested {
+                        try? await socket.send(buildSimpleWireMessage(id: 2))
+                    }
 
                 case .unchoke:
                     isChoked = false
@@ -1115,7 +1363,7 @@ enum DirectTorrentEngine {
                     }
 
                 case .extended(let extID, let payload):
-                    if extID == 2,
+                    if extID == 2 && coordinator.allowPEX,
                        let (dict, _) = try? TorrentBencodeParser.decodePrefix(payload),
                        let added = dict.dictValue(for: "added")?.rawBytesValue() {
                         let pexPeers = parseCompactIPv4Peers(added)
@@ -1124,11 +1372,22 @@ enum DirectTorrentEngine {
 
                 case .rejectRequest(let index, let begin, _):
                     pendingBlocks.removeAll { $0.index == index && $0.begin == begin }
-                    await coordinator.releaseRequestedBlock(pieceIndex: index, begin: begin)
+                    await coordinator.releaseRequestedBlock(pieceIndex: index, begin: begin, peerID: workerPeerID)
 
                 case .piece(let index, let begin, let block):
+                    lastUsefulDataAt = Date()
                     pendingBlocks.removeAll { $0.index == index && $0.begin == begin }
                     await coordinator.storeReceivedBlock(pieceIndex: index, begin: begin, block: block)
+                }
+
+                if !sentInterested {
+                    let hasRelevant = peerHasAll
+                        || availablePieces.contains(where: { targetRange.contains($0) })
+                        || Date().timeIntervalSince(connectedAt) > 1.5
+                    if hasRelevant {
+                        sentInterested = true
+                        try await socket.send(buildSimpleWireMessage(id: 2))
+                    }
                 }
 
                 if !isChoked && pendingBlocks.count < maxPipeline {
@@ -1136,7 +1395,8 @@ enum DirectTorrentEngine {
                     let reqs = await coordinator.nextBlockRequests(
                         for: availablePieces,
                         peerHasAll: peerHasAll,
-                        maxRequests: needed
+                        maxRequests: needed,
+                        peerID: workerPeerID
                     )
                     for req in reqs {
                         pendingBlocks.append((req.index, req.begin))
@@ -1219,7 +1479,7 @@ enum DirectTorrentEngine {
 
     // MARK: - Transport Sockets NWConnection (TCP & UDP) avec protection continuation unique
 
-    private final class TCPPeerSocket {
+    private final class TCPPeerSocket: @unchecked Sendable {
         private let connection: NWConnection
         private var readBuffer: [UInt8] = []
         private let lock = NSLock()
@@ -1231,54 +1491,74 @@ enum DirectTorrentEngine {
         }
 
         func connect(timeoutSeconds: Double) async throws {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let gate = OnceGate()
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler { [weak self] in
-                    if gate.tryEnter() {
-                        self?.connection.cancel()
-                        cont.resume(throwing: TorrentToolError.networkFailure("Délai connexion TCP dépassé."))
-                    }
-                }
-                timer.resume()
+            let conn = self.connection
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            let box = ContinuationBox<Void>(onFinish: { timer.cancel() })
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                conn.cancel()
+                box.resume(throwing: TorrentToolError.networkFailure("Délai connexion TCP dépassé."))
+            }
+            timer.resume()
 
-                connection.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume()
-                        }
-                    case .failed(let err):
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume(throwing: err)
-                        }
-                    case .cancelled:
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume(throwing: CancellationError())
-                        }
-                    default:
-                        break
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    guard box.store(cont) else {
+                        conn.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
                     }
+
+                    conn.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready:
+                            box.resume(returning: ())
+                        case .failed(let err):
+                            box.resume(throwing: err)
+                        case .cancelled:
+                            box.resume(throwing: CancellationError())
+                        default:
+                            break
+                        }
+                    }
+                    conn.start(queue: .global())
                 }
-                connection.start(queue: .global())
+            } onCancel: {
+                conn.cancel()
+                box.resume(throwing: CancellationError())
             }
         }
 
-        func send(_ data: Data) async throws {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let gate = OnceGate()
-                connection.send(content: data, completion: .contentProcessed { err in
-                    guard gate.tryEnter() else { return }
-                    if let err = err {
-                        cont.resume(throwing: err)
-                    } else {
-                        cont.resume()
+        func send(_ data: Data, timeoutSeconds: Double = 15.0) async throws {
+            let conn = self.connection
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            let box = ContinuationBox<Void>(onFinish: { timer.cancel() })
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                conn.cancel()
+                box.resume(throwing: TorrentToolError.networkFailure("Délai d'envoi TCP dépassé."))
+            }
+            timer.resume()
+
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    guard box.store(cont) else {
+                        conn.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
                     }
-                })
+
+                    conn.send(content: data, completion: .contentProcessed { err in
+                        if let err = err {
+                            box.resume(throwing: err)
+                        } else {
+                            box.resume(returning: ())
+                        }
+                    })
+                }
+            } onCancel: {
+                conn.cancel()
+                box.resume(throwing: CancellationError())
             }
         }
 
@@ -1300,6 +1580,7 @@ enum DirectTorrentEngine {
         func readExact(_ count: Int, timeoutSeconds: Double) async throws -> [UInt8] {
             let deadline = Date().addingTimeInterval(timeoutSeconds)
             while true {
+                try Task.checkCancellation()
                 if let ready = takeBufferedBytes(count) {
                     return ready
                 }
@@ -1314,7 +1595,8 @@ enum DirectTorrentEngine {
         }
 
         func readWireMessage(timeoutSeconds: Double) async throws -> WireMessage? {
-            let lenBytes = try await readExact(4, timeoutSeconds: timeoutSeconds)
+            let sharedDeadline = Date().addingTimeInterval(timeoutSeconds)
+            let lenBytes = try await readExact(4, timeoutSeconds: max(0.25, sharedDeadline.timeIntervalSinceNow))
             let len = Int(readUInt32(lenBytes, at: 0))
             if len == 0 {
                 return .keepAlive
@@ -1322,7 +1604,11 @@ enum DirectTorrentEngine {
             guard len > 0 && len <= 4_194_304 else {
                 throw TorrentToolError.networkFailure("Message BitTorrent trop volumineux.")
             }
-            let payload = try await readExact(len, timeoutSeconds: timeoutSeconds)
+            let bodyRemaining = sharedDeadline.timeIntervalSinceNow
+            guard bodyRemaining > 0 else {
+                throw TorrentToolError.networkFailure("Délai lecture message dépassé.")
+            }
+            let payload = try await readExact(len, timeoutSeconds: bodyRemaining)
             let id = payload[0]
             switch id {
             case 0: return .choke
@@ -1360,120 +1646,185 @@ enum DirectTorrentEngine {
         }
 
         private func receiveChunk(timeoutSeconds: Double) async throws -> [UInt8] {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8], Error>) in
-                let gate = OnceGate()
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler { [weak self] in
-                    if gate.tryEnter() {
-                        self?.connection.cancel()
-                        cont.resume(throwing: TorrentToolError.networkFailure("Timeout réception TCP."))
-                    }
-                }
-                timer.resume()
+            let conn = self.connection
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            let box = ContinuationBox<[UInt8]>(onFinish: { timer.cancel() })
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                conn.cancel()
+                box.resume(throwing: TorrentToolError.networkFailure("Timeout réception TCP."))
+            }
+            timer.resume()
 
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, err in
-                    guard gate.tryEnter() else { return }
-                    timer.cancel()
-                    if let err = err {
-                        cont.resume(throwing: err)
-                    } else if let data = data, !data.isEmpty {
-                        cont.resume(returning: [UInt8](data))
-                    } else if isComplete {
-                        cont.resume(throwing: TorrentToolError.networkFailure("Connexion fermée par le pair."))
-                    } else {
-                        cont.resume(returning: [])
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8], Error>) in
+                    guard box.store(cont) else {
+                        conn.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, err in
+                        if let err = err {
+                            box.resume(throwing: err)
+                        } else if let data = data, !data.isEmpty {
+                            box.resume(returning: [UInt8](data))
+                        } else if isComplete {
+                            box.resume(throwing: TorrentToolError.networkFailure("Connexion fermée par le pair."))
+                        } else {
+                            box.resume(throwing: TorrentToolError.networkFailure("Flux TCP interrompu."))
+                        }
                     }
                 }
+            } onCancel: {
+                conn.cancel()
+                box.resume(throwing: CancellationError())
             }
         }
     }
 
-    private final class UDPExchangeSocket {
+    private final class UDPExchangeSocket: @unchecked Sendable {
         private let connection: NWConnection
 
         init(host: String, port: UInt16) {
             let nwHost = NWEndpoint.Host(host)
             let nwPort = NWEndpoint.Port(rawValue: port) ?? 6881
-            self.connection = NWConnection(host: nwHost, port: nwPort, using: .udp)
+            let udpParams = NWParameters.udp
+            if let ipOptions = udpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ipOptions.version = .v4
+            }
+            self.connection = NWConnection(host: nwHost, port: nwPort, using: udpParams)
         }
 
         func connect(timeoutSeconds: Double) async throws {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let gate = OnceGate()
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler { [weak self] in
-                    if gate.tryEnter() {
-                        self?.connection.cancel()
-                        cont.resume(throwing: TorrentToolError.networkFailure("Timeout UDP."))
-                    }
-                }
-                timer.resume()
+            let conn = self.connection
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            let box = ContinuationBox<Void>(onFinish: { timer.cancel() })
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                conn.cancel()
+                box.resume(throwing: TorrentToolError.networkFailure("Timeout UDP."))
+            }
+            timer.resume()
 
-                connection.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume()
-                        }
-                    case .failed(let err):
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume(throwing: err)
-                        }
-                    case .cancelled:
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume(throwing: CancellationError())
-                        }
-                    default:
-                        break
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    guard box.store(cont) else {
+                        conn.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
                     }
+
+                    conn.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready:
+                            box.resume(returning: ())
+                        case .failed(let err):
+                            box.resume(throwing: err)
+                        case .cancelled:
+                            box.resume(throwing: CancellationError())
+                        default:
+                            break
+                        }
+                    }
+                    conn.start(queue: .global())
                 }
-                connection.start(queue: .global())
+            } onCancel: {
+                conn.cancel()
+                box.resume(throwing: CancellationError())
             }
         }
 
         func sendAndReceive(_ payload: Data, timeoutSeconds: Double) async throws -> Data {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-                let gate = OnceGate()
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler { [weak self] in
-                    if gate.tryEnter() {
-                        self?.connection.cancel()
-                        cont.resume(throwing: TorrentToolError.networkFailure("Timeout réponse UDP."))
-                    }
-                }
-                timer.resume()
+            let conn = self.connection
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            let box = ContinuationBox<Data>(onFinish: { timer.cancel() })
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                conn.cancel()
+                box.resume(throwing: TorrentToolError.networkFailure("Timeout réponse UDP."))
+            }
+            timer.resume()
 
-                self.connection.receiveMessage { data, _, _, rErr in
-                    guard gate.tryEnter() else { return }
-                    timer.cancel()
-                    if let rErr = rErr {
-                        cont.resume(throwing: rErr)
-                    } else if let data = data {
-                        cont.resume(returning: data)
-                    } else {
-                        cont.resume(throwing: TorrentToolError.networkFailure("Paquet UDP vide."))
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                    guard box.store(cont) else {
+                        conn.cancel()
+                        cont.resume(throwing: CancellationError())
+                        return
                     }
-                }
 
-                connection.send(content: payload, completion: .contentProcessed { err in
-                    if let err = err {
-                        if gate.tryEnter() {
-                            timer.cancel()
-                            cont.resume(throwing: err)
+                    conn.receiveMessage { data, _, _, rErr in
+                        if let rErr = rErr {
+                            box.resume(throwing: rErr)
+                        } else if let data = data {
+                            box.resume(returning: data)
+                        } else {
+                            box.resume(throwing: TorrentToolError.networkFailure("Paquet UDP vide."))
                         }
                     }
-                })
+
+                    conn.send(content: payload, completion: .contentProcessed { err in
+                        if let err = err {
+                            box.resume(throwing: err)
+                        }
+                    })
+                }
+            } onCancel: {
+                conn.cancel()
+                box.resume(throwing: CancellationError())
             }
         }
 
         func close() {
             connection.cancel()
+        }
+    }
+
+    private final class ContinuationBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var finished = false
+        private let onFinish: () -> Void
+
+        init(onFinish: @escaping () -> Void = {}) {
+            self.onFinish = onFinish
+        }
+
+        func store(_ cont: CheckedContinuation<T, Error>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished { return false }
+            continuation = cont
+            return true
+        }
+
+        func resume(returning value: T) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            onFinish()
+            cont?.resume(returning: value)
+        }
+
+        func resume(throwing error: Error) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            onFinish()
+            cont?.resume(throwing: error)
         }
     }
 
@@ -1592,6 +1943,7 @@ enum DirectTorrentEngine {
         private let queue = DispatchQueue(label: "com.out.torrent.p2pstream")
 
         private var backgroundTasks: [Task<Void, Never>] = []
+        private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
         private var speedLock = NSLock()
         private var lastSampledBytes: Int64 = 0
         private var lastSampledDate = Date()
@@ -1638,15 +1990,37 @@ enum DirectTorrentEngine {
             stopped = true
             let tasks = backgroundTasks
             backgroundTasks.removeAll()
+            let conns = Array(activeConnections.values)
+            activeConnections.removeAll()
             speedLock.unlock()
 
             for t in tasks { t.cancel() }
+            for c in conns { c.cancel() }
             listener.cancel()
+            let coord = coordinator
+            let url = tempURL
             Task {
-                await coordinator.cancelAllWaiters()
+                await coord.shutdown()
+                try? FileManager.default.removeItem(at: url)
             }
-            try? outputHandle.close()
-            try? FileManager.default.removeItem(at: tempURL)
+        }
+
+        private func registerConnection(_ connection: NWConnection) {
+            speedLock.lock()
+            let isAlreadyStopped = stopped
+            if !isAlreadyStopped {
+                activeConnections[ObjectIdentifier(connection)] = connection
+            }
+            speedLock.unlock()
+            if isAlreadyStopped {
+                connection.cancel()
+            }
+        }
+
+        private func unregisterConnection(_ connection: NWConnection) {
+            speedLock.lock()
+            activeConnections.removeValue(forKey: ObjectIdentifier(connection))
+            speedLock.unlock()
         }
 
         private func updateSpeedSample(verified: Int64, at now: Date) -> Double {
@@ -1663,18 +2037,33 @@ enum DirectTorrentEngine {
         }
 
         fileprivate func serveConnection(_ connection: NWConnection) {
+            registerConnection(connection)
             connection.start(queue: queue)
+            let headerTimer = DispatchSource.makeTimerSource(queue: queue)
+            let headerGate = OnceGate()
+            headerTimer.schedule(deadline: .now() + 10.0)
+            headerTimer.setEventHandler {
+                if headerGate.tryEnter() {
+                    connection.cancel()
+                }
+            }
+            headerTimer.resume()
+
             readHTTPHeader(on: connection, buffer: Data()) { [weak self] headerText in
+                guard headerGate.tryEnter() else { return }
+                headerTimer.cancel()
                 guard let self else {
                     connection.cancel()
                     return
                 }
                 guard let headerText = headerText else {
+                    self.unregisterConnection(connection)
                     connection.cancel()
                     return
                 }
                 Task {
                     await self.respondToHTTPRequest(headerText, on: connection)
+                    self.unregisterConnection(connection)
                 }
             }
         }
@@ -1716,7 +2105,7 @@ enum DirectTorrentEngine {
             let method = parts.first.map(String.init)?.uppercased() ?? "GET"
 
             if totalBytes <= 0 {
-                await sendRaw(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), on: connection)
+                _ = await sendRaw(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), on: connection)
                 connection.cancel()
                 return
             }
@@ -1730,7 +2119,8 @@ enum DirectTorrentEngine {
                 if lower.hasPrefix("range:") {
                     if let eqRange = lower.range(of: "bytes=") {
                         let spec = String(lower[eqRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+                        let firstPart = spec.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? spec
+                        let bounds = firstPart.split(separator: "-", omittingEmptySubsequences: false)
                         if bounds.count == 2 {
                             let sStr = bounds[0].trimmingCharacters(in: .whitespaces)
                             let eStr = bounds[1].trimmingCharacters(in: .whitespaces)
@@ -1751,12 +2141,25 @@ enum DirectTorrentEngine {
 
             if reqStart > reqEnd || reqStart >= totalBytes {
                 let header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalBytes)\r\nConnection: close\r\n\r\n"
-                await sendRaw(Data(header.utf8), on: connection)
+                _ = await sendRaw(Data(header.utf8), on: connection)
                 connection.cancel()
                 return
             }
 
             let contentLength = reqEnd - reqStart + 1
+            if method != "HEAD" {
+                let firstBlockLen = Int(min(65_536, contentLength))
+                let initialReady = await coordinator.waitForByteRange(fileOffset: reqStart, length: firstBlockLen, timeoutSeconds: 25)
+                if !initialReady || isStopped() || Task.isCancelled {
+                    _ = await sendRaw(
+                        Data("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
+                        on: connection
+                    )
+                    connection.cancel()
+                    return
+                }
+            }
+
             var responseHeader = isRangeRequest ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
             responseHeader += "Content-Type: \(mimeType)\r\n"
             responseHeader += "Accept-Ranges: bytes\r\n"
@@ -1842,15 +2245,13 @@ enum DirectTorrentEngine {
     ) async throws -> P2PVideoStreamSession {
         let layout = try TorrentBencodeParser.parseBitTorrentLayout(from: torrentData)
 
-        let matchedSpan = layout.files.first(where: { $0.fileIndex == targetFileIndex })
-            ?? layout.files.first(where: { $0.path.caseInsensitiveCompare(targetPath) == .orderedSame })
-            ?? layout.files.first(where: {
-                ($0.path as NSString).lastPathComponent.caseInsensitiveCompare(fileName) == .orderedSame
-                    && (targetSizeBytes <= 0 || $0.length == targetSizeBytes)
-            })
-            ?? layout.files.first
-
-        guard let targetSpan = matchedSpan, targetSpan.length > 0 else {
+        guard let targetSpan = resolveTargetSpan(
+            in: layout,
+            targetFileIndex: targetFileIndex,
+            targetPath: targetPath,
+            fileName: fileName,
+            targetSizeBytes: targetSizeBytes
+        ), targetSpan.length > 0 else {
             throw TorrentToolError.noDownloadLinkFound
         }
 
@@ -1859,7 +2260,7 @@ enum DirectTorrentEngine {
         let firstPiece = Int(targetStart / layout.pieceLength)
         let lastPiece = Int((targetEnd - 1) / layout.pieceLength)
         let peerID = generatePeerID()
-        let mergedTrackers = Array(Set(layout.trackers + extraTrackers))
+        let mergedTrackers = orderedUniqueTrackers(layout.trackers, extraTrackers)
 
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("out_stream_\(UUID().uuidString).part")
@@ -1873,26 +2274,41 @@ enum DirectTorrentEngine {
             targetStart: targetStart,
             targetEnd: targetEnd,
             outputHandle: handle,
-            initialPeers: []
+            initialPeers: [],
+            allowPEX: !layout.isPrivate
         )
         await coordinator.prepareVideoStreamingOrder()
 
         let tcpParams = NWParameters.tcp
         tcpParams.allowLocalEndpointReuse = true
+        tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: tcpParams)
 
         let assignedPort: UInt16 = try await withCheckedThrowingContinuation { cont in
             let oneShot = OneShotPortContinuation(cont)
             let queue = DispatchQueue(label: "com.out.p2p.listener.boot")
+            let bootTimer = DispatchSource.makeTimerSource(queue: queue)
+            bootTimer.schedule(deadline: .now() + 5.0)
+            bootTimer.setEventHandler {
+                listener.cancel()
+                oneShot.resume(throwing: TorrentToolError.networkFailure("Délai d'ouverture du serveur local dépassé."))
+            }
+            bootTimer.resume()
+
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     if let p = listener.port?.rawValue, p > 0 {
+                        bootTimer.cancel()
                         oneShot.resume(returning: p)
                     }
                 case .failed(let err):
+                    bootTimer.cancel()
                     listener.cancel()
                     oneShot.resume(throwing: err)
+                case .cancelled:
+                    bootTimer.cancel()
+                    oneShot.resume(throwing: CancellationError())
                 default:
                     break
                 }
@@ -1940,13 +2356,16 @@ enum DirectTorrentEngine {
 
         // Découverte des pairs + réannonce continue pour maintenir le débit fluide
         spawned.append(Task {
-            let initial = await discoverPeers(
+            _ = await discoverPeers(
                 infoHashBytes: layout.infoHashBytes,
                 peerID: peerID,
                 trackers: mergedTrackers,
-                maxPeers: 90
+                maxPeers: 90,
+                isPrivate: layout.isPrivate,
+                onPeers: { batch in
+                    await coordinator.enqueuePeers(batch)
+                }
             )
-            await coordinator.enqueuePeers(initial)
 
             var lastReannounce = Date()
             while !Task.isCancelled {
@@ -1956,13 +2375,19 @@ enum DirectTorrentEngine {
                 if snap.isFinished { break }
                 if snap.pendingPeerCount == 0 && snap.activePeers < 4 && Date().timeIntervalSince(lastReannounce) > 12 {
                     lastReannounce = Date()
-                    let fresh = await discoverPeers(
+                    let remaining = max(0, snap.totalTargetBytes - snap.verifiedTargetBytes)
+                    _ = await discoverPeers(
                         infoHashBytes: layout.infoHashBytes,
                         peerID: peerID,
                         trackers: mergedTrackers,
-                        maxPeers: 60
+                        maxPeers: 60,
+                        isPrivate: layout.isPrivate,
+                        leftBytes: remaining,
+                        isReannounce: true,
+                        onPeers: { batch in
+                            await coordinator.enqueuePeers(batch)
+                        }
                     )
-                    await coordinator.enqueuePeers(fresh)
                 }
             }
         })

@@ -53,12 +53,30 @@ final class TorrentViewModel: ObservableObject {
     private let widgetCenterStore: OUTWidgetCenterStore
     private let downloadRunner = SingleFileDownloadRunner()
 
+    private struct PendingDownloadRequest {
+        let taskID: UUID
+        let entry: TorrentFileEntry
+        let useDebridForJob: Bool
+        let isHTTPDirect: Bool
+        let forceDebridUnlock: Bool
+        let manifestSnapshot: TorrentSourceManifest?
+        let provider: DebridProvider
+        let customBase: String
+        let apiKey: String
+        let destDir: URL
+    }
+
     private var enrichmentTask: Task<Void, Never>?
     private var queueWorkerTask: Task<Void, Never>?
     private var inFlightMetadataIDs: Set<String> = []
     private var pendingMetadataQueue: [String] = []
     private var cancellables: Set<AnyCancellable> = []
     private var activeDownloadJobTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingDownloadQueue: [PendingDownloadRequest] = []
+    private var activeP2PTaskIDs: Set<UUID> = []
+    private var activeHTTPTaskIDs: Set<UUID> = []
+    private let maxConcurrentP2PDownloads = 1
+    private let maxConcurrentHTTPDownloads = 2
 
     private let debridConfigStorageKey = "out.torrent.debrid.config.v1"
     private let mediaConfigStorageKey = "out.torrent.media.api.config.v1"
@@ -269,15 +287,17 @@ final class TorrentViewModel: ObservableObject {
             let fileName = url.lastPathComponent
             let ext = url.pathExtension.lowercased()
 
-            if ext == "torrent" || data.first == UInt8(ascii: "d") {
+            if ext == "torrent" {
                 var manifest = try TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: fileName)
-                // Si Real-Debrid/AllDebrid/TorBox est configuré, on propose de conserver l'arbo instantanée Bencode
-                // et l'upload ne se fera au choix/téléchargement ou via bouton "Inspecter via débrideur"
                 if manifest.files.isEmpty {
                     throw TorrentToolError.invalidTorrentFormat("Aucun fichier détecté à l'intérieur.")
                 }
                 manifest = enrichManifestStatusNote(manifest)
                 applyManifest(manifest)
+            } else if looksLikeBencodeDictionary(data),
+                      let parsedTorrent = try? TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: fileName),
+                      !parsedTorrent.files.isEmpty {
+                applyManifest(enrichManifestStatusNote(parsedTorrent))
             } else {
                 let manifest = try TorrentBencodeParser.parseMediaList(data: data, fileName: fileName)
                 applyManifest(manifest)
@@ -438,22 +458,46 @@ final class TorrentViewModel: ObservableObject {
         targetSubfolder: String? = nil,
         switchToDownloadsTab: Bool = true
     ) {
+        if downloadTasks.contains(where: {
+            $0.phase.isActive && $0.sourcePath == entry.path && $0.fileName == entry.name
+        }) {
+            statusBanner = "Téléchargement déjà en cours : \(entry.name)"
+            if switchToDownloadsTab {
+                selectedSection = .downloads
+            }
+            return
+        }
+
         let taskID = UUID()
-        let isHTTPDirect = (entry.directURL?.lowercased().hasPrefix("http://") ?? false)
-            || (entry.directURL?.lowercased().hasPrefix("https://") ?? false)
-        let useDebridForJob = forceDebridUnlock || shouldUseDebrid
+        let lowerDirect = entry.directURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isHTTPDirect = lowerDirect.hasPrefix("http://") || lowerDirect.hasPrefix("https://")
+        let hasNoLocalTorrentMeta = activeManifest?.rawTorrentData == nil
+            && activeManifest?.magnetURI == nil
+            && activeManifest?.infoHash == nil
+            && !lowerDirect.hasPrefix("magnet:?")
+        let cloudRequiresDebrid = (entry.debridTorrentID != nil || activeManifest?.debridTorrentID != nil)
+            && hasActiveDebridKey
+            && hasNoLocalTorrentMeta
+        let useDebridForJob = forceDebridUnlock || shouldUseDebrid || cloudRequiresDebrid
+
+        let isQueued: Bool
+        if useDebridForJob || isHTTPDirect {
+            isQueued = activeHTTPTaskIDs.count >= maxConcurrentHTTPDownloads
+        } else {
+            isQueued = activeP2PTaskIDs.count >= maxConcurrentP2PDownloads
+        }
 
         let initialPhase: TorrentDownloadPhase
         let initialDetail: String?
         if useDebridForJob {
             initialPhase = .preparingDebrid
-            initialDetail = debridConfig.activeProvider.displayName
+            initialDetail = isQueued ? "En file d'attente (\(debridConfig.activeProvider.displayName))" : debridConfig.activeProvider.displayName
         } else if isHTTPDirect {
             initialPhase = .downloading
-            initialDetail = "Lien direct HTTP"
+            initialDetail = isQueued ? "En file d'attente (HTTP)" : "Lien direct HTTP"
         } else {
             initialPhase = .searchingPeers
-            initialDetail = "P2P direct (sans débrideur)"
+            initialDetail = isQueued ? "En file d'attente P2P" : "P2P direct (sans débrideur)"
         }
 
         let initialTask = TorrentDownloadTask(
@@ -497,18 +541,74 @@ final class TorrentViewModel: ObservableObject {
             return
         }
 
+        pendingDownloadQueue.append(
+            PendingDownloadRequest(
+                taskID: taskID,
+                entry: entry,
+                useDebridForJob: useDebridForJob,
+                isHTTPDirect: isHTTPDirect,
+                forceDebridUnlock: forceDebridUnlock,
+                manifestSnapshot: manifestSnapshot,
+                provider: provider,
+                customBase: customBase,
+                apiKey: apiKey,
+                destDir: destDir
+            )
+        )
+        processDownloadQueue()
+    }
+
+    private func processDownloadQueue() {
+        var idx = 0
+        while idx < pendingDownloadQueue.count {
+            let req = pendingDownloadQueue[idx]
+            let isHTTPJob = req.useDebridForJob || req.isHTTPDirect
+            if isHTTPJob {
+                if activeHTTPTaskIDs.count >= maxConcurrentHTTPDownloads {
+                    idx += 1
+                    continue
+                }
+                pendingDownloadQueue.remove(at: idx)
+                activeHTTPTaskIDs.insert(req.taskID)
+                launchQueuedDownload(req, isHTTPJob: true)
+            } else {
+                if activeP2PTaskIDs.count >= maxConcurrentP2PDownloads {
+                    idx += 1
+                    continue
+                }
+                pendingDownloadQueue.remove(at: idx)
+                activeP2PTaskIDs.insert(req.taskID)
+                launchQueuedDownload(req, isHTTPJob: false)
+            }
+        }
+    }
+
+    private func launchQueuedDownload(_ req: PendingDownloadRequest, isHTTPJob: Bool) {
+        let taskID = req.taskID
+        let entry = req.entry
         let job = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.activeDownloadJobTasks.removeValue(forKey: taskID)
+                if isHTTPJob {
+                    self.activeHTTPTaskIDs.remove(taskID)
+                } else {
+                    self.activeP2PTaskIDs.remove(taskID)
+                }
+                self.processDownloadQueue()
+            }
+
             do {
                 let savedURL: URL
-                if useDebridForJob || isHTTPDirect {
+                if isHTTPJob {
+                    self.setTaskPhase(taskID, phase: req.useDebridForJob ? .preparingDebrid : .downloading)
                     let resolvedURL = try await DebridService.resolveSingleFileDirectURL(
                         entry: entry,
-                        manifest: manifestSnapshot,
-                        provider: provider,
-                        customBaseURL: customBase,
-                        apiKey: apiKey,
-                        forceDebridURLUnlock: forceDebridUnlock,
+                        manifest: req.manifestSnapshot,
+                        provider: req.provider,
+                        customBaseURL: req.customBase,
+                        apiKey: req.apiKey,
+                        forceDebridURLUnlock: req.forceDebridUnlock,
                         onPhase: { newPhase in
                             Task { @MainActor [weak self] in
                                 self?.setTaskPhase(taskID, phase: newPhase)
@@ -519,19 +619,20 @@ final class TorrentViewModel: ObservableObject {
                     try Task.checkCancellation()
                     self.setTaskPhase(taskID, phase: .downloading)
 
+                    let runnerFileName = (entry.name as NSString).pathExtension.isEmpty ? "" : entry.name
                     savedURL = try await self.downloadRunner.download(
                         jobID: taskID,
                         from: resolvedURL,
-                        destinationDirectory: destDir,
-                        fileName: entry.name
+                        destinationDirectory: req.destDir,
+                        fileName: runnerFileName
                     )
                 } else {
                     // Téléchargement direct P2P BitTorrent sans aucun débrideur (uniquement les pièces du fichier choisi)
                     savedURL = try await self.downloadViaDirectP2P(
                         taskID: taskID,
                         entry: entry,
-                        manifest: manifestSnapshot,
-                        destinationDirectory: destDir
+                        manifest: req.manifestSnapshot,
+                        destinationDirectory: req.destDir
                     )
                 }
 
@@ -548,17 +649,20 @@ final class TorrentViewModel: ObservableObject {
             } catch is CancellationError {
                 self.markTaskCancelled(taskID)
             } catch {
-                self.failTask(taskID, message: error.localizedDescription)
-                self.widgetCenterStore.recordActivity(
-                    title: "Échec téléchargement",
-                    subtitle: entry.name,
-                    detail: error.localizedDescription,
-                    category: .transferDownload,
-                    status: .failed
-                )
-                AppHaptics.warning()
+                if (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    self.markTaskCancelled(taskID)
+                } else {
+                    self.failTask(taskID, message: error.localizedDescription)
+                    self.widgetCenterStore.recordActivity(
+                        title: "Échec téléchargement",
+                        subtitle: entry.name,
+                        detail: error.localizedDescription,
+                        category: .transferDownload,
+                        status: .failed
+                    )
+                    AppHaptics.warning()
+                }
             }
-            self.activeDownloadJobTasks.removeValue(forKey: taskID)
         }
 
         activeDownloadJobTasks[taskID] = job
@@ -621,17 +725,45 @@ final class TorrentViewModel: ObservableObject {
             throw TorrentToolError.invalidTorrentFormat("Données torrent introuvables pour le téléchargement direct.")
         }
 
+        var targetIndex = entry.fileIndex
+        var targetPath = entry.path
+        var targetSize = entry.sizeBytes
+        var outputName = entry.name
+
+        if ((outputName as NSString).pathExtension.isEmpty || targetSize <= 0),
+           let layout = try? TorrentBencodeParser.parseBitTorrentLayout(from: finalTorrentData) {
+            let junkExts: Set<String> = ["nfo", "txt", "jpg", "jpeg", "png", "url", "srt", "sub", "idx"]
+            let substantive = layout.files.filter {
+                !junkExts.contains((($0.path as NSString).pathExtension).lowercased())
+            }
+            if let chosen = (substantive.isEmpty ? layout.files : substantive).max(by: { $0.length < $1.length }) {
+                let leafName = (chosen.path as NSString).lastPathComponent
+                if !leafName.isEmpty {
+                    outputName = leafName
+                }
+                targetPath = chosen.path
+                targetIndex = chosen.fileIndex
+                targetSize = chosen.length
+                if let idx = downloadTasks.firstIndex(where: { $0.id == taskID }) {
+                    var updated = downloadTasks[idx]
+                    updated.fileName = outputName
+                    updated.expectedBytes = targetSize
+                    downloadTasks[idx] = updated
+                }
+            }
+        }
+
         try Task.checkCancellation()
         setTaskPhase(taskID, phase: .searchingPeers, detail: "Connexion aux pairs P2P...")
 
         return try await DirectTorrentEngine.downloadSingleFile(
             torrentData: finalTorrentData,
             extraTrackers: extraTrackers,
-            targetFileIndex: entry.fileIndex,
-            targetPath: entry.path,
-            targetSizeBytes: entry.sizeBytes,
+            targetFileIndex: targetIndex,
+            targetPath: targetPath,
+            targetSizeBytes: targetSize,
             destinationDirectory: destinationDirectory,
-            outputFileName: entry.name,
+            outputFileName: outputName,
             onStatus: { statusMsg in
                 Task { @MainActor [weak self] in
                     self?.setTaskDetail(taskID, detail: statusMsg)
@@ -847,17 +979,25 @@ final class TorrentViewModel: ObservableObject {
     }
 
     func cancelDownload(_ taskID: UUID) {
+        pendingDownloadQueue.removeAll { $0.taskID == taskID }
         activeDownloadJobTasks[taskID]?.cancel()
         downloadRunner.cancel(jobID: taskID)
+        activeP2PTaskIDs.remove(taskID)
+        activeHTTPTaskIDs.remove(taskID)
         markTaskCancelled(taskID)
+        processDownloadQueue()
     }
 
     func deleteDownloadTask(_ taskID: UUID, deleteLocalFile: Bool = false) {
+        pendingDownloadQueue.removeAll { $0.taskID == taskID }
         if let task = downloadTasks.first(where: { $0.id == taskID }) {
             if task.phase.isActive {
                 activeDownloadJobTasks[taskID]?.cancel()
                 downloadRunner.cancel(jobID: taskID)
                 activeDownloadJobTasks.removeValue(forKey: taskID)
+                activeP2PTaskIDs.remove(taskID)
+                activeHTTPTaskIDs.remove(taskID)
+                processDownloadQueue()
             }
             if deleteLocalFile, let url = task.localFileURL {
                 try? FileManager.default.removeItem(at: url)
@@ -1143,10 +1283,36 @@ final class TorrentViewModel: ObservableObject {
 
         // Sans débrideur (ou P2P direct actif) : cache rapide .torrent puis résolution P2P BEP 9 native
         inspectingStatusText = "Recherche des métadonnées du magnet..."
-        if let cachedData = try? await DebridService.fetchPublicCachedTorrentFallback(hash: parsed.infoHash) {
-            let manifest = try TorrentBencodeParser.parseTorrentFile(
-                data: cachedData,
-                fileNameHint: parsed.displayName
+        if let cachedData = try? await DebridService.fetchPublicCachedTorrentFallback(hash: parsed.infoHash),
+           let cachedManifest = try? TorrentBencodeParser.parseTorrentFile(
+               data: cachedData,
+               fileNameHint: parsed.displayName
+           ) {
+            var mergedTrackers = cachedManifest.trackers
+            for tr in parsed.trackers where !mergedTrackers.contains(tr) {
+                mergedTrackers.append(tr)
+            }
+            let manifest = TorrentSourceManifest(
+                id: cachedManifest.id,
+                title: cachedManifest.title,
+                kind: .magnet,
+                infoHash: cachedManifest.infoHash,
+                magnetURI: TorrentBencodeParser.buildMagnetURI(
+                    hash: parsed.infoHash,
+                    displayName: cachedManifest.title,
+                    trackers: mergedTrackers
+                ),
+                rawTorrentData: cachedData,
+                trackers: mergedTrackers,
+                files: cachedManifest.files,
+                rootFolders: cachedManifest.rootFolders,
+                rootFiles: cachedManifest.rootFiles,
+                totalBytes: cachedManifest.totalBytes,
+                debridProvider: cachedManifest.debridProvider,
+                debridTorrentID: cachedManifest.debridTorrentID,
+                debridStatus: cachedManifest.debridStatus,
+                createdAt: cachedManifest.createdAt,
+                notes: cachedManifest.notes
             )
             applyManifest(manifest)
             return
@@ -1328,11 +1494,15 @@ final class TorrentViewModel: ObservableObject {
             return
         }
 
-        if url.pathExtension.lowercased() == "torrent" || data.first == UInt8(ascii: "d") {
+        let respMime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if url.pathExtension.lowercased() == "torrent" || respMime.contains("bittorrent") {
             let manifest = try TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: url.lastPathComponent)
             applyManifest(enrichManifestStatusNote(manifest))
+        } else if looksLikeBencodeDictionary(data),
+                  let parsedTorrent = try? TorrentBencodeParser.parseTorrentFile(data: data, fileNameHint: url.lastPathComponent),
+                  !parsedTorrent.files.isEmpty {
+            applyManifest(enrichManifestStatusNote(parsedTorrent))
         } else {
-            let respMime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let sniff = String(decoding: data.prefix(512), as: UTF8.self).lowercased()
             if !isExplicitSourceExt && (respMime.contains("text/html") || sniff.contains("<!doctype html") || sniff.contains("<html")) {
                 let name = url.lastPathComponent.removingPercentEncoding ?? "Lien web"
@@ -1681,25 +1851,43 @@ final class TorrentViewModel: ObservableObject {
         return parts.joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func setTaskPhase(_ id: UUID, phase: TorrentDownloadPhase, detail: String? = nil) {
-        guard let idx = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
-        downloadTasks[idx].phase = phase
-        if let detail = detail {
-            downloadTasks[idx].statusDetail = detail
+    private func looksLikeBencodeDictionary(_ data: Data) -> Bool {
+        guard data.count >= 4,
+              data[data.startIndex] == UInt8(ascii: "d") else {
+            return false
         }
+        let second = data[data.index(after: data.startIndex)]
+        return second >= UInt8(ascii: "0") && second <= UInt8(ascii: "9")
+    }
+
+    private func setTaskPhase(_ id: UUID, phase: TorrentDownloadPhase, detail: String? = nil) {
+        guard let idx = downloadTasks.firstIndex(where: { $0.id == id }),
+              downloadTasks[idx].phase.isActive else { return }
+        var task = downloadTasks[idx]
+        task.phase = phase
+        if let detail = detail {
+            task.statusDetail = detail
+        }
+        downloadTasks[idx] = task
     }
 
     private func setTaskDetail(_ id: UUID, detail: String) {
-        guard let idx = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
-        downloadTasks[idx].statusDetail = detail
+        guard let idx = downloadTasks.firstIndex(where: { $0.id == id }),
+              downloadTasks[idx].phase.isActive else { return }
+        var task = downloadTasks[idx]
+        task.statusDetail = detail
+        downloadTasks[idx] = task
     }
 
     private func updateDownloadProgress(taskID: UUID, bytesReceived: Int64, totalBytes: Int64, speed: Double) {
-        guard let idx = downloadTasks.firstIndex(where: { $0.id == taskID }) else { return }
-        let denominator = totalBytes > 0 ? totalBytes : max(1, downloadTasks[idx].expectedBytes)
-        downloadTasks[idx].bytesReceived = bytesReceived
-        downloadTasks[idx].speedBytesPerSec = speed
-        downloadTasks[idx].progress = min(1.0, max(0.0, Double(bytesReceived) / Double(denominator)))
+        guard let idx = downloadTasks.firstIndex(where: { $0.id == taskID }),
+              downloadTasks[idx].phase.isActive else { return }
+        var task = downloadTasks[idx]
+        let denominator = totalBytes > 0 ? totalBytes : max(1, task.expectedBytes)
+        task.bytesReceived = bytesReceived
+        task.speedBytesPerSec = speed
+        task.progress = min(1.0, max(0.0, Double(bytesReceived) / Double(denominator)))
+        downloadTasks[idx] = task
     }
 
     private func completeTask(_ id: UUID, savedURL: URL) {

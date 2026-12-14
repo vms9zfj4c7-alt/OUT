@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import UIKit
 
 // MARK: - Trousseau iOS sécurisé (Clés Débrideurs & API Catalogue)
 
@@ -460,7 +461,11 @@ enum DebridService {
             }
 
             // Attend que AllDebrid termine la conversion / cache (statusCode == 4) avant de lire les fichiers
-            _ = try? await waitForAllDebridReady(id: magnetID, apiKey: cleanKey, maxWaitSeconds: 18)
+            do {
+                try await waitForAllDebridReady(id: magnetID, apiKey: cleanKey, maxWaitSeconds: 18)
+            } catch TorrentToolError.fileNotCachedOrTimedOut {
+                // La conversion peut continuer pendant qu'on tente la lecture des fichiers
+            }
             if resolvedHash == nil {
                 resolvedHash = await fetchAllDebridMagnetHash(id: magnetID, apiKey: cleanKey)
             }
@@ -497,7 +502,16 @@ enum DebridService {
             return buildTorBoxManifest(from: item, fallbackTitle: titleHint ?? "Torrent TorBox")
 
         case .premiumize:
-            let source = magnetURI ?? titleHint.flatMap { _ in nil }
+            var source = magnetURI
+            if source == nil,
+               let rawData = rawTorrentData,
+               let layout = try? TorrentBencodeParser.parseBitTorrentLayout(from: rawData) {
+                source = TorrentBencodeParser.buildMagnetURI(
+                    hash: layout.infoHashHex,
+                    displayName: titleHint ?? layout.name,
+                    trackers: layout.trackers
+                )
+            }
             guard let src = source else {
                 throw TorrentToolError.debridAPIError("Utilisez un lien Magnet ou un .torrent avec info_hash pour Premiumize.")
             }
@@ -530,7 +544,9 @@ enum DebridService {
             if let (data, response) = try? await URLSession.shared.data(for: req),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
-               data.first == UInt8(ascii: "d") {
+               data.first == UInt8(ascii: "d"),
+               let layout = try? TorrentBencodeParser.parseBitTorrentLayout(from: data),
+               layout.infoHashHex.caseInsensitiveCompare(hash) == .orderedSame {
                 return data
             }
         }
@@ -569,7 +585,7 @@ enum DebridService {
                         apiKey: cleanKey
                     )
                 } catch {
-                    if !forceDebridURLUnlock, looksLikeDirectBinaryFileURL(direct), let fallbackURL = URL(string: direct) {
+                    if !forceDebridURLUnlock, !isKnownHosterDomain(direct), let fallbackURL = URL(string: direct) {
                         return fallbackURL
                     }
                     throw error
@@ -587,7 +603,10 @@ enum DebridService {
                     customBaseURL: customBaseURL,
                     apiKey: cleanKey
                 )
-                let bestEntry = inspected.files.max(by: { $0.sizeBytes < $1.sizeBytes }) ?? entry
+                guard let bestEntry = inspected.files.max(by: { $0.sizeBytes < $1.sizeBytes }),
+                      !(bestEntry.directURL?.lowercased().hasPrefix("magnet:?") ?? false) else {
+                    throw TorrentToolError.fileNotCachedOrTimedOut("Magnet encore en conversion ou vide sur \(provider.displayName).")
+                }
                 return try await resolveSingleFileDirectURL(
                     entry: bestEntry,
                     manifest: inspected,
@@ -616,7 +635,7 @@ enum DebridService {
         switch provider {
         case .realDebrid:
             onPhase(.preparingDebrid)
-            var torrentID = entry.debridTorrentID ?? manifest?.debridTorrentID
+            var torrentID = scopedTorrentID(entry: entry, manifest: manifest, provider: .realDebrid)
             if torrentID == nil {
                 if let rawData = manifest?.rawTorrentData {
                     torrentID = try await addRDTorrentFile(rawData: rawData, apiKey: cleanKey)
@@ -632,16 +651,28 @@ enum DebridService {
             for _ in 0..<25 where ((info["status"] as? String) == "magnet_conversion") {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 info = try await fetchRDTorrentInfo(id: rdID, apiKey: cleanKey)
+                let st = (info["status"] as? String) ?? ""
+                if ["magnet_error", "error", "virus", "dead"].contains(st) {
+                    throw TorrentToolError.debridAPIError("Real-Debrid a renvoyé l'état : \(st).")
+                }
+            }
+            if (info["status"] as? String) == "magnet_conversion" {
+                throw TorrentToolError.fileNotCachedOrTimedOut("Real-Debrid convertit encore ce magnet. Réessayez dans un instant.")
             }
 
             let rdFiles = (info["files"] as? [[String: Any]]) ?? []
-            let matchedRDFileID = matchRealDebridFileID(entry: entry, in: rdFiles) ?? entry.debridFileID ?? "\(entry.fileIndex)"
+            let matchedRDFileID = matchRealDebridFileID(entry: entry, in: rdFiles)
+                ?? (scopedTorrentID(entry: entry, manifest: manifest, provider: .realDebrid) != nil ? entry.debridFileID : nil)
+                ?? "\(entry.fileIndex)"
             let currentSelected = rdFiles.filter { ($0["selected"] as? NSNumber)?.intValue == 1 }
             let existingLinks = (info["links"] as? [String]) ?? []
             let currentStatus = (info["status"] as? String) ?? ""
+            let selectedMatchingAlone = currentSelected.count == 1
+                && "\((currentSelected[0]["id"] as? NSNumber)?.intValue ?? -1)" == matchedRDFileID
 
             let chosenHosterLink: String
             if currentStatus == "downloaded",
+               currentSelected.count == existingLinks.count,
                let selIndex = currentSelected.firstIndex(where: { "\(($0["id"] as? NSNumber)?.intValue ?? -1)" == matchedRDFileID }),
                selIndex < existingLinks.count {
                 chosenHosterLink = existingLinks[selIndex]
@@ -650,7 +681,8 @@ enum DebridService {
                 onPhase(.selectingSingleFile)
                 var selectTargetID = rdID
                 var targetFileID = matchedRDFileID
-                if currentStatus != "waiting_files_selection" && currentStatus != "magnet_conversion" {
+                let isAlreadyActiveTarget = selectedMatchingAlone && ["downloading", "queued", "compressing", "uploading"].contains(currentStatus)
+                if currentStatus != "waiting_files_selection" && !isAlreadyActiveTarget {
                     if let rawData = manifest?.rawTorrentData {
                         selectTargetID = try await addRDTorrentFile(rawData: rawData, apiKey: cleanKey)
                     } else if let magnet = resolvedMagnetURI {
@@ -660,14 +692,23 @@ enum DebridService {
                     for _ in 0..<25 where ((waitInfo["status"] as? String) == "magnet_conversion") {
                         try await Task.sleep(nanoseconds: 1_000_000_000)
                         waitInfo = try await fetchRDTorrentInfo(id: selectTargetID, apiKey: cleanKey)
+                        let st = (waitInfo["status"] as? String) ?? ""
+                        if ["magnet_error", "error", "virus", "dead"].contains(st) {
+                            throw TorrentToolError.debridAPIError("Real-Debrid a renvoyé l'état : \(st).")
+                        }
+                    }
+                    if (waitInfo["status"] as? String) == "magnet_conversion" {
+                        throw TorrentToolError.fileNotCachedOrTimedOut("Real-Debrid convertit encore ce magnet. Réessayez dans un instant.")
                     }
                     let refreshedFiles = (waitInfo["files"] as? [[String: Any]]) ?? []
                     if let rematched = matchRealDebridFileID(entry: entry, in: refreshedFiles) {
                         targetFileID = rematched
                     }
+                    try await selectRDFileIDs(id: selectTargetID, fileIDs: [targetFileID], apiKey: cleanKey)
+                } else if currentStatus == "waiting_files_selection" {
+                    try await selectRDFileIDs(id: selectTargetID, fileIDs: [targetFileID], apiKey: cleanKey)
                 }
 
-                try await selectRDFileIDs(id: selectTargetID, fileIDs: [targetFileID], apiKey: cleanKey)
                 onPhase(.waitingDebridReady)
 
                 var readyInfo = try await fetchRDTorrentInfo(id: selectTargetID, apiKey: cleanKey)
@@ -709,7 +750,7 @@ enum DebridService {
             }
 
             let magnetID: Int
-            if let existingStr = entry.debridTorrentID ?? manifest?.debridTorrentID,
+            if let existingStr = scopedTorrentID(entry: entry, manifest: manifest, provider: .allDebrid),
                let parsedID = Int(existingStr) {
                 magnetID = parsedID
             } else if let rawData = manifest?.rawTorrentData {
@@ -738,8 +779,9 @@ enum DebridService {
 
         case .torbox:
             onPhase(.preparingDebrid)
+            let existingTBID = scopedTorrentID(entry: entry, manifest: manifest, provider: .torbox)
             let torrentID: String
-            if let existing = entry.debridTorrentID ?? manifest?.debridTorrentID {
+            if let existing = existingTBID {
                 torrentID = existing
             } else if manifest?.rawTorrentData != nil || resolvedMagnetURI != nil {
                 let created = try await createTorBoxTorrent(
@@ -754,16 +796,27 @@ enum DebridService {
 
             onPhase(.waitingDebridReady)
             var item = try await fetchTorBoxTorrentByID(id: torrentID, apiKey: cleanKey)
+            var isTorBoxReady = false
             for _ in 0..<40 {
+                let stateLower = ((item["download_state"] as? String) ?? "").lowercased()
+                if stateLower.contains("error") || stateLower.contains("failed") {
+                    throw TorrentToolError.debridAPIError("TorBox a signalé un échec (\(stateLower)).")
+                }
                 let present = ((item["download_present"] as? Bool) ?? false) || ((item["download_finished"] as? Bool) ?? false)
-                if present { break }
+                if present {
+                    isTorBoxReady = true
+                    break
+                }
                 try await Task.sleep(nanoseconds: 1_500_000_000)
                 item = try await fetchTorBoxTorrentByID(id: torrentID, apiKey: cleanKey)
+            }
+            guard isTorBoxReady else {
+                throw TorrentToolError.fileNotCachedOrTimedOut("TorBox télécharge encore ce fichier côté serveur. Réessayez dans un instant.")
             }
 
             let tbFiles = (item["files"] as? [[String: Any]]) ?? []
             let fid = matchTorBoxFileID(entry: entry, in: tbFiles)
-                ?? (entry.debridTorrentID != nil ? entry.debridFileID : nil)
+                ?? (existingTBID != nil ? entry.debridFileID : nil)
                 ?? "\(max(0, entry.fileIndex - 1))"
 
             onPhase(.selectingSingleFile)
@@ -880,6 +933,25 @@ enum DebridService {
             guard let webID = (payload?["webdownload_id"] as? NSNumber)?.intValue
                 ?? (payload?["torrent_id"] as? NSNumber)?.intValue else {
                 throw TorrentToolError.noDownloadLinkFound
+            }
+            if let listURL = appendingQueryItems(
+                to: "\(tbBase)/webdl/mylist",
+                items: [
+                    URLQueryItem(name: "id", value: "\(webID)"),
+                    URLQueryItem(name: "bypass_cache", value: "true")
+                ]
+            ) {
+                for _ in 0..<18 {
+                    if let listData = try? await request(url: listURL.absoluteString, headers: ["Authorization": "Bearer \(cleanKey)"]),
+                       let listEnv = try? parseJSONDictionary(listData) {
+                        let itemDict = (listEnv["data"] as? [String: Any])
+                            ?? (listEnv["data"] as? [[String: Any]])?.first
+                        let present = ((itemDict?["download_present"] as? Bool) ?? false)
+                            || ((itemDict?["download_finished"] as? Bool) ?? false)
+                        if present { break }
+                    }
+                    try await Task.sleep(nanoseconds: 1_200_000_000)
+                }
             }
             guard let reqURL = appendingQueryItems(
                 to: "\(tbBase)/webdl/requestdl",
@@ -1084,7 +1156,14 @@ enum DebridService {
         let env = try parseJSONDictionary(data)
         try validateAllDebridEnvelope(env)
         let magnets = ((env["data"] as? [String: Any])?["magnets"] as? [[String: Any]]) ?? []
-        guard let first = magnets.first, let id = (first["id"] as? NSNumber)?.intValue else {
+        guard let first = magnets.first else {
+            throw TorrentToolError.debridAPIError("AllDebrid n'a renvoyé aucun identifiant magnet.")
+        }
+        if let errObj = first["error"] as? [String: Any],
+           let errMsg = errObj["message"] as? String {
+            throw TorrentToolError.debridAPIError(errMsg)
+        }
+        guard let id = (first["id"] as? NSNumber)?.intValue else {
             throw TorrentToolError.debridAPIError("AllDebrid n'a renvoyé aucun identifiant magnet.")
         }
         return (id, first["name"] as? String)
@@ -1109,7 +1188,14 @@ enum DebridService {
         let env = try parseJSONDictionary(data)
         try validateAllDebridEnvelope(env)
         let files = ((env["data"] as? [String: Any])?["files"] as? [[String: Any]]) ?? []
-        guard let first = files.first, let id = (first["id"] as? NSNumber)?.intValue else {
+        guard let first = files.first else {
+            throw TorrentToolError.debridAPIError("AllDebrid n'a renvoyé aucun torrent téléversé.")
+        }
+        if let errObj = first["error"] as? [String: Any],
+           let errMsg = errObj["message"] as? String {
+            throw TorrentToolError.debridAPIError(errMsg)
+        }
+        guard let id = (first["id"] as? NSNumber)?.intValue else {
             throw TorrentToolError.debridAPIError("AllDebrid n'a renvoyé aucun torrent téléversé.")
         }
         return (id, first["name"] as? String)
@@ -1184,6 +1270,10 @@ enum DebridService {
         let env = try parseJSONDictionary(data)
         try validateAllDebridEnvelope(env)
         let magnets = ((env["data"] as? [String: Any])?["magnets"] as? [[String: Any]]) ?? []
+        if let errObj = magnets.first?["error"] as? [String: Any],
+           let errMsg = errObj["message"] as? String {
+            throw TorrentToolError.debridAPIError(errMsg)
+        }
         let tree = (magnets.first?["files"] as? [[String: Any]]) ?? []
 
         var flat: [TorrentFileEntry] = []
@@ -1229,13 +1319,15 @@ enum DebridService {
 
     private static func createTorBoxTorrent(magnet: String?, rawData: Data?, apiKey: String) async throws -> Int {
         let boundary = "Boundary-\(UUID().uuidString)"
-        var fields: [(String, String)] = []
-        if let magnet = magnet, !magnet.isEmpty {
-            fields.append(("magnet", magnet))
-        }
-        fields.append(("allow_zip", "false"))
-        let filePart = rawData.map {
-            (name: "file", fileName: "upload.torrent", mimeType: "application/x-bittorrent", data: $0)
+        var fields: [(String, String)] = [("allow_zip", "false")]
+        let filePart: (name: String, fileName: String, mimeType: String, data: Data)?
+        if let rawData = rawData, !rawData.isEmpty {
+            filePart = (name: "file", fileName: "upload.torrent", mimeType: "application/x-bittorrent", data: rawData)
+        } else {
+            filePart = nil
+            if let magnet = magnet, !magnet.isEmpty {
+                fields.append(("magnet", magnet))
+            }
         }
         let body = multipartFormData(boundary: boundary, fields: fields, fileField: filePart)
         let data = try await request(
@@ -1253,9 +1345,6 @@ enum DebridService {
         if let tid = (payload?["torrent_id"] as? NSNumber)?.intValue {
             return tid
         }
-        if let qid = (payload?["queued_id"] as? NSNumber)?.intValue {
-            return qid
-        }
         if let hash = payload?["hash"] as? String, !hash.isEmpty {
             let listData = try await request(
                 url: "\(tbBase)/torrents/mylist?bypass_cache=true",
@@ -1267,6 +1356,9 @@ enum DebridService {
                let existingID = (found["id"] as? NSNumber)?.intValue {
                 return existingID
             }
+        }
+        if let _ = (payload?["queued_id"] as? NSNumber)?.intValue {
+            throw TorrentToolError.fileNotCachedOrTimedOut("TorBox a placé ce torrent en file d'attente serveur. Réessayez dans quelques instants.")
         }
         throw TorrentToolError.debridAPIError("TorBox a mis ce torrent en file d'attente sans identifiant immédiat.")
     }
@@ -1358,6 +1450,34 @@ enum DebridService {
         try validatePremiumizeEnvelope(obj)
         let contents = (obj["content"] as? [[String: Any]]) ?? []
         var entries: [TorrentFileEntry] = []
+
+        if contents.isEmpty,
+           let directLocation = obj["location"] as? String,
+           !directLocation.isEmpty {
+            let fileName = (obj["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = (fileName?.isEmpty == false ? fileName! : nil)
+                ?? (URL(string: directLocation)?.lastPathComponent.removingPercentEncoding)
+                ?? titleHint
+            let ext = (resolvedName as NSString).pathExtension.lowercased()
+            let size = (obj["filesize"] as? NSNumber)?.int64Value ?? 0
+            let parsed = MediaCatalogGrouper.parseReleaseMetadata(path: resolvedName, fileExtension: ext)
+            entries.append(
+                TorrentFileEntry(
+                    id: "pm-single-\(abs(directLocation.hashValue))",
+                    fileIndex: 1,
+                    path: resolvedName,
+                    name: resolvedName,
+                    folderPath: "",
+                    pathComponents: [resolvedName],
+                    sizeBytes: max(0, size),
+                    fileExtension: ext,
+                    debridTorrentID: nil,
+                    debridFileID: nil,
+                    directURL: directLocation,
+                    parsed: parsed
+                )
+            )
+        }
 
         for (offset, item) in contents.enumerated() {
             let rawPath = ((item["path"] as? String) ?? "fichier_\(offset + 1)")
@@ -1490,25 +1610,38 @@ enum DebridService {
         )
     }
 
-    private static func matchRealDebridFileID(entry: TorrentFileEntry, in rdFiles: [[String: Any]]) -> String? {
-        if entry.debridTorrentID != nil,
-           let targetID = entry.debridFileID,
-           rdFiles.contains(where: { "\(($0["id"] as? NSNumber)?.intValue ?? -1)" == targetID }) {
-            return targetID
+    private static func scopedTorrentID(entry: TorrentFileEntry, manifest: TorrentSourceManifest?, provider: DebridProvider) -> String? {
+        if let eid = entry.debridTorrentID, !eid.isEmpty,
+           manifest?.debridProvider == nil || manifest?.debridProvider == provider {
+            return eid
         }
+        if manifest?.debridProvider == provider, let mid = manifest?.debridTorrentID, !mid.isEmpty {
+            return mid
+        }
+        return nil
+    }
+
+    private static func matchRealDebridFileID(entry: TorrentFileEntry, in rdFiles: [[String: Any]]) -> String? {
         let targetName = entry.name.lowercased()
         let targetPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        if let byPath = rdFiles.first(where: {
+        if !targetPath.isEmpty, let byExactPath = rdFiles.first(where: {
             let p = (($0["path"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            return p == targetPath || p.hasSuffix("/\(targetName)") || p == targetName
-        }), let id = (byPath["id"] as? NSNumber)?.intValue {
+            return p == targetPath
+        }), let id = (byExactPath["id"] as? NSNumber)?.intValue {
             return "\(id)"
         }
         if let bySizeAndName = rdFiles.first(where: {
-            let p = (($0["path"] as? String) ?? "").lowercased()
+            let p = (($0["path"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let leaf = (p as NSString).lastPathComponent
             let bytes = ($0["bytes"] as? NSNumber)?.int64Value ?? -1
-            return p.hasSuffix(targetName) && (entry.sizeBytes <= 0 || bytes == entry.sizeBytes)
+            return leaf == targetName && entry.sizeBytes > 0 && bytes == entry.sizeBytes
         }), let id = (bySizeAndName["id"] as? NSNumber)?.intValue {
+            return "\(id)"
+        }
+        if let byLeafName = rdFiles.first(where: {
+            let p = (($0["path"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            return (p as NSString).lastPathComponent == targetName
+        }), let id = (byLeafName["id"] as? NSNumber)?.intValue {
             return "\(id)"
         }
         return nil
@@ -1516,27 +1649,53 @@ enum DebridService {
 
     private static func matchTorBoxFileID(entry: TorrentFileEntry, in tbFiles: [[String: Any]]) -> String? {
         let targetName = entry.name.lowercased()
-        let targetPath = entry.path.lowercased()
-        if let match = tbFiles.first(where: {
-            let name = (($0["name"] as? String) ?? "").lowercased()
+        let targetPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        if !targetPath.isEmpty, let byExactPath = tbFiles.first(where: {
+            let name = (($0["name"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            return name == targetPath
+        }), let id = (byExactPath["id"] as? NSNumber)?.intValue {
+            return "\(id)"
+        }
+        if let bySizeAndName = tbFiles.first(where: {
+            let name = (($0["name"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
             let short = (($0["short_name"] as? String) ?? "").lowercased()
-            return name == targetPath || short == targetName || name.hasSuffix("/\(targetName)")
-        }), let id = (match["id"] as? NSNumber)?.intValue {
+            let size = ($0["size"] as? NSNumber)?.int64Value ?? -1
+            let nameMatches = short == targetName || (name as NSString).lastPathComponent == targetName
+            return nameMatches && entry.sizeBytes > 0 && size == entry.sizeBytes
+        }), let id = (bySizeAndName["id"] as? NSNumber)?.intValue {
+            return "\(id)"
+        }
+        if let byLeaf = tbFiles.first(where: {
+            let name = (($0["name"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let short = (($0["short_name"] as? String) ?? "").lowercased()
+            return short == targetName || (name as NSString).lastPathComponent == targetName
+        }), let id = (byLeaf["id"] as? NSNumber)?.intValue {
             return "\(id)"
         }
         return nil
     }
 
     private static func matchEntryByPathOrName(target: TorrentFileEntry, candidates: [TorrentFileEntry]) -> TorrentFileEntry? {
-        candidates.first {
-            $0.path.caseInsensitiveCompare(target.path) == .orderedSame
-                || $0.name.caseInsensitiveCompare(target.name) == .orderedSame
-        } ?? candidates.first {
-            $0.sizeBytes > 0 && $0.sizeBytes == target.sizeBytes
-        } ?? candidates.first
+        if let exactPath = candidates.first(where: { $0.path.caseInsensitiveCompare(target.path) == .orderedSame }) {
+            return exactPath
+        }
+        if let nameAndSize = candidates.first(where: {
+            $0.name.caseInsensitiveCompare(target.name) == .orderedSame
+                && target.sizeBytes > 0
+                && $0.sizeBytes == target.sizeBytes
+        }) {
+            return nameAndSize
+        }
+        if let exactName = candidates.first(where: { $0.name.caseInsensitiveCompare(target.name) == .orderedSame }) {
+            return exactName
+        }
+        if candidates.count == 1 {
+            return candidates.first
+        }
+        return nil
     }
 
-    private static func isLikelyDirectDownloadURL(_ urlString: String, provider: DebridProvider) -> Bool {
+    private static func isKnownHosterDomain(_ urlString: String) -> Bool {
         let lower = urlString.lowercased()
         let hosterPatterns = [
             "1fichier.com", "rapidgator.net", "rg.to", "nitroflare", "uploaded.",
@@ -1547,7 +1706,12 @@ enum DebridService {
             "terabox", "hxfile.co", "uploady.io", "filerice.com", "smash.com",
             "bunkr", "qiwi.gg", "uptobox", "dailyuploads"
         ]
-        if hosterPatterns.contains(where: { lower.contains($0) }) {
+        return hosterPatterns.contains(where: { lower.contains($0) })
+    }
+
+    private static func isLikelyDirectDownloadURL(_ urlString: String, provider: DebridProvider) -> Bool {
+        let lower = urlString.lowercased()
+        if isKnownHosterDomain(urlString) {
             return false
         }
         if provider == .allDebrid && lower.contains("alldebrid.com") {
@@ -1708,6 +1872,9 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         var startTime: Date
         var lastSampleTime: Date
         var lastSampleBytes: Int64
+        var lastEmitTime: Date
+        var smoothedSpeed: Double
+        var bgTaskID: UIBackgroundTaskIdentifier
         var continuation: CheckedContinuation<URL, Error>
     }
 
@@ -1736,26 +1903,40 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         destinationDirectory: URL,
         fileName: String
     ) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            var req = URLRequest(url: url)
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            let task = session.downloadTask(with: req)
-            let now = Date()
-            let job = ActiveJob(
-                taskID: jobID,
-                downloadTask: task,
-                destinationDirectory: destinationDirectory,
-                suggestedFileName: fileName,
-                startTime: now,
-                lastSampleTime: now,
-                lastSampleBytes: 0,
-                continuation: continuation
-            )
-            lock.lock()
-            jobsBySessionTaskID[task.taskIdentifier] = job
-            sessionTaskIDByJobID[jobID] = task.taskIdentifier
-            lock.unlock()
-            task.resume()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var req = URLRequest(url: url)
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let task = session.downloadTask(with: req)
+                let now = Date()
+                let bgID = UIApplication.shared.beginBackgroundTask(withName: "OUTDownload-\(jobID.uuidString)") { [weak self] in
+                    self?.cancel(jobID: jobID)
+                }
+                let job = ActiveJob(
+                    taskID: jobID,
+                    downloadTask: task,
+                    destinationDirectory: destinationDirectory,
+                    suggestedFileName: fileName,
+                    startTime: now,
+                    lastSampleTime: now,
+                    lastSampleBytes: 0,
+                    lastEmitTime: .distantPast,
+                    smoothedSpeed: 0,
+                    bgTaskID: bgID,
+                    continuation: continuation
+                )
+                lock.lock()
+                jobsBySessionTaskID[task.taskIdentifier] = job
+                sessionTaskIDByJobID[jobID] = task.taskIdentifier
+                lock.unlock()
+                if Task.isCancelled {
+                    cancel(jobID: jobID)
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            cancel(jobID: jobID)
         }
     }
 
@@ -1775,24 +1956,37 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         totalBytesExpectedToWrite: Int64
     ) {
         let now = Date()
+        var shouldEmit = false
+        var emitSpeed: Double = 0
+        var handler: ((UUID, Int64, Int64, Double) -> Void)?
+        var jobID: UUID?
+
         lock.lock()
-        guard var job = jobsBySessionTaskID[downloadTask.taskIdentifier] else {
-            lock.unlock()
-            return
-        }
-        let elapsed = now.timeIntervalSince(job.lastSampleTime)
-        var speed = Double(totalBytesWritten) / max(0.25, now.timeIntervalSince(job.startTime))
-        if elapsed >= 0.35 {
-            speed = Double(totalBytesWritten - job.lastSampleBytes) / elapsed
-            job.lastSampleTime = now
-            job.lastSampleBytes = totalBytesWritten
+        if var job = jobsBySessionTaskID[downloadTask.taskIdentifier] {
+            let sampleDt = now.timeIntervalSince(job.lastSampleTime)
+            if sampleDt >= 0.30 {
+                let delta = max(0, totalBytesWritten - job.lastSampleBytes)
+                let inst = Double(delta) / sampleDt
+                job.smoothedSpeed = job.smoothedSpeed <= 0 ? inst : (job.smoothedSpeed * 0.65 + inst * 0.35)
+                job.lastSampleTime = now
+                job.lastSampleBytes = totalBytesWritten
+            }
+            if now.timeIntervalSince(job.lastEmitTime) >= 0.30 || totalBytesWritten == totalBytesExpectedToWrite {
+                job.lastEmitTime = now
+                shouldEmit = true
+                emitSpeed = job.smoothedSpeed > 0
+                    ? job.smoothedSpeed
+                    : Double(totalBytesWritten) / max(0.25, now.timeIntervalSince(job.startTime))
+                handler = progressHandler
+                jobID = job.taskID
+            }
             jobsBySessionTaskID[downloadTask.taskIdentifier] = job
         }
-        let handler = progressHandler
-        let jobID = job.taskID
         lock.unlock()
 
-        handler?(jobID, totalBytesWritten, max(0, totalBytesExpectedToWrite), max(0, speed))
+        if shouldEmit, let handler, let jobID {
+            handler(jobID, totalBytesWritten, max(0, totalBytesExpectedToWrite), max(0, emitSpeed))
+        }
     }
 
     func urlSession(
@@ -1807,6 +2001,7 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         }
         sessionTaskIDByJobID.removeValue(forKey: job.taskID)
         lock.unlock()
+        defer { endBackgroundTaskIfNeeded(job.bgTaskID) }
 
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
             let preview = (try? Data(contentsOf: location)).flatMap {
@@ -1819,11 +2014,19 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         }
 
         do {
-            let safeName = sanitizeFileName(
-                job.suggestedFileName.isEmpty
-                    ? (downloadTask.response?.suggestedFilename ?? "telechargement.bin")
-                    : job.suggestedFileName
-            )
+            let chosenRawName: String
+            let suggestedHasExt = !(job.suggestedFileName as NSString).pathExtension.isEmpty
+            if !job.suggestedFileName.isEmpty && suggestedHasExt {
+                chosenRawName = job.suggestedFileName
+            } else if let respName = downloadTask.response?.suggestedFilename, !respName.isEmpty {
+                chosenRawName = respName
+            } else if !job.suggestedFileName.isEmpty {
+                chosenRawName = job.suggestedFileName
+            } else {
+                chosenRawName = "telechargement.bin"
+            }
+
+            let safeName = sanitizeFileName(chosenRawName)
             let destURL = uniqueDestinationURL(in: job.destinationDirectory, fileName: safeName)
             try FileManager.default.createDirectory(at: job.destinationDirectory, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: destURL.path) {
@@ -1841,7 +2044,6 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        guard let error = error else { return }
         lock.lock()
         guard let job = jobsBySessionTaskID.removeValue(forKey: task.taskIdentifier) else {
             lock.unlock()
@@ -1849,7 +2051,20 @@ final class SingleFileDownloadRunner: NSObject, URLSessionDownloadDelegate {
         }
         sessionTaskIDByJobID.removeValue(forKey: job.taskID)
         lock.unlock()
-        job.continuation.resume(throwing: error)
+        defer { endBackgroundTaskIfNeeded(job.bgTaskID) }
+
+        if let error = error {
+            job.continuation.resume(throwing: error)
+        } else {
+            job.continuation.resume(throwing: TorrentToolError.networkFailure("Téléchargement interrompu sans données."))
+        }
+    }
+
+    private func endBackgroundTaskIfNeeded(_ id: UIBackgroundTaskIdentifier) {
+        guard id != .invalid else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.endBackgroundTask(id)
+        }
     }
 
     private func sanitizeFileName(_ raw: String) -> String {

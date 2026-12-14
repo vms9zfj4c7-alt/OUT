@@ -142,10 +142,16 @@ struct SchoolSuggestion: Identifiable, Codable, Equatable, Hashable, Sendable {
               !raw.isEmpty else {
             return nil
         }
-        if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
-            return URL(string: raw)
+        let upgraded: String
+        if raw.lowercased().hasPrefix("http://") {
+            upgraded = "https://" + raw.dropFirst("http://".count)
+        } else if raw.lowercased().hasPrefix("https://") {
+            upgraded = raw
+        } else {
+            upgraded = "https://\(raw)"
         }
-        return URL(string: "https://\(raw)")
+        return URL(string: upgraded)
+            ?? upgraded.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap { URL(string: $0) }
     }
 }
 
@@ -272,6 +278,13 @@ struct CantineExtractedDocument: Identifiable, Equatable, Sendable {
         self.ocrOrExtractedText = ocrOrExtractedText
         self.preScore = preScore
     }
+}
+
+/// Résultat complet d'une phase de découverte web des menus de cantine.
+struct CantineScrapeOutcome: Sendable {
+    let documents: [CantineExtractedDocument]
+    let requiresENTLogin: Bool
+    let entLoginURLString: String?
 }
 
 /// Mode d'affichage des menus de cantine dans OUT.

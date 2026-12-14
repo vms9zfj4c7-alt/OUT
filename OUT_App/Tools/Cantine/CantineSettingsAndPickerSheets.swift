@@ -84,7 +84,7 @@ struct CantineAISettingsSheet: View {
                     if draftConfig.provider == .gemini {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash"], id: \.self) { modelOption in
+                                ForEach(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-2.0-flash"], id: \.self) { modelOption in
                                     let isSelected = draftConfig.effectiveModelName == modelOption
                                     Button(modelOption) {
                                         AppHaptics.selection()
@@ -232,9 +232,9 @@ struct SchoolPickerSheet: View {
                                 dismiss()
                             } label: {
                                 HStack(spacing: 10) {
-                                    Image(systemName: "building.columns.fill")
+                                    Image(systemName: school.isSectorSearchAnchor ? "mappin.and.ellipse" : "building.columns.fill")
                                         .font(.body.weight(.semibold))
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(school.isSectorSearchAnchor ? .blue : .orange)
                                         .frame(width: 24)
 
                                     VStack(alignment: .leading, spacing: 3) {
@@ -254,7 +254,14 @@ struct SchoolPickerSheet: View {
 
                                     Spacer(minLength: 4)
 
-                                    if school.hasCanteen {
+                                    if school.isSectorSearchAnchor {
+                                        Text("Secteur")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.14), in: Capsule())
+                                            .foregroundColor(.blue)
+                                    } else if school.hasCanteen {
                                         Text("Self")
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 6)
@@ -266,6 +273,17 @@ struct SchoolPickerSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                        }
+                    }
+                } else if let searchErr = viewModel.schoolSearchError, !viewModel.isSearchingSchools {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Erreur de recherche", systemImage: "wifi.exclamationmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.red)
+                            Text(searchErr)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                     }
                 } else if viewModel.schoolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 && !viewModel.isSearchingSchools {
@@ -364,13 +382,12 @@ struct LastMealQuestionSheet: View {
                     .tint(.orange)
 
                     Button {
-                        viewModel.saveLastMealPreference(meal: "", timing: timingInput)
                         dismiss()
                         onLaunchSearch()
                     } label: {
                         HStack {
                             Spacer()
-                            Text("Passer (chercher par la date du jour)")
+                            Text("Rechercher sans modifier")
                                 .font(.subheadline)
                             Spacer()
                         }

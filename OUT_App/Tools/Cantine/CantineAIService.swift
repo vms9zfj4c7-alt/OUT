@@ -301,11 +301,10 @@ enum CantineAIService {
             totalSummaryCharLimit: singleDocumentMode ? 16_000 : 15_000,
             allowImages: initialAllowImages
         )
-        // N'active Google Search Grounding que si aucun document n'a pu être récupéré localement.
+        // Active Google Search Grounding si aucun document local ou si les documents trouvés n'ont pas assez d'indices de menus.
         let initialAllowGrounding = (config.provider == .gemini)
             && config.enableGeminiGoogleSearch
-            && documents.isEmpty
-            && primaryPayload.images.isEmpty
+            && (documents.isEmpty || (!hasStrongMenuTextEvidence(in: documents) && primaryPayload.images.isEmpty))
 
         do {
             return try await invokeConfiguredProvider(
@@ -408,6 +407,16 @@ enum CantineAIService {
             payload: payload,
             allowSearchGrounding: false
         )
+    }
+
+    private static func hasStrongMenuTextEvidence(in documents: [CantineExtractedDocument]) -> Bool {
+        let weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi"]
+        for doc in documents {
+            let text = (doc.ocrOrExtractedText ?? "").lowercased().folding(options: .diacriticInsensitive, locale: .current)
+            let dayHits = weekdays.reduce(0) { $0 + (text.contains($1) ? 1 : 0) }
+            if dayHits >= 2 { return true }
+        }
+        return false
     }
 
     private static func invokeConfiguredProvider(
